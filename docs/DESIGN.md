@@ -487,8 +487,8 @@ On the board at 1 x 61.44 MS/s, sc12, on a 32-core host:
 
 - The DC removal hides a signal on the LO: the 144.713 MHz carrier is absent
   with the LO on it and 7 dB over the floor (117 Hz bins) with the LO at
-  149 MHz. So the view moves digitally and a retune puts the LO a quarter of
-  the rate aside of a narrow view.
+  149 MHz. So the view moves digitally and a retune puts the LO aside of
+  the view's centre.
 - The FFT's butterflies as equal slices, with twiddles and window computed
   once per size (`dsp::Plan`): 16384 points went from 76 to 112 MS/s a core
   (loop alone), bit-identical output.
