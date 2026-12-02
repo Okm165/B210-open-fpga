@@ -135,9 +135,11 @@ src/
   quality.rs      signal quality: level, DC, I/Q balance, SNR, SINAD, SFDR, ENOB, findings
   bin/b210.rs     binary `b210`: load, state, read, write, monitor, rx-test, loop-test, capture
   bin/b210-plot.rs binary `b210-plot`: a capture's report, spectrum, waterfall, time, histogram, constellation in the terminal, and as PNG images (`--png`, with `--sheet` composing them into one image)
+  bin/b210-live.rs binary `b210-live`: the rx stream as a live spectrum and waterfall in the terminal, every sample analysed
   bin/b210-radio.rs binary `b210-radio`: the AD9361 from a configuration file (id, apply, peek, reset)
 tests/ad9361_golden.rs   the driver against UHD's C++ traces
 examples/config.toml     every configuration key
+examples/config-144mhz.toml the 2 m band in the widest window, rx only
 examples/stream.rs       the minimal end-to-end client: bring-up, apply, stream, Check
 ```
 
@@ -478,6 +480,27 @@ examples/stream.rs       the minimal end-to-end client: bring-up, apply, stream,
 3. Device API, configuration applied through config.rs, CLI rx / tx /
    record; a board check in just.
 4. No Python, no v1 left in the tree (v1 is tag v1-ettus-uhd).
+
+## Live view (`b210-live`), measured
+
+On the board at 1 x 61.44 MS/s, sc12, on a 32-core host:
+
+- The DC removal hides a signal on the LO: the 144.713 MHz carrier is absent
+  with the LO on it and 7 dB over the floor (117 Hz bins) with the LO at
+  149 MHz. So the view moves digitally and a retune puts the LO aside of
+  the view's centre.
+- The FFT's butterflies as equal slices, with twiddles and window computed
+  once per size (`dsp::Plan`): 16384 points went from 76 to 112 MS/s a core
+  (loop alone), bit-identical output.
+- nusb's event thread inherits its opener's priority, so a real-time thread
+  opens the device. On a host loaded by other work the default view lost
+  samples in 2 of 15 runs before and 0 of 15 after: suggestive, not proof.
+- 2^20-point FFTs overran the rx ring before that loop change; 2^19 is the
+  limit offered.
+- `rx_cdc_lost` (and OVERFLOW with it) moves during an apply, with no stream
+  running, and the rate register can read wrong in the window it falls into
+  (114.689 and 49.152 for 61.44 MS/s): counters are compared around one
+  stream, and `regs::settled_rate` waits for the configured rate.
 
 ## Not built
 

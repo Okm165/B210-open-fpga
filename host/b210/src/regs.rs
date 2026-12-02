@@ -146,6 +146,23 @@ pub fn sample_rate(ctrl: &mut Ctrl) -> Result<f64> {
     Ok(ksps as f64 * 1e3)
 }
 
+/// `sample_rate` once it agrees with the configured `want`, Hz: for a stream
+/// right after an apply. The register counts one 1 ms window, and one that the
+/// AD9361's relocking falls into reads wrong (measured: 114.689 and 49.152
+/// MS/s just after a 61.44 MS/s apply). Agreement is within 2 counts (1 kS/s
+/// each) and 100 ppm for the two crystals; 100 readings, 2 ms apart, bound it.
+pub fn settled_rate(ctrl: &mut Ctrl, want: f64) -> Result<f64> {
+    let mut got = 0.0;
+    for _ in 0..100 {
+        got = sample_rate(ctrl)?;
+        if (got - want).abs() <= 2e3 + 1e-4 * want {
+            return Ok(got);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    Err(Error::Rate { got, want })
+}
+
 /// Prepare a test stream: rx stopped, `source` (an `rx_source` value) on
 /// it; the counters before it.
 pub fn setup(ctrl: &mut Ctrl, source: u32) -> Result<Counters> {
