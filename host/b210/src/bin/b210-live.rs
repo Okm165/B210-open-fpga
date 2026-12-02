@@ -19,9 +19,9 @@
 //! the queue full is skipped and counted, never waited for by the rx thread. A block is never cut across a gap.
 //!
 //! The view moves inside the received band without touching the radio; the LO
-//! follows only when the view would leave it, and then stands a quarter of the
-//! rate away from a narrow view: the chip removes DC, so a signal on the LO is
-//! suppressed. Resolution: bins are rate / FFT apart, and the window makes each
+//! follows only when the view would leave it, and then stands aside of the
+//! view's centre by a quarter of the room around the view (outside a view under
+//! a third of the band): the chip removes DC, so a signal on the LO is suppressed. Resolution: bins are rate / FFT apart, and the window makes each
 //! RBW = 1 / `dsp::peak_bin_db` (2.6) bins wide, which is what separates two
 //! carriers. A column holds exactly the bins whose frequencies lie in it.
 //!
@@ -131,8 +131,11 @@ impl View {
         self.center = hz.round().clamp(MIN_LO, MAX_LO);
         let rate = self.cfg.rate_hz;
         let filter = self.cfg.rx.as_ref().map_or(rate, |r| r.bandwidth_hz);
-        if !self.within(if self.span <= filter { filter } else { rate }) {
-            let aside = if self.span < rate / 4.0 { rate / 4.0 } else { 0.0 };
+        let band = if self.span <= filter { filter } else { rate };
+        if !self.within(band) {
+            // a quarter of the room left: off the view's centre, inside the
+            // band, and with room to move on either way
+            let aside = (band - self.span) / 4.0;
             let lo = (self.center - aside).clamp(MIN_LO, MAX_LO);
             if let Some(rx) = &mut self.cfg.rx { rx.lo_hz = lo.round(); }
         }
@@ -893,7 +896,16 @@ mod tests {
         assert_eq!((near.center, near.lo()), (147e6, 145e6), "inside the filter: the radio is left alone");
         let mut far = v.clone();
         far.to(433e6);
-        assert_eq!((far.center, far.lo()), (433e6, 433e6 - 7.68e6), "the LO stands aside of the view");
+        assert_eq!((far.center, far.lo()), (433e6, 433e6 - 4.5e6), "the LO stands aside of the view");
+        // whatever the filter: inside it, off the centre, and a step either way
+        // needs no second retune
+        for (filter, span) in [(20e6, 2e6), (2e6, 1e6), (800e3, 100e3)] {
+            let mut v = v.clone();
+            (v.cfg.rx.as_mut().unwrap().bandwidth_hz, v.span) = (filter, span);
+            v.to(433e6);
+            assert!(v.within(filter) && v.center != v.lo(), "{filter} {span}");
+            for d in [-1.0, 1.0] { assert_eq!(v.key(Key::Tune(d)).unwrap().lo(), v.lo(), "{filter} {span} {d}"); }
+        }
         let wide = (0..9).fold(far, |v, _| v.key(Key::Zoom(2.0)).unwrap_or(v));
         assert_eq!((wide.center, wide.span), (wide.lo(), 30.72e6), "zooming out slides the view, no retune");
         // f and F: from the zoom's choice, and a key back from a limit acts at once
