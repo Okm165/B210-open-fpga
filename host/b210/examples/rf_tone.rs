@@ -101,7 +101,7 @@ fn main() -> Result<()> {
             let mut dev = Device::bring_up(&mut usb.ctrl).map_err(|(e, _)| e)?;
             dev.apply(&cfg)?;
         }
-        let rate = regs::sample_rate(&mut usb.ctrl)?;
+        let rate = regs::settled_rate(&mut usb.ctrl, cfg.rate_hz)?;
         s.check_bus_full_duplex(rate)?;
         regs::setup(&mut usb.ctrl, rx_source::RADIO)?;
         let at = regs::now(&mut usb.ctrl)? + (LEAD * rate) as u64;

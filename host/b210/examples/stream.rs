@@ -47,7 +47,7 @@ fn main() -> Result<()> {
     // the stream's shape: sc12, the channels the applied direction enables
     // (one channel is channel 0), then the same checks every command makes
     let s = Shape { format: Format::Sc12, mask: match cfg.chains().rx_count() { 2 => 0b11, _ => 0b01 } };
-    let rate = regs::sample_rate(&mut usb.ctrl)?;
+    let rate = regs::settled_rate(&mut usb.ctrl, cfg.rate_hz)?;
     s.check_bus(rate)?;
     regs::setup(&mut usb.ctrl, rx_source::RADIO)?;
     println!("{:.3} MS/s, {} channel(s), {seconds} s", rate / 1e6, s.count());

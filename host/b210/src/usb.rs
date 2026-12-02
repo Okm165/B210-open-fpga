@@ -183,6 +183,8 @@ pub enum Error {
     Status { opcode: u8, addr: u16, status: Status },
     #[error("no result for command {0} within {1:?}")]
     Timeout(u16, Duration),
+    #[error("the board measures {got} S/s, the configuration says {want}")]
+    Rate { got: f64, want: f64 },
     #[error("no sample clock: the AD9361 is not running (`b210-radio apply CONFIG`)")]
     NoSampleClock,
     #[error(
