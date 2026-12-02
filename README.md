@@ -48,6 +48,7 @@ b210 rx-test [STREAM]                    # stream the FPGA's pattern; every samp
 b210 loop-test [STREAM]                  # a timed tx burst through the FPGA loopback, back on rx
 b210 capture [STREAM] [--out F] [--source radio|loopback|pattern] [--prbs]
 b210-radio id | apply CONFIG.toml | peek REGS | reset | test CONFIG.toml MODE | scan CONFIG.toml
+b210-live CONFIG.toml [--center-hz HZ] [--span-hz HZ] [--fft N]   # live spectrum and waterfall; keys for the rest
 b210-plot FILE [--view ...] [--fft N] [--lo HZ] [--hi HZ] [--png PREFIX [--sheet]]
 ```
 
@@ -82,6 +83,18 @@ b210-plot /tmp/cap_ch0.raw --view report
 b210-plot /tmp/cap_ch0.raw --png /tmp/cap_ch0 --sheet   # images to browse, plus one sheet
 ```
 
+Or watch it live (2 m band, 61.44 MS/s, every sample analysed). The image
+holds the antenna switches on the RX2 port of both sides; TX/RX does not receive:
+
+```sh
+b210-live host/b210/examples/config-144mhz.toml                                      # the whole window
+b210-live host/b210/examples/config-144mhz.toml --center-hz 145e6 --span-hz 2e6      # 144 .. 146 MHz
+```
+
+Starting over: `b210-radio reset` holds the AD9361 in reset, `just load`
+reloads the FPGA, and `b210-live` (or `b210-radio apply`) configures the chip
+from nothing.
+
 The same stream from your own Rust code, in the order the hardware
 requires (open, bring up, apply, set the rx source, stream):
 
@@ -100,7 +113,7 @@ at each rx gain - the TX RF path, which the digital loopback never reaches.
 
 - `fpga/rtl/`, `fpga/b210.xdc`: the FPGA; `fpga/tests/`: its benches, one
   file per module, each case stating the result it must give
-- `host/b210/`: the Rust crate and the three binaries; `host/b210/examples/`:
+- `host/b210/`: the Rust crate and its four binaries; `host/b210/examples/`:
   the client examples above
 - `scripts/`: the build flow (`build.sh` writes the build record:
   image hash, sources, tools, timing) and the mutation campaign
