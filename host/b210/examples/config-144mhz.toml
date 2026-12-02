@@ -1,0 +1,13 @@
+# The 2 m amateur band (144 .. 146 MHz, to 148 outside Region 1) in the widest
+# window the AD9361 gives: one rx channel at 61.44 MS/s, 118.28 .. 179.72 MHz,
+# flat over the filter's 121 .. 177 MHz. sc12 carries it losslessly at 184 MB/s.
+#   b210-live host/b210/examples/config-144mhz.toml
+#   b210-live host/b210/examples/config-144mhz.toml --center-hz 145e6 --span-hz 2e6
+
+rate_hz = 61.44e6         # one channel's maximum; two channels: 30.72e6
+
+[rx]                      # no [tx] section: the transmitter stays off
+lo_hz        = 149e6      # the window's centre, Hz: beside the band, because the
+                          # chip removes DC and with it a signal on the LO
+bandwidth_hz = 56e6       # the widest rx analog filter, Hz
+ch0 = { gain_db = 35 }    # 0 .. 76 dB in 1 dB steps; lower it on CLIPPING
