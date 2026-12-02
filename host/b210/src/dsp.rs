@@ -35,8 +35,27 @@
 /// In-place iterative radix-2 FFT, unnormalised (a DC input of A gives N A
 /// in bin 0), negative frequencies in the upper half.
 pub fn fft(re: &mut [f32], im: &mut [f32]) {
+    fft_with(&twiddles(re.len()), re, im);
+}
+
+/// The twiddles of an n-point FFT, stage by stage (len = 2, 4 .. n): at stage
+/// `len`, exp(-2 pi i k / len) for k < len / 2, computed directly (not by
+/// recurrence, which drifts at large N).
+fn twiddles(n: usize) -> Vec<Vec<(f32, f32)>> {
+    (1..=n.trailing_zeros()).map(|stage| {
+        let len = 1usize << stage;
+        let step = -2.0 * std::f64::consts::PI / len as f64;
+        (0..len / 2).map(|k| {
+            let a = step * k as f64;
+            (a.cos() as f32, a.sin() as f32)
+        }).collect()
+    }).collect()
+}
+
+fn fft_with(twiddles: &[Vec<(f32, f32)>], re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     assert!(n.is_power_of_two() && im.len() == n, "power-of-two FFT");
+    assert!(1 << twiddles.len() == n, "the twiddles of this size");
     // bit reversal: index i is read from the index with i's bits reversed
     let mut j = 0usize;
     for i in 1..n {
@@ -51,27 +70,18 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
             im.swap(i, j);
         }
     }
-    // butterflies: at stage `len` the twiddles are exp(-2 pi i k / len),
-    // computed directly (not by recurrence, which drifts at large N)
-    let mut len = 2;
-    while len <= n {
-        let half = len / 2;
-        let step = -2.0 * std::f64::consts::PI / len as f64;
-        let tw: Vec<(f32, f32)> = (0..half).map(|k| {
-            let a = step * k as f64;
-            (a.cos() as f32, a.sin() as f32)
-        }).collect();
-        for base in (0..n).step_by(len) {
-            for (k, &(cr, ci)) in tw.iter().enumerate() {
-                let (a, b) = (base + k, base + k + half);
-                let (tr, ti) = (re[b] * cr - im[b] * ci, re[b] * ci + im[b] * cr);
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
+    // each stage's halves as slices of one length: no bounds check is left in
+    // the loop, so the compiler vectorises it (the arithmetic is the same)
+    for tw in twiddles {
+        let half = tw.len();
+        for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+            let ((ra, rb), (ia, ib)) = (re.split_at_mut(half), im.split_at_mut(half));
+            for ((((ra, rb), ia), ib), &(cr, ci)) in ra.iter_mut().zip(rb).zip(ia).zip(ib).zip(tw) {
+                let (tr, ti) = (*rb * cr - *ib * ci, *rb * ci + *ib * cr);
+                (*rb, *ib) = (*ra - tr, *ia - ti);
+                (*ra, *ia) = (*ra + tr, *ia + ti);
             }
         }
-        len <<= 1;
     }
 }
 
@@ -156,37 +166,63 @@ pub fn welch_read(
     n: usize,
     rate: f64,
     max_segments: usize,
-    mut read: impl FnMut(usize, &mut [i16]),
+    read: impl FnMut(usize, &mut [i16]),
 ) -> Option<Spectrum> {
     if frames < 16 {
         return None;
     }
     let n = n.max(16).min(1 << (usize::BITS - 1 - frames.leading_zeros()));
-    let w = window(n);
-    let scale = 1.0 / (n as f64 * w.iter().map(|v| (*v as f64).powi(2)).sum::<f64>());
-    let segments = (frames / n).clamp(1, max_segments.max(1));
-    // segment s starts at frame s * (frames - n) / (segments - 1): the
-    // first at 0, the last ending at the last frame
-    let start = |s: usize| if segments > 1 { s * (frames - n) / (segments - 1) } else { 0 };
-    let mut acc = vec![0f64; n];
-    let (mut re, mut im) = (vec![0f32; n], vec![0f32; n]);
-    let mut seg = vec![0i16; 2 * n];
-    for s in 0..segments {
-        read(start(s), &mut seg);
-        for k in 0..n {
-            re[k] = seg[2 * k] as f32 * w[k];
-            im[k] = seg[2 * k + 1] as f32 * w[k];
-        }
-        fft(&mut re, &mut im);
-        for k in 0..n {
-            // fftshift: FFT bin k (k < n/2 positive) goes to k + n/2
-            acc[(k + n / 2) % n] += (re[k] as f64).powi(2) + (im[k] as f64).powi(2);
-        }
+    Some(Plan::new(n).welch_read(frames, rate, max_segments, read))
+}
+
+/// An n-point windowed transform's constants: for a caller that takes many
+/// spectra of one size (b210-live), since computing them costs more than one
+/// transform does.
+pub struct Plan {
+    window: Vec<f32>,
+    twiddles: Vec<Vec<(f32, f32)>>,
+    scale: f64,
+}
+
+impl Plan {
+    /// `n`: a power of two.
+    pub fn new(n: usize) -> Plan {
+        let window = window(n);
+        let scale = 1.0 / (n as f64 * window.iter().map(|v| (*v as f64).powi(2)).sum::<f64>());
+        Plan { window, twiddles: twiddles(n), scale }
     }
-    for a in &mut acc {
-        *a *= scale / segments as f64;
+
+    pub fn n(&self) -> usize {
+        self.window.len()
     }
-    Some(Spectrum { power: acc, rate, segments })
+
+    /// `dsp::welch_read` at this size; `frames` >= n.
+    pub fn welch_read(&self, frames: usize, rate: f64, max_segments: usize, mut read: impl FnMut(usize, &mut [i16])) -> Spectrum {
+        let (n, w, scale) = (self.n(), &self.window, self.scale);
+        let segments = (frames / n).clamp(1, max_segments.max(1));
+        // segment s starts at frame s * (frames - n) / (segments - 1): the
+        // first at 0, the last ending at the last frame
+        let start = |s: usize| if segments > 1 { s * (frames - n) / (segments - 1) } else { 0 };
+        let mut acc = vec![0f64; n];
+        let (mut re, mut im) = (vec![0f32; n], vec![0f32; n]);
+        let mut seg = vec![0i16; 2 * n];
+        for s in 0..segments {
+            read(start(s), &mut seg);
+            for k in 0..n {
+                re[k] = seg[2 * k] as f32 * w[k];
+                im[k] = seg[2 * k + 1] as f32 * w[k];
+            }
+            fft_with(&self.twiddles, &mut re, &mut im);
+            for k in 0..n {
+                // fftshift: FFT bin k (k < n/2 positive) goes to k + n/2
+                acc[(k + n / 2) % n] += (re[k] as f64).powi(2) + (im[k] as f64).powi(2);
+            }
+        }
+        for a in &mut acc {
+            *a *= scale / segments as f64;
+        }
+        Spectrum { power: acc, rate, segments }
+    }
 }
 
 /// Codes^2 -> dB relative to a full-scale complex tone (|x| = 2048,
