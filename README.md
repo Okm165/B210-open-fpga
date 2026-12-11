@@ -114,7 +114,10 @@ at each rx gain - the TX RF path, which the digital loopback never reaches.
 - `fpga/rtl/`, `fpga/b210.xdc`: the FPGA; `fpga/tests/`: its benches, one
   file per module, each case stating the result it must give
 - `host/b210/`: the Rust crate and its four binaries; `host/b210/examples/`:
-  the client examples above
+  the client examples above and the ready-made ISS configs (`iss-2m.toml`
+  covers 145.800/145.825/145.990, `iss-70cm.toml` covers
+  437.550/437.800/437.825 — one band at a time: the AD9361's two rx
+  channels share one LO)
 - `scripts/`: the build flow (`build.sh` writes the build record:
   image hash, sources, tools, timing) and the mutation campaign
   (`mutate.sh`, `mutate.py`)

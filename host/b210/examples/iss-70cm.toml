@@ -1,0 +1,16 @@
+# ISS on 70 cm, all of it in one window: cross-band voice repeater
+# downlink 437.800 (uplink 145.990, PL 67 Hz, see iss-2m.toml), the APRS
+# RS0ISS is currently testing on 437.825 (145.825 is the legacy spot), and
+# the SSTV event frequency 437.550.
+#   cd host
+#   ./target/release/b210-radio apply b210/examples/iss-70cm.toml
+#   ./target/release/b210-live b210/examples/iss-70cm.toml --center-hz 437.8e6 --span-hz 100e3
+# Doppler on a pass is +-10 kHz here (3x the 2 m figure): a 100 kHz view
+# still holds it, but watch the carrier walk toward you at acquisition.
+rate_hz = 30.72e6         # two channels at once
+
+[rx]
+lo_hz        = 437.7e6    # window 422.34 .. 452.06 MHz: 437.55 .. 437.825 inside
+bandwidth_hz = 20e6       # rx analog filter, Hz
+ch0 = { gain_db = 50 }    # lower it on CLIPPING; the UHF link budget is
+ch1 = { gain_db = 50 }    # ~7 dB worse than 2 m, so start higher than there

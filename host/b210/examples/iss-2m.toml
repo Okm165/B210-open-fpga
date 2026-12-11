@@ -1,0 +1,14 @@
+# ISS on 2 m, all of it in one window: crew voice and SSTV 145.800, APRS
+# 145.825 (legacy; RS0ISS is testing 437.825), repeater uplink 145.990
+# (PL 67 Hz — you only need the uplink if you work it).
+#   cd host
+#   ./target/release/b210-radio apply b210/examples/iss-2m.toml
+#   ./target/release/b210-live b210/examples/iss-2m.toml --center-hz 145.8e6 --span-hz 60e3
+# Doppler on a pass is +-3.5 kHz here: inside a 60 kHz view with no retune.
+rate_hz = 30.72e6         # two channels at once
+
+[rx]
+lo_hz        = 145.9e6    # window 130.54 .. 161.26 MHz: the whole 2 m band
+bandwidth_hz = 20e6       # rx analog filter, Hz
+ch0 = { gain_db = 40 }    # ISS on a small antenna wants more gain than a
+ch1 = { gain_db = 40 }    # broadcast station; lower it on CLIPPING
