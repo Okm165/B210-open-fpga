@@ -2,17 +2,13 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-image := env("FPGA_IMAGE", "b210-open-fpga:0.3.0")
-
 [private]
 default:
     just --list --unsorted
 
 # Build every tool from pinned sources: container, place and route, UHD sources + FX3 firmware
 setup:
-    podman build --build-arg JOBS=$(nproc) -t {{ image }} -f container/Dockerfile container
     scripts/toolchain.sh
-    scripts/toolchain.sh uhd
 
 # Give this account USB access to the board (once, as root)
 udev:

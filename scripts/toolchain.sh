@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 #!/usr/bin/env bash
-# toolchain.sh - build the place-and-route engine of this flow from pinned
-# sources.  Output (used by scripts/build.sh):
+# toolchain.sh - build every tool of this flow from pinned sources.
 #
-#   .tools/nextpnr-himbaechel
-#   .tools/chipdb-xc7k325t.bin
+#   scripts/toolchain.sh        everything: the container image, the
+#                              place-and-route engine, UHD + FX3 firmware
+#   scripts/toolchain.sh uhd    the UHD side only (usb.rs points here)
+#
+# Outputs:
+#
+#   the image tag scripts/image.sh defines (Yosys + Project X-Ray)
+#   .tools/nextpnr-himbaechel  .tools/chipdb-xc7k325t.bin
+#   .tools/uhd315              (libuhd, uhd_usrp_probe, benchmark_rate,
+#                               images/usrp_b200_fw.hex)
 #
 # Sources and the local fixes:
 #
@@ -31,27 +38,27 @@
 #         the BUFR datapath (CE, CLR, output to the clock row) that the
 #         HR-bank HCLK_IOI3 tile lists, which left every BUFR in an HP bank
 #         unroutable.  scripts/assemble.sh reads the same patched database.
+#   EttusResearch/uhd            $UHD_REV
+#     + container/patches/uhd-3.15-eyescan.patch
+#         the sources in .tools/src/uhd (the AD9361 driver that
+#         host/b210/tests/ad9361_golden/generate.sh compiles), libuhd,
+#         uhd_usrp_probe and benchmark_rate in .tools/uhd315, and into
+#         .tools/uhd315/images the stock FX3 firmware, unmodified: Ettus's
+#         b2xx_common_fw_default archive of UHD 4.9.0.1, checked against the
+#         sha256 that release's images/manifest.txt lists for it and against
+#         the sha256 of the firmware file itself.
 #
-# Host build: the engine links against the host boost, and the container
-# image's nextpnr predates these revisions.  Needs git, cmake, a C++20
+# The engine links against the host boost, and the image's nextpnr predates
+# these revisions, so it builds on the host: needs git, cmake, a C++20
 # compiler, boost, eigen3, python3.  About 6 minutes on 40 cores.
-#
-#   scripts/toolchain.sh uhd
-#
-# builds the host side instead, the only UHD the flow uses: EttusResearch/uhd
-# $UHD_REV + container/patches/uhd-3.15-eyescan.patch: the sources in
-# .tools/src/uhd (the AD9361 driver that host/b210/tests/ad9361_golden/
-# generate.sh compiles), libuhd, uhd_usrp_probe and benchmark_rate in
-# .tools/uhd315, and into .tools/uhd315/images the stock FX3 firmware, unmodified:
-# Ettus's b2xx_common_fw_default archive of UHD 4.9.0.1, checked against the
-# sha256 that release's images/manifest.txt lists for it and against the
-# sha256 of the firmware file itself.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="$ROOT/.tools"
+. "$ROOT/scripts/image.sh"
 
 # pin <dir> <url> <rev>: leave <dir> a pristine checkout of exactly <rev>, so
-# a rerun starts from the same tree as the first run.
+# a rerun starts from the same tree as the first run.  Untracked 'build'
+# trees survive, so a rerun's cmake is incremental.
 pin() {
   mkdir -p "$1" && cd "$1"
   if [[ ! -e .git ]]; then git init -q . && git remote add origin "$2"; fi
@@ -65,9 +72,71 @@ pin() {
     git checkout -q -f --detach FETCH_HEAD
   fi
   git checkout -q -f -- .
+  git clean -qfd -e build           # patch runs leave new files behind
 }
 
-if [[ "${1:-}" == uhd ]]; then
+# The container image: Yosys and Project X-Ray (container/Dockerfile).
+image() {
+  podman build --build-arg JOBS="${JOBS:-$(nproc)}" -t "$FPGA_IMAGE" \
+    -f "$ROOT/container/Dockerfile" "$ROOT/container"
+}
+
+# The place-and-route engine, from pinned sources on the host.
+engine() {
+  NEXTPNR_REV=be38ec6ff1233c0eb01022e17b0e332510118522
+  META_REV=0acd2cf0361009c24efee6af9851a92ae9afc0e7
+  DB_REV=0c3504f26f5cf77b6a7605c7bc83ebe1ac67b26f
+  DB="$ROOT/third_party/prjxray-db-openxc7"
+  SRC="$T/src/nextpnr"
+
+  mkdir -p "$T/tmp"
+  pin "$DB" https://github.com/openXC7/prjxray-db.git "$DB_REV"
+  git apply "$ROOT/container/patches/prjxray-db-kintex7-hclk-ioi-bufr-ppips.patch"
+
+  pin "$SRC" https://github.com/openXC7/nextpnr.git "$NEXTPNR_REV"
+  for patch in "$ROOT"/container/patches/nextpnr-*.patch; do git apply "$patch"; done
+  pin "$SRC/himbaechel/uarch/xilinx/meta" https://github.com/openXC7/nextpnr-xilinx-meta.git "$META_REV"
+  cp artix7/site_type_BUFR.json kintex7/
+  cd "$SRC"
+
+  cmake -S . -B build \
+    -DARCH=himbaechel -DHIMBAECHEL_UARCH=xilinx \
+    -DHIMBAECHEL_PRJXRAY_DB="$DB" -DHIMBAECHEL_XILINX_DEVICES=xc7k325t \
+    -DBUILD_GUI=OFF -DBUILD_PYTHON=OFF -DCMAKE_BUILD_TYPE=Release > "$T/cmake.log" 2>&1
+  # The chipdb is generated from the database and the metadata; cmake does not
+  # track either, so it is always regenerated.
+  rm -f build/himbaechel/uarch/xilinx/chipdb-xc7k325t.* build/share/himbaechel/xilinx/chipdb-xc7k325t.bin
+  # The LTO link writes gigabytes of temporaries; keep them off a tmpfs /tmp.
+  TMPDIR="$T/tmp" cmake --build build --parallel "${JOBS:-$(nproc)}" > "$T/build.log" 2>&1 \
+    || { tail -20 "$T/build.log" >&2; exit 1; }
+
+  # An engine is installed only if it times DSP48E1 paths: scripts/dsp_timing.v
+  # has a multiplier without registers between flip-flops, 4.39 ns that must
+  # show as the critical path and miss the 5 ns clock.  An engine that ignores
+  # the cell reports over 1 GHz and passes.
+  cd "$ROOT"
+  mkdir -p build/tmp
+  podman run --rm -i --userns=keep-id -v "$ROOT:/work:z" -w /work -e HOME=/work/build \
+    "$FPGA_IMAGE" yosys -q -p "read_verilog scripts/dsp_timing.v;
+      synth_xilinx -flatten -abc9 -family xc7 -nodsp -top dsp_timing; write_json build/tmp/dsp_timing.json" \
+    > build/tmp/dsp_timing-synth.log 2>&1 || { tail -5 build/tmp/dsp_timing-synth.log >&2; exit 1; }
+  "$SRC/build/nextpnr-himbaechel" --device xc7k325tffg676-1 --chipdb "$SRC/build/share/himbaechel/xilinx/chipdb-xc7k325t.bin" \
+    --json build/tmp/dsp_timing.json -o xdc=scripts/dsp_timing.xdc --timing-allow-fail > build/tmp/dsp_timing-pnr.log 2>&1 \
+    || { tail -5 build/tmp/dsp_timing-pnr.log >&2; exit 1; }
+  grep -Eq "Source u_comb\.P[0-9]+" build/tmp/dsp_timing-pnr.log && grep -q "(FAIL at 200.00 MHz)" build/tmp/dsp_timing-pnr.log \
+    || { echo "toolchain: this engine does not time DSP48E1 paths; see build/tmp/dsp_timing-pnr.log" >&2; exit 1; }
+  echo "engine times DSP48E1 paths: $(grep 'Max frequency' build/tmp/dsp_timing-pnr.log | tail -1 | sed 's/^[A-Za-z]*: //')"
+  cd "$SRC"
+
+  install -m755 build/nextpnr-himbaechel "$T/nextpnr-himbaechel"
+  install -m644 build/share/himbaechel/xilinx/chipdb-xc7k325t.bin "$T/chipdb-xc7k325t.bin"
+  rm -rf "$T/tmp"
+  echo "engine: $T/nextpnr-himbaechel ($NEXTPNR_REV)"
+  sha256sum "$T/nextpnr-himbaechel" "$T/chipdb-xc7k325t.bin"
+}
+
+# The UHD side: libuhd, uhd_usrp_probe, benchmark_rate and the FX3 firmware.
+uhd() {
   UHD_REV=ea137aa3f0800311de56c54598bb8a9253d65c02
   pin "$T/src/uhd" https://github.com/EttusResearch/uhd.git "$UHD_REV"
   git apply "$ROOT/container/patches/uhd-3.15-eyescan.patch"
@@ -97,55 +166,9 @@ open(d + '/usrp_b200_fw.hex', 'wb').write(fw)
 PY
   rm "$T/uhd315/images/fw.zip"
   echo "host side: $T/uhd315 ($UHD_REV), FX3 firmware in $T/uhd315/images"
-  exit 0
-fi
-NEXTPNR_REV=be38ec6ff1233c0eb01022e17b0e332510118522
-META_REV=0acd2cf0361009c24efee6af9851a92ae9afc0e7
-DB_REV=0c3504f26f5cf77b6a7605c7bc83ebe1ac67b26f
-DB="$ROOT/third_party/prjxray-db-openxc7"
-SRC="$T/src/nextpnr"
+}
 
-mkdir -p "$T/tmp"
-pin "$DB" https://github.com/openXC7/prjxray-db.git "$DB_REV"
-git apply "$ROOT/container/patches/prjxray-db-kintex7-hclk-ioi-bufr-ppips.patch"
-
-pin "$SRC" https://github.com/openXC7/nextpnr.git "$NEXTPNR_REV"
-for patch in "$ROOT"/container/patches/nextpnr-*.patch; do git apply "$patch"; done
-pin "$SRC/himbaechel/uarch/xilinx/meta" https://github.com/openXC7/nextpnr-xilinx-meta.git "$META_REV"
-cp artix7/site_type_BUFR.json kintex7/
-cd "$SRC"
-
-cmake -S . -B build \
-  -DARCH=himbaechel -DHIMBAECHEL_UARCH=xilinx \
-  -DHIMBAECHEL_PRJXRAY_DB="$DB" -DHIMBAECHEL_XILINX_DEVICES=xc7k325t \
-  -DBUILD_GUI=OFF -DBUILD_PYTHON=OFF -DCMAKE_BUILD_TYPE=Release > "$T/cmake.log" 2>&1
-# The chipdb is generated from the database and the metadata; cmake does not
-# track either, so it is always regenerated.
-rm -f build/himbaechel/uarch/xilinx/chipdb-xc7k325t.* build/share/himbaechel/xilinx/chipdb-xc7k325t.bin
-# The LTO link writes gigabytes of temporaries; keep them off a tmpfs /tmp.
-TMPDIR="$T/tmp" cmake --build build --parallel "${JOBS:-$(nproc)}" > "$T/build.log" 2>&1 \
-  || { tail -20 "$T/build.log" >&2; exit 1; }
-
-# An engine is installed only if it times DSP48E1 paths: scripts/dsp_timing.v
-# has a multiplier without registers between flip-flops, 4.39 ns that must
-# show as the critical path and miss the 5 ns clock.  An engine that ignores
-# the cell reports over 1 GHz and passes.
-cd "$ROOT"
-mkdir -p build/tmp
-podman run --rm -i --userns=keep-id -v "$ROOT:/work:z" -w /work -e HOME=/work/build \
-  "${FPGA_IMAGE:-b210-open-fpga:0.3.0}" yosys -q -p "read_verilog scripts/dsp_timing.v;
-    synth_xilinx -flatten -abc9 -family xc7 -nodsp -top dsp_timing; write_json build/tmp/dsp_timing.json" \
-  > build/tmp/dsp_timing-synth.log 2>&1 || { tail -5 build/tmp/dsp_timing-synth.log >&2; exit 1; }
-"$SRC/build/nextpnr-himbaechel" --device xc7k325tffg676-1 --chipdb "$SRC/build/share/himbaechel/xilinx/chipdb-xc7k325t.bin" \
-  --json build/tmp/dsp_timing.json -o xdc=scripts/dsp_timing.xdc --timing-allow-fail > build/tmp/dsp_timing-pnr.log 2>&1 \
-  || { tail -5 build/tmp/dsp_timing-pnr.log >&2; exit 1; }
-grep -Eq "Source u_comb\.P[0-9]+" build/tmp/dsp_timing-pnr.log && grep -q "(FAIL at 200.00 MHz)" build/tmp/dsp_timing-pnr.log \
-  || { echo "toolchain: this engine does not time DSP48E1 paths; see build/tmp/dsp_timing-pnr.log" >&2; exit 1; }
-echo "engine times DSP48E1 paths: $(grep 'Max frequency' build/tmp/dsp_timing-pnr.log | tail -1 | sed 's/^[A-Za-z]*: //')"
-cd "$SRC"
-
-install -m755 build/nextpnr-himbaechel "$T/nextpnr-himbaechel"
-install -m644 build/share/himbaechel/xilinx/chipdb-xc7k325t.bin "$T/chipdb-xc7k325t.bin"
-rm -rf "$T/tmp"
-echo "engine: $T/nextpnr-himbaechel ($NEXTPNR_REV)"
-sha256sum "$T/nextpnr-himbaechel" "$T/chipdb-xc7k325t.bin"
+case "${1:-}" in
+  uhd) uhd ;;
+  *)   image; engine; uhd ;;
+esac

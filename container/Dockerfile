@@ -5,8 +5,8 @@
 # sources by scripts/toolchain.sh, together with the device database that
 # scripts/assemble.sh mounts into this image at /opt/fpga/share/prjxray-db.
 #
-# Two build stages compile the tools into /opt/fpga; the image itself is the
-# same base with the run-time libraries only, no compiler and no sources.
+# One builder stage compiles both tools into /opt/fpga; the image is the same
+# base with the run-time libraries only, no compiler and no sources.
 
 # Pinned by manifest-list digest, not by tag: `24.04` is mutable and a silent
 # base-image refresh changes package versions.  Changing the digest means
@@ -17,6 +17,7 @@ ARG UBUNTU=ubuntu:24.04@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d2924
 # ---------------------------------------------------------------------------
 FROM ${UBUNTU} AS build
 ARG DEBIAN_FRONTEND=noninteractive
+ARG JOBS=32
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 FPGA_HOME=/opt/fpga
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -27,10 +28,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 
-# ---------------------------------------------------------------------------
 # Yosys: the Verilog compiler.
-FROM build AS yosys
-ARG JOBS=32
 ARG YOSYS_REV=v0.69
 RUN git clone --depth 1 --branch "${YOSYS_REV}" \
       https://github.com/YosysHQ/yosys.git yosys \
@@ -43,13 +41,10 @@ RUN git clone --depth 1 --branch "${YOSYS_REV}" \
  && cmake --install build --strip \
  && rm -rf /src/yosys
 
-# ---------------------------------------------------------------------------
-# Project X-Ray: FASM -> frames -> .bit.
-FROM build AS prjxray
-ARG JOBS=32
-# openXC7's fork: it carries the HP-bank (1.8 V) I/O handling the Kintex-7
-# flow needs, and from 658b304 on it no longer forces the OLOGIC bypass on a
-# pad whose OLOGIC holds a register (which kept every ODDR output static).
+# Project X-Ray: FASM -> frames -> .bit.  openXC7's fork: it carries the
+# HP-bank (1.8 V) I/O handling the Kintex-7 flow needs, and from 658b304 on it
+# no longer forces the OLOGIC bypass on a pad whose OLOGIC holds a register
+# (which kept every ODDR output static).
 ARG PRJXRAY_REV=6dabf706681c604ce7cc4f6f8e99fe8a15c0a91d
 
 # The network steps are retried: a dropped connection to the source host
@@ -106,8 +101,7 @@ RUN apt-get update \
       python3 libreadline8t64 libtcl8.6 libffi8 zlib1g \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=yosys /opt/fpga /opt/fpga
-COPY --from=prjxray /opt/fpga /opt/fpga
+COPY --from=build /opt/fpga /opt/fpga
 
 ENV FPGA_HOME=/opt/fpga
 ENV PATH="/opt/fpga/venv/bin:/opt/fpga/bin:${PATH}"

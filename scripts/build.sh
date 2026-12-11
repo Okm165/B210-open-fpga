@@ -25,6 +25,7 @@
 # (scripts/toolchain.sh) -> scripts/assemble.sh (frames/bit/bin).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/image.sh"
 DESIGN="${DESIGN:-b210}"
 NAME="${NAME:-v2}"
 PART=xc7k325tffg676-1
@@ -50,7 +51,7 @@ rm -f $OUT/synth/$NAME.json $OUT/pnr/$NAME.fasm $OUT/usrp_$NAME.bin $OUT/usrp_$N
 CHP=""; for kv in $PARAMS; do CHP+="chparam -set ${kv%%=*} ${kv#*=} $DESIGN; "; done
 
 podman run --rm -i --userns=keep-id -v "$ROOT:/work:z" -w /work -e HOME=/work/build \
-  "${FPGA_IMAGE:-b210-open-fpga:0.3.0}" bash -c \
+  "$FPGA_IMAGE" bash -c \
   "yosys -p 'read_verilog -I fpga/rtl $SRCS; $CHP synth_xilinx -flatten -abc9 -family xc7 -top $DESIGN; write_json $OUT/synth/$NAME.json' > $LOGS/$NAME-synth.log 2>&1" \
   || { tail -20 $LOGS/$NAME-synth.log; exit 1; }
 
@@ -99,7 +100,7 @@ scripts/assemble.sh $OUT/pnr/$NAME.fasm $OUT/usrp_$NAME.bin
   echo "xdc      $XDC"
   echo "source   $SOURCE"
   echo "nextpnr  $(sha256sum "$NEXTPNR" | cut -c1-16) chipdb $(sha256sum "$CHIPDB" | cut -c1-16)"
-  echo "tools    ${FPGA_IMAGE:-b210-open-fpga:0.3.0} $(podman image inspect -f '{{.Id}}' "${FPGA_IMAGE:-b210-open-fpga:0.3.0}" | cut -c1-16)"
+  echo "tools    $FPGA_IMAGE $(podman image inspect -f '{{.Id}}' "$FPGA_IMAGE" | cut -c1-16)"
   [[ -z "${PNR_EXTRA:-}" ]] || echo "pnr opts $PNR_EXTRA"
   echo "$TIMING"
   echo "built    $(date -u +%Y-%m-%dT%H:%M:%SZ)"
