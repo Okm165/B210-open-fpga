@@ -16,7 +16,9 @@
 //! The data port carries one bit of that register per sample time in bit 0
 //! of each 12-bit word, so the received word stream, read at bit 0, obeys
 //!
-//!   s[n] = s[n-2] ^ s[n-3] ^ s[n-5] ^ ... ^ s[n-16]
+//! ```text
+//! s[n] = s[n-2] ^ s[n-3] ^ s[n-5] ^ ... ^ s[n-16]
+//! ```
 //!
 //! for every n >= 16. Berlekamp-Massey on a board capture gives linear
 //! complexity exactly 16 with that same tap set, on both the I and the Q

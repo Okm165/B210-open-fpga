@@ -2,7 +2,7 @@
 
 //! b210-live - the antenna as a live spectrum and waterfall in the terminal.
 //!
-//!   b210-live host/b210/examples/config-144mhz.toml
+//!   b210-live host/b210/examples/amateur/2m.toml
 //!   b210-live CONFIG --span-hz 4e6            # start zoomed in
 //!   b210-live CONFIG --seconds 2 | cat        # no terminal: one picture, the
 //!                                             # mean of the whole run
@@ -10,7 +10,7 @@
 //! The configuration file is the radio's whole state; the flags and keys are
 //! the view. The keys also change the LO, the rx gain, the filter and the rate,
 //! through the same `Device::apply` (only the difference is written); leaving
-//! prints the configuration they made. A [tx] section is ignored: a viewer never transmits.
+//! prints the configuration they made. A `[tx]` section is ignored: a viewer never transmits.
 //!
 //! Every sample time is analysed. The rx thread only checks packets and cuts
 //! the stream into blocks of at most 2^18 sample times (`block_len`);
@@ -70,7 +70,7 @@ const FFT: std::ops::RangeInclusive<usize> = 1 << 10..=1 << 19;
     p centre the strongest signal, f/F finer/coarser FFT,\n\
     [/] halve/double the filter, </> halve/double the rate (filter as wide as it goes), c channel, q quit")]
 struct Cli {
-    /// the radio's configuration (host/b210/examples/config-144mhz.toml)
+    /// the radio's configuration (host/b210/examples/amateur/2m.toml)
     config: PathBuf,
     /// rx channel shown, 0 or 1
     #[arg(long, default_value_t = 0)]
@@ -280,14 +280,7 @@ fn main() -> Result<()> {
         bail!("not a terminal: give --seconds, and one picture of the whole run is printed");
     }
 
-    // nusb's event thread starts with the first open and inherits the opener's
-    // priority; it wakes the rx thread, so it must be real-time too. The
-    // workers and the screen, spawned from this thread, must not.
-    let depth_ms = cli.depth_ms;
-    let mut usb = std::thread::spawn(move || {
-        usb::set_realtime_priority();
-        Usb::open(depth_ms)
-    }).join().expect("the opening thread")?;
+    let mut usb = Usb::open(cli.depth_ms)?;
     let start = cfg.clone();
     let center = cli.center_hz.unwrap_or(start.rx.as_ref().map_or(0.0, |r| r.lo_hz));
     let mut first = View { id: 1, cfg, channel: cli.channel, center, span, finer: 0, fft: 0 };
@@ -393,7 +386,7 @@ fn radio(cli: &Cli, usb: &mut Usb, view: &Mutex<View>, shared: &Shared, send: Sy
             }
             shared.streamed.store(streamed + c.sample_times, Relaxed);
             shared.lost.store(lost + c.lost, Relaxed);
-            let mut rest = packet.map_or(&[][..], |(_, v)| v);
+            let mut rest = packet.map_or(&[][..], |(_, v)| v.as_slice());
             while !rest.is_empty() {
                 if block.is_none() {
                     let v = view.lock().expect("the view");
