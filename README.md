@@ -57,10 +57,11 @@ b210-plot FILE [--view ...] [--fft N] [--lo HZ] [--hi HZ] [--png PREFIX [--sheet
 - The sample clock is the AD9361's: apply a configuration first
   (`b210-radio apply host/b210/examples/config.toml`, a TOML of radio state:
   rate, LO, bandwidth, gains), or a stream stops with "no sample clock".
-- `capture` writes interleaved i16 I/Q, one file per channel plus a `.toml`
-  sidecar any tool can read. It refuses a radio stream whose ADC saturated
-  and refuses to analyse a stream that lost sample times (a splice); a
-  digital source (`pattern`, `loopback`) is checked bit for bit instead.
+- `capture` writes exactly `--seconds` x rate sample times as interleaved
+  i16 I/Q, one file per channel plus a `.toml` sidecar any tool can read.
+  It refuses a radio stream whose ADC saturated and refuses to analyse a
+  stream that lost sample times (a splice); a digital source (`pattern`,
+  `loopback`) is checked bit for bit instead.
 - `b210-plot` prints a report (level, DC, I/Q balance, tone, floor, spurs,
   findings with causes) and draws the spectrum, waterfall, time, histogram
   and constellation in the terminal; `--png PREFIX [--sheet]` writes the
@@ -87,8 +88,8 @@ Or watch it live (2 m band, 61.44 MS/s, every sample analysed). The image
 holds the antenna switches on the RX2 port of both sides; TX/RX does not receive:
 
 ```sh
-b210-live host/b210/examples/config-144mhz.toml                                      # the whole window
-b210-live host/b210/examples/config-144mhz.toml --center-hz 145e6 --span-hz 2e6      # 144 .. 146 MHz
+b210-live host/b210/examples/amateur/2m.toml                                         # the whole window
+b210-live host/b210/examples/amateur/2m.toml --center-hz 145e6 --span-hz 2e6         # 144 .. 146 MHz
 ```
 
 Starting over: `b210-radio reset` holds the AD9361 in reset, `just load`
@@ -114,10 +115,10 @@ at each rx gain - the TX RF path, which the digital loopback never reaches.
 - `fpga/rtl/`, `fpga/b210.xdc`: the FPGA; `fpga/tests/`: its benches, one
   file per module, each case stating the result it must give
 - `host/b210/`: the Rust crate and its four binaries; `host/b210/examples/`:
-  the client examples above and the ready-made ISS configs (`iss-2m.toml`
-  covers 145.800/145.825/145.990, `iss-70cm.toml` covers
-  437.550/437.800/437.825 — one band at a time: the AD9361's two rx
-  channels share one LO)
+  the two clients above, the configuration reference (`config.toml`) and
+  ready-made receive windows: `amateur/` (the 2 m band, the ISS on 2 m and
+  70 cm) and `cellular/` (mobile-network downlinks band by band, with how
+  to watch, capture and decode them); its README.md is the index
 - `scripts/`: the build flow (`build.sh` writes the build record:
   image hash, sources, tools, timing) and the mutation campaign
   (`mutate.sh`, `mutate.py`)

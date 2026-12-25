@@ -1,0 +1,11 @@
+# Band 7 (2600 MHz) downlink, 2620 .. 2690 MHz: LTE.
+# 70 MHz does not fit one window: this is the middle, flat 2627 .. 2683 MHz.
+# lo_hz = 2648e6 reaches the bottom edge, 2662e6 the top.
+#   b210-live host/b210/examples/cellular/b7.toml
+#   b210-radio apply host/b210/examples/cellular/b7.toml && b210 capture --channels 1 --seconds 1 --out b7.raw
+rate_hz = 61.44e6         # one channel's maximum: the widest window
+
+[rx]                      # no [tx] section: nothing here transmits
+lo_hz        = 2655e6     # the chip removes DC: keep it off a carrier you want
+bandwidth_hz = 56e6       # the widest rx filter: flat over LO +-28 MHz
+ch0 = { gain_db = 50 }    # a start: up until CLIPPING, then 6 dB down

@@ -15,9 +15,7 @@
 //! | `[rx]`, `[tx]` | present = in use | a direction; absent = both its channels off |
 //! | `lo_hz` | Hz, 70e6 ..= 6e9 | the direction's one synthesizer |
 //! | `bandwidth_hz` | Hz, rx 800e3 ..= 56e6, tx 1.08e6 ..= 40e6, and <= `rate_hz` | the direction's one analog filter setting |
-//! | `ch0`, `ch1` | present = enabled | a channel (bit c of PROTOCOL.md's channel mask); rx and tx
-//! may differ (2 rx + 1 tx measured on the board: 2R2T, the single channel uses channel 0, so
-//! ch1 alone is rejected) |
+//! | `ch0`, `ch1` | present = enabled | a channel (bit c of PROTOCOL.md's channel mask); rx and tx may differ; one channel of a direction is `ch0` |
 //! | `rx.chC.gain_db` | dB, 0 ..= 76 in 1 dB steps | rx gain index of the AD9361 gain table |
 //! | `tx.chC.gain_db` | dB, 0 ..= 89.75 in 0.25 dB steps | attenuation = 89.75 dB - gain_db |
 //!
@@ -53,10 +51,9 @@
 //!
 //! - 520834 <= rate_hz <= 61.44e6 / (1 if n <= 1 else 2). Lower: the
 //!   AD9361's least ADC clock (ADI: 25 MHz) over its largest decimation 48
-//!   (`ad9361::MIN_RATE`). Upper: the
-//!   AD9361's data clock is at most 61.44 MHz and carries the two channels
-//!   of a direction interleaved (UHD b200_impl.cpp enforce_tick_rate_limits,
-//!   AD9361_MAX_CLOCK_RATE).
+//!   (`ad9361::MIN_RATE`). Upper: the data clock is at most 61.44 MHz and
+//!   carries the two channels of a direction interleaved (UHD
+//!   b200_impl.cpp enforce_tick_rate_limits, AD9361_MAX_CLOCK_RATE).
 //! - 70e6 <= lo_hz <= 6e9.
 //! - bandwidth_hz within what every analog filter of the direction is set
 //!   to exactly (each clamps its one-sided bandwidth to its own range):
@@ -67,16 +64,13 @@
 //!   rate_hz >= 800e3, a tx section rate_hz >= 1.08e6; below that no filter
 //!   setting would be what the file says.
 //! - rx gain_db in 0 ..= 76, integral: the gain table index (UHD
-//!   get_gain_range: step 1.0; set_gain truncates to an integer index).
-//!   The table moves the output about 1 dB per step (a known tx tone
-//!   measured 0.91 and 0.96 dB per dB over 20 .. 70 at 30.72 MS/s), but the
-//!   receiver's own output floor
-//!   is -62 dBFS rms and hides everything below about 45: a lower index
-//!   buys headroom, not sensitivity (DESIGN.md, "the receiver's own floor").
-//!   No gain protects the receiver: the RX inputs' absolute maximum is
-//!   +2.5 dBm peak (AD9361 data sheet Rev. F, p. 15, absolute maximum
-//!   ratings), whatever the gain; a stronger signal at the port must be
-//!   attenuated before it, which software cannot do.
+//!   get_gain_range: step 1.0; set_gain truncates to an integer index),
+//!   about 1 dB a step. The chip's own output floor (-62 dBFS rms) hides
+//!   everything below about 45: a lower index buys headroom, not
+//!   sensitivity (DESIGN.md, Configuration). No gain protects the
+//!   receiver: the RX inputs' absolute maximum is +2.5 dBm peak (AD9361
+//!   data sheet Rev. F, p. 15), and a stronger signal must be attenuated
+//!   before the port.
 //! - tx gain_db in 0 ..= 89.75, a multiple of 0.25: the attenuation word
 //!   counts 0.25 dB (UHD set_gain, AD9361_MAX_GAIN = 89.75).
 //!
@@ -92,10 +86,9 @@
 //!
 //! It relies on what each operation does (`State::apply`, which the device
 //! keeps): it changes only what it names, except a rate change, after which
-//! both bandwidths are unknown.
-//! (UHD's set_clock_rate recalibrates the filters to the new rate, and
-//! retunes the stored LOs, reprograms the stored gains and restores the
-//! enabled chains.)
+//! both bandwidths are unknown (UHD's set_clock_rate recalibrates the
+//! filters to the new rate, retunes the stored LOs, reprograms the stored
+//! gains and restores the enabled chains).
 //!
 //! Order, each step skipped when nothing in it differs:
 //!
@@ -126,25 +119,23 @@
 //! 8. **Gains**, rx then tx. Reason: tx gain last, so that nothing above
 //!    runs while a tx chain is loud.
 //!
-//! The wire format and packet size are stream settings, not radio
-//! operations: they go with every stream (rx_ctrl's START word and
-//! rx_spp, every tx header), so the plan has no step for them and the file
-//! has no key.
+//! Operations that could transmit (the plan mutes every tx chain first):
 //!
-//! Operations that could transmit (the plan mutes every tx chain first),
-//! with reason:
-//! reference (the synthesizers relock, LOs move meanwhile); rate (UHD's
-//! set_clock_rate switches every chain on, both tx chains included, and
-//! calibrates with TX on); tx bandwidth (the tx filters are recalibrated
-//! while a chain may carry signal); rx LO (UHD's rx quadrature calibration
-//! moves the tx LO into the rx band); tx LO (the tx synthesizer relocks;
-//! a jump over 100 MHz runs the tx quadrature calibration); a chains
-//! change that leaves any tx chain on, even one that changes only rx chains
-//! (the driver's set_channels runs the tx quadrature calibration whenever
-//! a tx chain is on); the data port changing between 1 and 2 channels at step 2
-//! or 7 (the tx samples are undefined while it switches; 1 rx + 2 tx to
-//! 2 rx + 1 tx is 2-channel at both ends but 1-channel between). An rx bandwidth change only
-//! recalibrates rx filters and does not mute.
+//! - reference: the synthesizers relock, the LOs move meanwhile;
+//! - rate: UHD's set_clock_rate switches every chain on and calibrates
+//!   with TX on;
+//! - tx bandwidth: the tx filters are recalibrated while a chain may carry
+//!   signal;
+//! - rx LO: the rx quadrature calibration moves the tx LO into the rx band;
+//! - tx LO: the synthesizer relocks, and a jump over 100 MHz runs the tx
+//!   quadrature calibration;
+//! - a chains change that leaves any tx chain on, even one of rx chains
+//!   only: set_channels runs the tx quadrature calibration;
+//! - the data port changing between 1 and 2 channels at step 2 or 7: the
+//!   tx samples are undefined while it switches (1 rx + 2 tx to 2 rx + 1 tx
+//!   is 2-channel at both ends but 1-channel between).
+//!
+//! An rx bandwidth change only recalibrates rx filters and does not mute.
 
 use serde::Deserialize;
 
@@ -627,6 +618,25 @@ mod tests {
         assert_eq!(c.reference, Reference::Internal);
         assert_eq!(c.tx, None);
         assert_eq!(c.chains(), Chains { rx: 0b01, tx: 0 });
+    }
+
+    /// The ready-made configurations: each is accepted, and none transmits.
+    #[test]
+    fn every_ready_made_configuration_is_valid_and_receive_only() {
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        for dir in ["amateur", "cellular"] {
+            let mut seen = 0;
+            for entry in std::fs::read_dir(examples.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "toml") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let c = Config::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                    assert_eq!(c.tx, None, "{}", path.display());
+                    seen += 1;
+                }
+            }
+            assert!(seen > 0, "no configuration in examples/{dir}");
+        }
     }
 
     #[test]
