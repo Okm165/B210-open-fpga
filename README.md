@@ -57,10 +57,11 @@ b210-plot FILE [--view ...] [--fft N] [--lo HZ] [--hi HZ] [--png PREFIX [--sheet
 - The sample clock is the AD9361's: apply a configuration first
   (`b210-radio apply host/b210/examples/config.toml`, a TOML of radio state:
   rate, LO, bandwidth, gains), or a stream stops with "no sample clock".
-- `capture` writes interleaved i16 I/Q, one file per channel plus a `.toml`
-  sidecar any tool can read. It refuses a radio stream whose ADC saturated
-  and refuses to analyse a stream that lost sample times (a splice); a
-  digital source (`pattern`, `loopback`) is checked bit for bit instead.
+- `capture` writes exactly `--seconds` x rate sample times as interleaved
+  i16 I/Q, one file per channel plus a `.toml` sidecar any tool can read.
+  It refuses a radio stream whose ADC saturated and refuses to analyse a
+  stream that lost sample times (a splice); a digital source (`pattern`,
+  `loopback`) is checked bit for bit instead.
 - `b210-plot` prints a report (level, DC, I/Q balance, tone, floor, spurs,
   findings with causes) and draws the spectrum, waterfall, time, histogram
   and constellation in the terminal; `--png PREFIX [--sheet]` writes the

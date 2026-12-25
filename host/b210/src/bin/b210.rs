@@ -96,6 +96,21 @@ mod tests {
         // negative control: the old name is not silently accepted
         assert!(Source::from_str("tone", true).is_err());
     }
+
+    /// A capture keeps exactly n sample times however its packets fall:
+    /// the packet that crosses the end is cut, later ones give nothing. A
+    /// wall-clock stop kept 16 368 of the 6 144 000 that 0.1 s at 61.44 MS/s
+    /// asked for: the stream's start-up ate the whole interval.
+    #[test]
+    fn a_capture_keeps_n_sample_times_from_its_first_packet() {
+        let (first, n, per) = (1_000_003u64, 6_144_000u64, 5456usize);
+        let (lo, hi) = first_n(first, n);
+        let total: usize = (0..2000u64).map(|p| stream::within(first + p * per as u64, per, lo, hi).len()).sum();
+        assert_eq!(total as u64, n);
+        // negative control: an unbounded window keeps every packet
+        let all: usize = (0..2000u64).map(|p| stream::within(first + p * per as u64, per, 0, u64::MAX).len()).sum();
+        assert_eq!(all, 2000 * per);
+    }
 }
 
 #[derive(Args)]
@@ -398,9 +413,11 @@ fn monitor(usb: &mut Usb, interval_ms: u64) -> Result<()> {
 
 // -- capture -------------------------------------------------------------------------------------
 
-/// Packets the rx loop may queue for the file writer: 4096 packets = 67 MB,
-/// ~130 ms at the highest rate.
-const WRITE_QUEUE: usize = 4096;
+/// Bytes of samples the rx loop may queue for the file writer: 1 GiB, 4.4 s
+/// at the highest rate. The radio cannot wait and the disk can, so what the
+/// disk has not taken waits in memory: a capture up to this size is whole
+/// however slow the disk, a longer one rides out a stall this long.
+const WRITE_QUEUE: usize = 1 << 30;
 
 /// FFT points of the per-channel summary: 16 384 bins at 30.72 MS/s is
 /// 1.875 kHz, fine enough to separate close carriers in one line. The plot
@@ -408,17 +425,23 @@ const WRITE_QUEUE: usize = 4096;
 /// since SFDR and the strongest bin depend on it.
 const SUMMARY_FFT: usize = 16_384;
 
+/// The sample times a capture of `n` keeps when its first packet starts at
+/// tick `first`: [first, first + n).
+fn first_n(first: u64, n: u64) -> (u64, u64) {
+    (first, first + n)
+}
+
 /// Stream the rx source into one file per channel (interleaved i16 I, Q;
 /// capture::channel_path names them) with a .toml sidecar each, and print each
 /// channel's level and quality.
 ///
-/// pattern: the FPGA's f(t), every value checked.
-/// tone:    the host sends a tone burst (`dsp::TestTone`) through the FPGA's
-///          tx path and loopback; only the burst's sample times are kept,
-///          every one checked bit for bit against what was sent, so the
-///          files are what the whole digital chain delivered. A perfect
-///          chain gives exactly the quantised tone: SNR at the 12-bit limit.
-/// radio:   the AD9361's output; its values have no closed form.
+/// radio:    the AD9361's output; its values have no closed form. The
+///           first `seconds x rate` sample times are kept.
+/// pattern:  the FPGA's f(t), every value checked.
+/// loopback: the host sends a tone burst (`dsp::TestTone`) through the
+///           FPGA's tx path and back; only the burst's sample times are
+///           kept, each checked bit for bit against what was sent. A
+///           perfect chain gives the quantised tone: SNR at the 12-bit limit.
 ///
 /// Both digital sources span the code range by construction, so their CLIPPING
 /// note reports the rails without refusing; only the radio's saturation
@@ -444,26 +467,40 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     }
     println!("capture {} x{} from {}: {:.3} MS/s -> {}", a.format, a.channels, c.source.name(), rate / 1e6,
              paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
-    let n = (a.seconds * rate) as u64;
+    // sample times, not wall time: the stream's start (the endpoint flush
+    // alone waits up to 100 ms) must not shorten the record
+    let n = (a.seconds * rate).round() as u64;
     let tone = TestTone::new(c.tone_hz, rate, c.tone_dbfs);
     if c.source == Source::Loopback {
         println!("tone {:+.6} MHz (snapped to {} / {} of the rate) at {:.1} dBFS; channel 1 at the negative frequency",
                  tone.freq(rate) / 1e6, tone.m, TestTone::L, c.tone_dbfs);
     }
     let tone = &tone;
-    // The sample times kept: all of them for the pattern, the burst's for a
-    // tone (set before the stream starts).
-    let (from, to) = if src != rx_source::LOOPBACK { (0, u64::MAX) } else {
+    // The queue's buffers, made and touched before the radio runs: the rx
+    // loop then takes no new memory, only what the writer hands back. On a
+    // host short of memory a fresh page cost its callback 27 .. 146 ms,
+    // against the 2.8 ms the FPGA's ring holds (docs/DESIGN.md, Capture).
+    // Full length, so that unpacking into one resizes nothing.
+    let packet = s.spp() * nv;
+    let queued = (WRITE_QUEUE / (2 * packet)).min((n as usize).div_ceil(s.spp()) + 1);
+    let (give_back, spare) = std::sync::mpsc::channel::<Vec<i16>>();
+    for _ in 0..queued {
+        give_back.send(vec![1i16; packet]).expect("the receiver is in scope");
+    }
+    // The sample times kept: the burst's for a tone (known before the
+    // stream starts), else the first n from the first packet (known when it
+    // arrives: `first_n`).
+    let burst = if src != rx_source::LOOPBACK { None } else {
         let at = regs::now(&mut usb.ctrl)? + (LEAD * rate) as u64;
-        (at, at + n)
+        Some((at, at + n))
     };
+    let (from, to) = burst.unwrap_or((0, u64::MAX));
     let tail = (TAIL * rate) as u64;
     let expect = move |t: u64| -> [i16; 4] {
         if src == rx_source::PATTERN { std::array::from_fn(|k| rx_source::pattern(t, k)) }
         else if t >= from && t < to { std::array::from_fn(|k| tone.value(t - from, k)) }
         else { [0; 4] }
     };
-    let begin = Instant::now();
     let mut check = Check::default();
     check.check_values = src != rx_source::RADIO;
     if c.prbs {
@@ -475,19 +512,21 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     let Usb { ctrl, tx, rx, depth } = &mut *usb;
     let depth = *depth;
     // Three threads: the rx loop only checks and queues packets, a writer
-    // splits them into the channel files, and in tone mode a sender feeds
-    // the burst. Writing 2 x 123 MB/s on the thread that serves the USB
+    // splits them into the channel files, and for the loopback a sender
+    // feeds the burst. Writing 2 x 123 MB/s on the thread that serves the USB
     // completions stalls it long enough to overflow the FPGA's rx ring.
     let paths_w = &paths;
     let kept = std::thread::scope(|scope| -> Result<u64> {
-        let (queue, packets) = std::sync::mpsc::sync_channel::<(u64, Vec<i16>)>(WRITE_QUEUE);
+        let (queue, packets) = std::sync::mpsc::sync_channel::<(u64, Vec<i16>)>(queued);
         let writer = scope.spawn(move || -> std::io::Result<u64> {
             let mut files = Vec::with_capacity(paths_w.len());
             for p in paths_w { files.push(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(p)?)); }
             let mut kept = 0u64;
             let mut raw = Vec::new();
+            let mut window = burst;
             for (time, v) in packets {
-                let k = stream::within(time, v.len() / nv, from, to);
+                let (lo, hi) = *window.get_or_insert_with(|| first_n(time, n));
+                let k = stream::within(time, v.len() / nv, lo, hi);
                 kept += k.len() as u64;
                 for (ch, file) in files.iter_mut().enumerate() {
                     raw.clear();
@@ -497,6 +536,7 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
                     }
                     file.write_all(&raw)?;
                 }
+                let _ = give_back.send(v);
             }
             for f in &mut files { f.flush()?; }
             Ok(kept)
@@ -506,13 +546,16 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
             stream::send(tx, stream::burst(s, from, n, |i, v| tone.value(i, v)), depth, Duration::from_secs_f64(LEAD))
         }));
         let streamed = stream::rx_stream(rx, ctrl, s, depth, &mut check, &expect, |data, c| {
-            if let Some((h, v)) = data
-                && queue.send((h.time, v.to_vec())).is_err()
-            {
-                return Err(stream::Error::Sink("the file writer stopped"));
+            if let Some((h, v)) = data {
+                // the packet's own buffer goes to the writer, a written one
+                // takes its place: no copy on the thread that must keep up
+                let buffer = std::mem::replace(v, spare.try_recv().unwrap_or_default());
+                if queue.send((h.time, buffer)).is_err() {
+                    return Err(stream::Error::Sink("the file writer stopped"));
+                }
             }
-            Ok(if src != rx_source::LOOPBACK { begin.elapsed().as_secs_f64() >= a.seconds }
-               else { c.next.is_some_and(|(time, _)| time >= to + tail) })
+            let end = match burst { Some((_, to)) => to + tail, None => c.first.map_or(u64::MAX, |f| first_n(f, n).1) };
+            Ok(c.next.is_some_and(|(time, _)| time >= end))
         });
         drop(queue);
         let kept = writer.join().expect("writer thread")?;

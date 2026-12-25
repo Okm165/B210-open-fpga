@@ -273,7 +273,7 @@ impl Check {
 /// Fetch and discard whatever a previous stream left on the endpoint: a
 /// stopped stream's packets (and its END_OF_BURST) sit in the FX3's DMA
 /// channel, and the next run must begin with an empty one. Ends at the
-/// first transfer that does not complete, or after [`FLUSH_WAIT`].
+/// first transfer that does not complete, or after `FLUSH_WAIT`.
 pub fn flush_rx(rx: &mut Endpoint<Bulk, In>) {
     let deadline = Instant::now() + FLUSH_WAIT;
     rx.submit(zero_copy(rx.allocate(proto::DATA_BUFFER)));
@@ -290,7 +290,9 @@ pub fn flush_rx(rx: &mut Endpoint<Bulk, In>) {
 /// full packets, `depth` transfers in flight), put every packet through
 /// `check`, and after each packet with sample_times call `packet` with the
 /// header and values (I0 Q0 [I1 Q1] per sample time) of a packet whose
-/// header passed (None otherwise) and the check so far. STOP is sent once
+/// header passed (None otherwise) and the check so far. The values are the
+/// loop's own buffer, lent: a consumer that keeps them swaps in another
+/// (any length) instead of copying them. STOP is sent once
 /// `packet` returns true; the stream ends at its END_OF_BURST. Returns the
 /// seconds streamed. The endpoint is drained on every return.
 ///
@@ -303,7 +305,7 @@ pub fn rx_stream(
     depth: usize,
     check: &mut Check,
     expect: &impl Fn(u64) -> [i16; 4],
-    packet: impl FnMut(Option<(&Header, &[i16])>, &Check) -> Result<bool>,
+    packet: impl FnMut(Option<(&Header, &mut Vec<i16>)>, &Check) -> Result<bool>,
 ) -> Result<f64> {
     // the AD9361's data port is set by the applied configuration (radio
     // register 0x030 bit 1: 2R2T); a stream of a different width would
@@ -333,7 +335,7 @@ fn rx_loop(
     s: Shape,
     check: &mut Check,
     expect: &impl Fn(u64) -> [i16; 4],
-    mut packet: impl FnMut(Option<(&Header, &[i16])>, &Check) -> Result<bool>,
+    mut packet: impl FnMut(Option<(&Header, &mut Vec<i16>)>, &Check) -> Result<bool>,
 ) -> Result<f64> {
     let start = Instant::now();
     let mut values = Vec::new();
@@ -350,7 +352,7 @@ fn rx_loop(
         for r in ranges {
             let seen = check.packet(&bytes[r], s, expect, &mut values);
             if seen.sample_times {
-                let data = seen.data.as_ref().map(|h| (h, values.as_slice()));
+                let data = seen.data.as_ref().map(|h| (h, &mut values));
                 if packet(data, check)? && !stopping {
                     ctrl.write(regs::RX_CTRL, rx::STOP)?;
                     stopping = true;
