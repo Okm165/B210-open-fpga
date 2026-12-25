@@ -1,0 +1,10 @@
+# Band 20 (800 MHz) downlink, 791 .. 821 MHz: LTE.
+# The whole band in one window, flat 778 .. 834 MHz.
+#   b210-live host/b210/examples/cellular/b20.toml
+#   b210-radio apply host/b210/examples/cellular/b20.toml && b210 capture --channels 1 --seconds 1 --out b20.raw
+rate_hz = 61.44e6         # one channel's maximum: the widest window
+
+[rx]                      # no [tx] section: nothing here transmits
+lo_hz        = 806e6      # the chip removes DC: keep it off a carrier you want
+bandwidth_hz = 56e6       # the widest rx filter: flat over LO +-28 MHz
+ch0 = { gain_db = 35 }    # a start: up until CLIPPING, then 6 dB down

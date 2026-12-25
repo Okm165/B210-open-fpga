@@ -1,0 +1,11 @@
+# Band 3 (1800 MHz) downlink, 1805 .. 1880 MHz: LTE and GSM.
+# 75 MHz does not fit one window: this is the middle, flat 1814.5 .. 1870.5 MHz.
+# lo_hz = 1833e6 reaches the bottom edge, 1852e6 the top.
+#   b210-live host/b210/examples/cellular/b3.toml
+#   b210-radio apply host/b210/examples/cellular/b3.toml && b210 capture --channels 1 --seconds 1 --out b3.raw
+rate_hz = 61.44e6         # one channel's maximum: the widest window
+
+[rx]                      # no [tx] section: nothing here transmits
+lo_hz        = 1842.5e6   # the chip removes DC: keep it off a carrier you want
+bandwidth_hz = 56e6       # the widest rx filter: flat over LO +-28 MHz
+ch0 = { gain_db = 45 }    # a start: up until CLIPPING, then 6 dB down
