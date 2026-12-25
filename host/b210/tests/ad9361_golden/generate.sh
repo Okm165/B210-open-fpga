@@ -5,7 +5,7 @@
 #
 #   host/b210/tests/ad9361_golden/generate.sh
 #
-# Compiles UHD 3.15's ad9361_device.cpp unmodified (the tree v1 runs:
+# Compiles UHD 3.15's ad9361_device.cpp unmodified (the tree
 # .tools/src/uhd, from `scripts/toolchain.sh uhd`; another with UHD_SRC=...)
 # with harness.cpp, which stands in for the SPI bus and records every
 # poke8/peek8/sleep, and runs scenarios.txt. Needs g++ and the boost headers.

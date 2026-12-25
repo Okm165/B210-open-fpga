@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Golden traces of UHD's AD9361 driver (UHD 3.15 as v1 ran it,
+// Golden traces of UHD's AD9361 driver (UHD 3.15,
 // .tools/src/uhd/host/lib/usrp/common/ad9361_driver/ad9361_device.cpp,
 // compiled unmodified), for tests/ad9361_golden.rs.
 //
@@ -28,7 +28,7 @@
 //   gain rx|tx CH G           set_gain(dir, CHAIN_1 + CH, G)
 //   bandwidth rx|tx BW        set_bw_filter(dir, BW)
 //   delays RX TX              set_interface_delays(RX, TX)
-//   test tone|prbs            v1's UHD_AD936X_BIST=0x1B|0x09 (written to 0x3F4 at
+//   test tone|prbs            UHD_AD936X_BIST=0x1B|0x09 (written to 0x3F4 at
 //                             the end of set_active_chains): only right after a
 //                             `channels`, which runs with the variable set
 //   test loopback|none        data_port_loopback(true|false)

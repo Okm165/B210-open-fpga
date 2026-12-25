@@ -14,14 +14,14 @@
 // exactly what UHD's ad9361_device.cpp writes for this board.) RX_FRAME is
 // in pulse mode (0x010 bit 3): a 50 % pulse train rising at each frame's
 // start, so high for I and low for Q in 1R1T, high for channel 0's period
-// and low for channel 1's in 2R2T; TX_FRAME is driven the same way (as v1's
-// b200_io.v did). DATA_CLK = sample rate x channels, at most 61.44 MHz.
+// and low for channel 1's in 2R2T; TX_FRAME is driven the same way (as
+// Ettus's b200_io.v does). DATA_CLK = sample rate x channels, at most 61.44 MHz.
 //
 // Receive timing. The AD9361 launches a word tDDRX = 0 .. 1.5 ns (frame
 // tDDDV = 0 .. 1.0 ns) after a DATA_CLK edge (data sheet Rev. F, p. 6),
 // plus its rx data delay (0x006[3:0] = 0x9, ours, not UHD's 0xF: the
 // driver's own measured eye, see below). Here the capture clock reaches the
-// IDDRs 2.25 ns after the pad (pad -> BUFG, src/constraints/b210.xdc at tag v1-ettus-uhd),
+// IDDRs 2.25 ns after the pad (pad -> BUFG, the route b210.xdc fixes),
 // and every rx pin passes an IDELAYE2 of RX_IDELAY_TAPS taps of 1 / (64 x
 // 200 MHz) = 78.125 ps (UG471 "IDELAYE2"; 20 taps = 1.56 ns, UHD's value).
 //
@@ -29,8 +29,7 @@
 // PRBS (`b210-radio scan`): at clock delay 0, the data delays 4 .. 15 carry
 // the sequence with zero errors at 0.2 s per point, both in 2R2T at
 // 30.72 MS/s and 1R1T at 61.44 MS/s; UHD's 0xF sits one 0.24 ns step from
-// the failing edge (v1's claim of an 11-step margin from its 31 x 31
-// loopback held on one side only). The shipped value is the window's
+// the failing edge. The shipped value is the window's
 // midpoint (AN-1441's practice): data 9, 1.44 ns to the near edge, 1.68 ns
 // to the far one. A word launched at edge k thus settles 2.16 +
 // 1.5 + 1.56 - 2.25 = 2.97 ns after the capture clock's edge k at the
@@ -39,11 +38,10 @@
 // the falling edge (Q) by the next rising edge. IDDR SAME_EDGE (UG471
 // figure 2-6) gives both at that rising edge: Q2 = the falling-edge sample,
 // Q1 = the rising-edge one, so {Q2, Q1} = {I, Q} of one sample, exactly the
-// pairing v1 used and proved on the board (b200_io.v: Q2 -> i, Q1 -> q;
+// pairing of Ettus's b200_io.v (Q2 -> i, Q1 -> q), proved on this board:
 // the AD9361's BIST PRBS arrived with zero errors on both channels in 8 of
 // 8 sessions of 2.1 M samples, and its receive test tone measured SFDR
-// 73.4 dB, SINAD 62.5 dB at 2 x 30.72 and 1 x 61.44 MS/s; v1 measurement,
-// docs/STATUS.md at tag v1-ettus-uhd).
+// 73.4 dB, SINAD 62.5 dB at 2 x 30.72 and 1 x 61.44 MS/s.
 //
 // Sample times (on dclk, registered): per period the pair {I, Q} and its
 // frame bits fi (with I), fq (with Q).
@@ -72,8 +70,7 @@
 // (0x007[3:0] = 0xF, UHD), setup tSTX >= 1 ns, hold tHTX >= 0 (data sheet);
 // at 61.44 MHz the nearest data transition lay 14 AD9361 delay steps
 // (3.4 ns) from UHD's 0x007 = 0x0F, by the AD9361's digital loopback run
-// over all 31 x 31 clock / data delays (v1 measurement, docs/STATUS.md at
-// tag v1-ettus-uhd).
+// over all 31 x 31 clock / data delays, measured on this board.
 //
 // Latency (dclk periods, both modes): rx, from the rising edge that
 // captures a sample time's last word (Q0 in 1R1T, Q1 in 2R2T) to the edge

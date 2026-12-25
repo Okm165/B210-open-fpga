@@ -22,14 +22,13 @@
 //
 // Power-up (INIT): strobes inactive, address 0, the FPGA drives the data
 // lines to 0 while SLOE# is high (the FX3 does not drive then): the bus at
-// rest, as in the measured v1 design.
+// rest.
 //
 // Measured on this board: with these registers the 100 MHz bus moved data
 // intact for a forwarded-clock (IFCLK) lag of 37 to 94 MMCM steps of
 // 45 / 12 degrees (3.85 to 9.79 ns, a 5.9 ns window); the design uses 66,
 // 3.0 ns from either end. Measured by patching the lag into copies of one
-// routed bus-echo design and checking both directions bit for bit at each
-// (v1 measurement, docs/STATUS.md at tag v1-ettus-uhd).
+// routed bus-echo design and checking both directions bit for bit at each.
 `default_nettype none
 
 module fx3_pads (

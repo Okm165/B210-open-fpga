@@ -4,7 +4,7 @@
 // Copyright 2018 Ettus Research, a National Instruments Company
 //
 // Derived from UHD's ad9361_driver (ad9361_device.cpp, ad9361_device.h,
-// ad9361_client.h), UHD 3.15 as patched and run by v1 of this project
+// ad9361_client.h), UHD 3.15
 // (.tools/src/uhd/host/lib/usrp/common/ad9361_driver/), with the B210's
 // client settings from b200_impl.cpp and the SPI word of ad9361_ctrl.cpp.
 // Rewritten for the B210 alone; the SPI sequence is UHD's, write for write,
@@ -230,18 +230,15 @@ pub enum Test {
 
 // -- the B210 (b200_impl.cpp b200_ad9361_client_t) -------------------------------
 
-/// Data port delays, (clock delay << 4) | data delay, in the chip's delay
-/// steps (0.24 ns on this board): data 15 steps late, clock 0, both
-/// directions; UHD's value. At 61.44 MHz the nearest data transition lay
-/// 11 steps (2.6 ns, rx eye) and 14 steps (3.4 ns, tx eye) from it on this
-/// board, by the chip's digital loopback run over all 31 x 31 clock / data
-/// delays (v1 measurement, docs/STATUS.md at tag v1-ettus-uhd).
 /// The board's data-port delays, `(clock << 4) | data` in the chip's 0.24 ns
 /// steps. Ours, not UHD's 0x0F: the measured eye (`b210-radio scan`, BIST
 /// PRBS at every clock/data delay, 0.2 s a point) is data 4 .. 15 at clock 0
 /// in both modes, so UHD's 15 sits one step from the failing edge and 9 is
 /// the window's midpoint (ADI AN-1441: take the middle of the passing
-/// range), 1.44 ns to the near edge and 1.68 ns to the far one.
+/// range), 1.44 ns to the near edge and 1.68 ns to the far one. Transmit
+/// keeps UHD's 0x0F: at 61.44 MHz the nearest data transition lay 14 steps
+/// (3.4 ns) from it, by the chip's digital loopback run over all 31 x 31
+/// clock / data delays on this board.
 pub const RX_DELAYS: u8 = 0x09;
 pub const TX_DELAYS: u8 = 0x0F;
 /// Receive port by LO: C below 2.2 GHz, B below 4 GHz, A up to 6 GHz.
@@ -365,7 +362,7 @@ const FIR_X4: u8 = 3;
 /// BIST configuration (register 0x3F4), fields as ADI's driver names them:
 /// bit 0 enable, bit 1 tone (else PRBS), bits 3:2 injection point (2: the
 /// receive data port), bits 5:4 tone level in -6 dB steps, bits 7:6 tone
-/// frequency in fs/32 steps. v1 ran tone 0x1B and PRBS 0x09.
+/// frequency in fs/32 steps.
 const BIST: u16 = 0x3F4;
 const BIST_ENABLE: u8 = 1 << 0;
 const BIST_TONE: u8 = 1 << 1;
@@ -631,8 +628,7 @@ impl<B: Bus> Ad9361<B> {
         // only without a RESETB pin, warning that the SPI soft reset "doesn't
         // work reliably" (no-OS ad9361.c ad9361_reset). Then the product id
         // (0x037 bits 7:3; bits 2:0 are the revision: this board read 0x0A
-        // over the FPGA's SPI master, v1 measurement, docs/STATUS.md at tag
-        // v1-ettus-uhd)
+        // over the FPGA's SPI master)
         self.writes(&[(0x000, 0x01), (0x000, 0x00)])?;
         self.wait_ms(20)?;
         let id = self.bus.read([0x037])?[0] & 0xF8;

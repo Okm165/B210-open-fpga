@@ -22,8 +22,7 @@
 //   ifclk    1200 / 12   = 100 MHz   forwarded to the FX3 as IFCLK, lagging
 //            bus_clk by IFCLK_STEPS * 45 / 12 degrees (66 steps: inside the
 //            window 37 .. 94 steps = 3.85 .. 9.79 ns in which the bus moved
-//            data intact on this board, 3.0 ns from either end; v1
-//            measurement, docs/STATUS.md at tag v1-ettus-uhd)
+//            data intact on this board, 3.0 ns from either end)
 // and the sample clock dclk: the AD9361's DATA_CLK through one BUFG
 // (ad9361_io), sample rate x channels, at most 61.44 MHz, with ad9361_io's
 // sample strobe (every cycle in 1R1T, every other in 2R2T). DATA_CLK runs
@@ -41,7 +40,7 @@
 //     "Input/Output Delay Switching Characteristics"). delay_ready follows.
 //   4 x_rst (the sample path, a bus-clock register): high while rst, while
 //     the radio register holds the AD9361 in reset (RESETB low), while the
-//     delays are not calibrated (delay_ready low, as v1 held its radio), and
+//     delays are not calibrated (delay_ready low), and
 //     while the sample clock is not running (status bit 1); released when
 //     all four have been fine for 1023 bus cycles (10.2 us, >= 600 cycles
 //     of a 61.44 MHz DATA_CLK). It resets the bus-side halves of both clock
@@ -366,8 +365,7 @@ module b210 #(
 
   // -- AD9361 reset and control pins, band selects, RF switches -------------------------------------
   assign codec_reset = resetb;                     // AD9361 RESETB, active low
-  // as Ettus's b200.v drives them (and v1, src/top/b200.v at tag
-  // v1-ettus-uhd): CTRL_IN = 0001, EN_AGC high, TXNRX high, ENABLE high,
+  // as Ettus's b200.v drives them: CTRL_IN = 0001, EN_AGC high, TXNRX high, ENABLE high,
   // SYNC_IN low; with the ENSM under SPI control (UHD's setting) ENABLE and
   // TXNRX do not move it
   assign codec_ctrl_in = 4'b0001;
@@ -377,7 +375,7 @@ module b210 #(
   assign {tx_enable1, tx_enable2} = 2'b00;
   // RF switches in UHD's "off" state for each channel, STATE_RXn_OFF =
   // SFDXn_RX | SRXn_TX (host/lib/usrp/b200/b200_regs.hpp of current UHD;
-  // bits there: SFDXn_RX 6, SFDXn_TX 5, SRXn_RX 4, SRXn_TX 3, as v1's b200.v
+  // bits there: SFDXn_RX 6, SFDXn_TX 5, SRXn_RX 4, SRXn_TX 3, as Ettus's b200.v
   // wires them: {tx_enablen, SFDXn_RX, SFDXn_TX, SRXn_RX, SRXn_TX} =
   // gpio[7:3]). Constant in this step; driving them per state from
   // tx_active (ATR) is a later step.

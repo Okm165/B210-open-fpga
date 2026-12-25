@@ -52,8 +52,7 @@ pub const RUN: u32 = RESETB | TWO_R2T;
 
 /// The AD9361 product id register and the value this board reads and the
 /// driver's `mock::settled` rule answers: product 0x08 (bits 7:3),
-/// revision 2 (bits 2:0) (v1 measurement, docs/STATUS.md at tag
-/// v1-ettus-uhd).
+/// revision 2 (bits 2:0).
 pub const PRODUCT_ID: u16 = 0x037;
 pub const PRODUCT_ID_VALUE: u8 = 0x0A;
 

@@ -9,7 +9,7 @@ between them is docs/PROTOCOL.md.
 Scope (definition of done): 2 RX + 2 TX at 2 x 30.72 MS/s and 1 x 61.44 MS/s,
 full duplex, lossless; every setting over USB through one configuration;
 clocks with measured margin; LEDs; stock FX3 firmware unchanged; no UHD,
-no Ettus RTL, no Python (v1, on UHD, is the tag `v1-ettus-uhd`).
+no Ettus RTL, no Python.
 
 This file is the record of *why* - decisions and the measurements that
 back them. It is not a manual: the code's module headers state each

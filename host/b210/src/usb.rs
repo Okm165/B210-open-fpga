@@ -145,7 +145,7 @@ const FIRMWARE_POLL: Duration = Duration::from_millis(100);
 /// while leaving the upper half for kernel threads that must preempt it.
 /// The streaming threads are not pinned to a CPU: pinning the streaming
 /// process to the USB interrupt's CPU made loss worse at 2 RX x 30.72 MS/s
-/// on this board (v1 measurement, docs/STATUS.md at tag v1-ettus-uhd).
+/// on this board.
 const RT_PRIORITY: i32 = 50;
 
 /// `usbfs_memory_mb` is counted in 2^20-byte MiB (drivers/usb/core/devio.c);

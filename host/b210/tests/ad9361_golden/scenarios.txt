@@ -6,7 +6,7 @@
 [init]
 init
 
-# v1's usual configuration: 2 x 2 channels at 30.72 MS/s
+# the usual configuration: 2 x 2 channels at 30.72 MS/s
 [b210_30m72_2r2t]
 init
 rate 30.72e6

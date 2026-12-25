@@ -23,7 +23,7 @@
 // from `done` to the next frame; 0 for the ADF4001, which has no output.
 // The deselected device's pins stay idle: CS high, SCLK and MOSI low.
 //
-// The two devices (UHD 3.15, the software that runs this board in v1):
+// The two devices (as UHD 3.15 runs them on this board):
 //   AD9361  SPI mode 1: SCLK idles low, SPI_DO changes tCO = 3 .. 8 ns
 //           after a rising edge (AD9361 data sheet Rev. F, p. 6, "SPI
 //           timing"), so it is taken at the falling edge, and SPI_DI is
@@ -32,14 +32,14 @@
 //           period >= 20 ns, high and low >= 9 ns, CS low to the first
 //           rising edge >= 1 ns, last falling edge to CS high >= 0, SPI_DI
 //           setup 2 ns, hold 1 ns.
-//           Rate: v1 ran it at 1 MHz (b200_regs.hpp AD9361_SPI_RATE = 1e6
+//           Rate: UHD runs it at 1 MHz (b200_regs.hpp AD9361_SPI_RATE = 1e6
 //           from the 100 MHz bus clock): HALF0 = 100 MHz / (2 x 1 MHz) = 50.
 //   ADF4001 data taken on the rising edge, MSB first; LE (pll_ce) high
 //           loads the 24-bit shift register into the latch its two low
 //           bits select (ADF4001 data sheet, "Timing characteristics":
 //           data setup t1 >= 10 ns, hold t2 >= 10 ns, CLK high t3 and low
 //           t4 >= 25 ns, last CLK to LE high t5 >= 10 ns, LE high t6 >=
-//           20 ns). v1 ran it at 10 kHz, "slow for large time constant on
+//           20 ns). UHD runs it at 10 kHz, "slow for large time constant on
 //           spi lines" (b200_regs.hpp ADF4001_SPI_RATE = 10e3):
 //           HALF1 = 100 MHz / (2 x 10 kHz) = 5000.
 // Both cases meet every limit with H >= 3 at 100 MHz: CS to the first

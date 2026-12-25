@@ -2,25 +2,25 @@
 #
 # b210.xdc - pins and clocks of fpga/rtl/b210.v (step 2), for nextpnr.
 #
-# Pin lines are the board's map as v1 used and measured it (file
-# src/constraints/b210.xdc at tag v1-ettus-uhd), only for the pins this top has. nextpnr does
+# Pin lines are the board's map as measured on it, only for the pins this
+# top has. nextpnr does
 # not time the external interfaces; the FX3 bus timing is fixed by I/O-block
 # registers and the IFCLK phase measured on the board (fx3_pads.v, b210.v),
 # the AD9361 sample port by I/O-block registers (IDDR / ODDR), the fixed
 # input delay and the AD9361's delay settings, measured on the board
 # (ad9361_io.v).
 #
-# Clocks: the 40 MHz reference; bus_clk 100 MHz, an MMCM output by net name
-# (as in v1); the AD9361's DATA_CLK on its pad, 61.44 MHz at most (v1 line
-# 22). nextpnr carries a pad's clock through the input buffer and the BUFG,
-# so the data clock's domain is the BUFG's output net, dclk; the 200 MHz
+# Clocks: the 40 MHz reference; bus_clk 100 MHz, an MMCM output by net
+# name; the AD9361's DATA_CLK on its pad, 61.44 MHz at most. nextpnr
+# carries a pad's clock through the input buffer and the BUFG, so the data
+# clock's domain is the BUFG's output net, dclk; the 200 MHz
 # IDELAYCTRL reference (MMCM 1200 / 6) clocks no flip-flop.
 create_clock -period 25.000 [get_ports codec_main_clk_p]
 create_clock -period 10.000 [get_nets bus_clk]
 create_clock -period 16.276 [get_ports codec_data_clk_p]
 
-# The data-clock BUFG on the bottom-row site v1 used (v1 line 41,
-# b200_io_i0.bufr_rx_clk): codec_data_clk_p (AB16, IO_L12P_T1_MRCC_32, a
+# The data-clock BUFG on a bottom-row site (as Ettus's b200_io places its
+# rx clock buffer): codec_data_clk_p (AB16, IO_L12P_T1_MRCC_32, a
 # clock-capable pad) reaches BUFGCTRL_X0Y1 through CCIO -> CK_IN -> the
 # BUFG cascade, so the capture clock passes exactly one global buffer, the
 # placement the receive eye was measured with (ad9361_io.v).
@@ -43,7 +43,7 @@ set_max_delay -datapath_only -from [get_clocks dclk] -to [get_clocks bus_clk] 8.
 # programmable clock / data delays (0x006, 0x007) or the board. For
 # documentation and for a tool that times I/O: nextpnr does not (it
 # skips these commands with a warning, and scripts/build.sh reads only the
-# set_max_delay lines); v1 had none.
+# set_max_delay lines).
 create_generated_clock -name fb_clk -source [get_pins radio.o_fb/C] -multiply_by 1 [get_ports codec_fb_clk_p]
 set_input_delay -clock [get_clocks codec_data_clk_p] -max 1.500 [get_ports {rx_codec_d[*]}]
 set_input_delay -clock [get_clocks codec_data_clk_p] -min 0.000 [get_ports {rx_codec_d[*]}]
@@ -193,7 +193,7 @@ set_property LOC B20 [get_ports cat_mosi]
 set_property IOSTANDARD LVCMOS18 [get_ports cat_mosi]
 set_property LOC G22 [get_ports cat_miso]
 set_property IOSTANDARD LVCMOS18 [get_ports cat_miso]
-# AD9361 control pins (v1 lines 242 .. 249, 277 .. 284)
+# AD9361 control pins
 set_property LOC E23 [get_ports codec_en_agc]
 set_property IOSTANDARD LVCMOS18 [get_ports codec_en_agc]
 set_property LOC E22 [get_ports codec_enable]
@@ -210,7 +210,7 @@ set_property LOC C21 [get_ports {codec_ctrl_in[2]}]
 set_property IOSTANDARD LVCMOS18 [get_ports {codec_ctrl_in[2]}]
 set_property LOC A23 [get_ports {codec_ctrl_in[3]}]
 set_property IOSTANDARD LVCMOS18 [get_ports {codec_ctrl_in[3]}]
-# AD9361 sample port, bank 32 (v1 lines 285 .. 340)
+# AD9361 sample port, bank 32
 set_property LOC Y18 [get_ports {tx_codec_d[0]}]
 set_property IOSTANDARD LVCMOS18 [get_ports {tx_codec_d[0]}]
 set_property LOC Y17 [get_ports {tx_codec_d[1]}]
@@ -267,7 +267,7 @@ set_property LOC AB17 [get_ports tx_frame_p]
 set_property IOSTANDARD LVCMOS18 [get_ports tx_frame_p]
 set_property LOC AC18 [get_ports codec_fb_clk_p]
 set_property IOSTANDARD LVCMOS18 [get_ports codec_fb_clk_p]
-# band-select switches (v1 lines 357 .. 366)
+# band-select switches
 set_property LOC H14 [get_ports tx_bandsel_a]
 set_property IOSTANDARD LVCMOS33 [get_ports tx_bandsel_a]
 set_property LOC G12 [get_ports tx_bandsel_b]
