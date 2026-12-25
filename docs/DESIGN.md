@@ -9,7 +9,7 @@ between them is docs/PROTOCOL.md.
 Scope (definition of done): 2 RX + 2 TX at 2 x 30.72 MS/s and 1 x 61.44 MS/s,
 full duplex, lossless; every setting over USB through one configuration;
 clocks with measured margin; LEDs; stock FX3 firmware unchanged; no UHD,
-no Ettus RTL, no Python.
+no Ettus RTL, no Python (v1, on UHD, is the tag `v1-ettus-uhd`).
 
 This file is the record of *why* - decisions and the measurements that
 back them. It is not a manual: the code's module headers state each
@@ -53,33 +53,21 @@ way in.
   their time or at once; 0 to the DAC when idle and in an underflow gap.
 - **command**: executes a command packet's operations (WRITE, READ, SPI,
   WAIT, POLL), one result per operation.
-- **Benches**: one file per module in fpga/tests, each case stating the
-  result it must give (`fpga/tests/run.sh`, 99 cases). A bench that cannot
-  fail is not a test: gray_sync's case sends the *binary* counter through a
-  2 ns skew between its low bits - the mix the Gray code exists to prevent -
-  and the bench must catch it (874 errors: values ahead of the source,
-  backwards moves, a wrong final value after 600 steps); the same skew on
-  the Gray code passes, which is the property the timestamp rests on.
-  The bench also starts the counter at a value with the low bit of every
-  16-bit chunk set: chunk k's parity is bit 16k of the count, so a run from
-  zero leaves every cross-chunk parity zero and a broken parity above it
-  invisible - measured with the mutation campaign, where XOR -> AND in the
-  chunk-parity stage survived the bench until the base changed. All three
-  gray_sync mutants (one per conversion stage) are now killed by this bench
-  alone, without the heavyweight sample_domain bench that used to be the
-  only cover.
-  `scripts/mutate.sh` measures how far the benches reach: 96.8% of 378
-  mutants killed, counted before the gray_sync bench was added, so it is a
-  floor.
-- **The build's record** is build/fpga/usrp_NAME.txt: the image hash, the
-  commit it was built from (a dirty tree is marked), the tool and chipdb
-  hashes, and the timing sign-off - Fmax per clock against its constraint
-  and the two crossing bounds. build/fpga/logs/ is scratch: a log left
-  there by an earlier attempt can name a different result (one such said
-  76.72 MHz for bus_clk while the deployed manifest says 108.67 MHz), so a
-  timing claim cites the manifest, never a leftover log.
 - **regs**: the register map, all on the always-running bus clock.
 - **events**: counter increases into event packets.
+- **Benches**: one file per module in fpga/tests, each case stating the
+  result it must give (`fpga/tests/run.sh`, 99 cases). A bench that cannot
+  fail is not a test: gray_sync's case also sends the *binary* counter
+  through a 2 ns skew between its low bits, which the bench must catch
+  (874 errors) and the Gray code must survive. It starts the counter with
+  the low bit of every 16-bit chunk set, because from zero every
+  cross-chunk parity is zero and a broken parity stage is invisible
+  (found by the mutation campaign).
+- **The build's record** is build/fpga/usrp_NAME.txt: the image hash, the
+  commit (a dirty tree is marked), the tool and chipdb hashes, and the
+  timing sign-off: Fmax per clock against its constraint and the two
+  crossing bounds. A timing claim cites it, never a log in
+  build/fpga/logs/, which an earlier attempt may have left.
 
 Clocks (`b210.v`): one MMCM from the 40 MHz reference, VCO 1200 MHz:
 bus clock 100 MHz, IFCLK 100 MHz lagging it by 66 steps of 45 / 12
@@ -139,8 +127,10 @@ src/
   bin/b210-radio.rs binary `b210-radio`: the AD9361 from a configuration file (id, apply, peek, reset)
 tests/ad9361_golden.rs   the driver against UHD's C++ traces
 examples/config.toml     every configuration key
-examples/config-144mhz.toml the 2 m band in the widest window, rx only
 examples/stream.rs       the minimal end-to-end client: bring-up, apply, stream, Check
+examples/rf_tone.rs      the duplex client: a tone through the RF TX port, measured on rx
+examples/amateur/        receive windows: the 2 m band, the ISS on 2 m and 70 cm
+examples/cellular/       receive windows: mobile-network downlinks band by band, and their decoding
 ```
 
 ## Code standard (Rust and Verilog alike)
@@ -158,328 +148,166 @@ examples/stream.rs       the minimal end-to-end client: bring-up, apply, stream,
 - Documentation lives in the code (module headers, comments), PROTOCOL.md
   and this file; nothing else.
 
-## Order of work (each step proven on the board)
+## Measured on the board
 
-1. FPGA bus master, packets, rings, control, with the test-pattern source;
-   Rust usb + proto. Proof: lossless pattern both ways at full rate,
-   sequence and time exact (`b210 rx-test`, `b210 loop-test`). Done on the
-   board.
-2. AD9361 data path: ad9361_io in the top on the AD9361's data clock, the
-   Rust ad9361 driver on the board. Done on the board (build 9,
-   `d346cc5`; re-run on build 10, `f30268d`, after the tx rule below):
-   config applied from the TOML with every poll ok; pattern
-   lossless at 2 x 30.72 MS/s (sc12 and sc16) and 1 x 61.44 MS/s; full
-   duplex loopback 307.2 M samples back at exactly their ticks in 10 s
-   (2 channels) and 5 s (1 channel at 61.44 MS/s). A 0 dBFS tone exposed a
-   bug in the test tone's conjugate channel: -(-2048) is +2048, outside the
-   12-bit codes, and the wire wraps it to -2048, so 216,090 values
-   mismatched and the capture failed as "stream not clean". value() now
-   clamps the conjugate to +2047 (the nearest code); measured after: 0
-   dBFS is bit exact (0 bad values) and is then refused for saturation
-   with the intended message, while -1 dBFS is unchanged (SNR 73.0 dB,
-   ENOB 12.01, 0 bad values). A 3 s radio capture
-   kept 89.0 M sample times per channel with nothing lost. Clocks
-   104.24 / 104.11 MHz, both crossings 2.14 and 1.78 ns against the
-   8.00 ns bound. First real RF (2.45 GHz, 40 / 35 dB gain, no antenna):
-   rms -59.2 / -61.6 dBFS, floor -134 dBFS/Hz, DC -151 dBFS, no tone;
-   the two ambient carriers repeat at their absolute frequencies and moved
-   when the LO moved 100 kHz, so they are external; with no coherent input
-   the I/Q balance figure is the signal's, not the receiver's (quality.rs).
-   With an antenna: a station at 100.0 MHz (found at -0.5 MHz from a
-   100.5 MHz LO, still at 100.0 from a 100.6 MHz LO: external by the LO-shift
-   test) rose 65 dB for 70 dB of rx gain, so the gain control is 1:1; the
-   chip's own output floor is about -134 dBFS/Hz, which is why at 2.45 GHz
-   nothing moves below ~45 dB gain and the example config now asks 60/55 dB.
-   No clipping (peak -13.1 dBFS), DC -106 dBFS, image rejection 55-62 dB
-   (that run had RX IQ tracking off, the plan bug found later: 78-93 dB
-   with it on).
-   At 2.45 GHz one 0.5 ms broadband burst (Wi-Fi-like) reached -0.8 dBFS
-   with no clipping and no overflow; it appeared on channel 0 only and not
-   in a 5 s capture, so it is an external emitter, not the data path.
-   A band survey with the antenna (all 2-channel captures, LO-shift test
-   where a station is named, gain steps 1:1 confirmed on every band):
-   - FM band (LO 100.5 MHz, 5 MHz BW): crowded. At 70 dB gain the 12-bit
-     rail is exceeded (max |x| = 2048 > 2047, 1.8% of values within 8 LSB of
-     the rail) - the band overloads the converter; at 55 dB the peak is
-     -3.6 dBFS and at 45 dB -12.8 dBFS, clean. The strongest station is at
-     99.4 MHz (carrier -12 dBFS at 70 dB): it moved -0.5 MHz when the LO
-     moved +0.5 MHz. The tone-based SNR/SFDR figures are meaningless in a
-     crowded band (many stations, so SNR < 0 dB is expected, not a defect).
-   - 2.45 GHz ISM: broadband bursts (Wi-Fi/Bluetooth), ch0 rms -43.6 dBFS
-     at 60 dB, no clipping, no tone.
-   - 1.575 GHz (GPS L1, nominally quiet): input-referred level close to the
-     ISM band's, and 17.6 dB of a 20 dB gain cut follows it, so it is ~88%
-     external broadband energy, not the converter floor.
-   - The receiver's own floor: at 1 x 30.72 MS/s with a 20 MHz analog
-     filter, the output of an empty channel is -62 dBFS rms (1.2 codes,
-     crest 12 dB) for every gain index from 0 to 40, then follows the
-     analog input at about 0.9 dB per step up to 76. Three measurements
-     put that floor inside the chip, not at the antenna: it is the same
-     at 1.5 GHz and 2.45 GHz (-61.9 vs -61.7 at index 10), it moves 2.8 dB
-     when the analog bandwidth goes 2 -> 30 MHz (thermal noise would move
-     11.8 dB), and it moves 1.4 dB when the rate goes 30.72 -> 3.84 MS/s.
-     It is not the gain table (registers read back 10/20/40/70 at 0x109,
-     manual mode 0x0FA = 0xE0, and the table bytes and load sequence equal
-     UHD's) and not the rx IQ tracking (0x169 = 0xcf/0x00/0x0f give the
-     same floor). Consequence: below ~45 dB the gain index buys headroom,
-     not sensitivity, which is why the example asks 60/55 dB. The floor is
-     ~10 effective bits through the analog path, against 11.7 through the
-     digital one (the BIST tone); a calibrated RF source is needed to say
-     whether that is the chip or this board, so it stays an open number,
-     not a claim. The data sheet has no ENOB to compare against: ADI
-     answers that the AD9361's ADC is sigma-delta and "ENOB will vary
-     depending on the configuration of the sigma delta ADC (depending on
-     OSR)" (EngineerZone 80646), so the number is a property of this rate
-     and filter, measured, not a specification to meet.
-   - `b210 capture` refuses a clipped ADC stream: it prints the per-channel
-     CLIPPING note (the same text `b210-plot` gives) and exits 1, because a
-     saturated capture is not a measurement of the input. Measured: the FM
-     config at 70 dB exits 1 (9.7% / 11.4% clipped), at 30 dB exits 0.
-     Refusal needs clipping at or above 1e-6 of the I/Q values
-     (`quality::CLIP_REFUSE`, about one clipped value per 64 x 16384
-     analysis block); below that the note says "isolated" and the capture
-     is kept - a soak found one rail code in 1.84 G values, which refused
-     the capture and advised a 47 dB gain cut before the rule was split in
-     two. The 47 dB came from the crest factor of that one sample, not
-     from the signal, so the gain advice is given only in the material
-     grade.
-   - The refusal is the ADC's alone. A digital source (--source pattern,
-     --source loopback) spans the code range by construction and is checked
-     bit for bit, so its rails are a fact to report, not a saturation: the
-     note names the fraction and the longest run and adds the gain advice
-     as the rule for an ADC input, and the capture exits 0. Measured: the
-     pattern (0.0488% at the rails, run 2) and a 0 dBFS tone (1.92%, run 1)
-     both exit 0; before this they exited 1 with "the ADC saturated" - a
-     false failure that made two of the four receive states uncapturable.
-   - `b210-plot --png PREFIX --sheet` composes the five views into
-     PREFIX_sheet.png: two per row in the order asked for, so all five make
-     spectrum | waterfall / time | hist / iq and an empty cell. The layout is
-     fixed and is the caption - the writer has no font and no dependency -
-     so one receive state is one file that no external tool (a Python/PIL
-     script, an image viewer's batch mode) had to make. The sheet is 1.09 MB
-     (1608 x 680, stored deflate: the same bytes as the raw pixels) against
-     175 KB for a single view; size was not worth a compressor.
-   - A stream that lost sample times is not analysed: the file is a splice
-     of two stretches, so its spectrum is not the spectrum of one record.
-     `capture` prints whether the FPGA announced the drop in OVERFLOW
-     headers (the host fell behind) or a gap came unannounced (the data
-     path lost it), writes the sidecar with the count, and exits 1 before
-     the analysis. `b210-plot` prints "SPLICE: its capture lost N sample
-     times ..." for such a file, so an archived splice is never read as a
-     measurement. Measured: a capture run while the RTL gate compiled lost
-     602,888 sample times with OVERFLOW set, then a repeat under no CPU
-     load kept 58.27 M with 0 lost.
-   - The incremental plan was checked on the chip, not only against the
-     mock: apply B --from A and then read every AD9361 register 0x000 ..
-     0x2FF, against a fresh apply B read the same way. Registers that
-     differ between two identical full applies (temperature, live status
-     the driver never writes, per-run calibration results: 15 of them) are
-     not evidence; of the rest, the only settings that differed were RX2's
-     gain and TIA registers with RX2 disabled, the TX VCO divider with TX
-     off, the TX quadrature calibration scratch index (0x0AA), and - the
-     one real finding - 0x169: `apply` left RX IQ tracking off (0xC0).
-     The chains-on step runs the TX quadrature calibration, which disables
-     tracking, and the plan puts chains on after the LOs, where UHD's
-     tune() would have re-enabled it. On one station at 30.72 MS/s, 50 dB
-     gain: image rejection 49.3 dB with tracking off, 78.9 dB with it on
-     (93.2 dB after the fix, same capture settings). The plan now
-     re-enables tracking after every chains change with rx on - init leaves
-     it off too, so an rx-only config has nothing else to turn it on
-     (measured: 78.6 dB after the fix). A driver unit test pins the
-     calibration's 0xC0, a device test the plan's 0xCF for a full and for
-     an rx-only apply, and the golden traces are unchanged (UHD's own
-     set_active_chains also leaves tracking off; only its later tune()
-     differs from our order). The same register comparison was run across
-     the other transitions (2 x 2 -> 1 x 1 at 61.44 MS/s, and 2 x 2 ->
-     rx-only): the remaining differences are the disabled direction's
-     gains, TIA and filter values, the TX VCO divider with TX off, the
-     calibration scratch 0x0AA, calibration readback (0x0C7 .. 0x0C9,
-     0x090 .. 0x09D, 0x0A7/0x0A8), and the LO fractional word by one LSB
-     (80 MHz / 2^24 = 4.8 Hz) after a rate change.
-   - `b210 capture` analyses its file in bounded memory (`quality::
-     analyze_file`: one pass for the sums, one for the DC-removed power and
-     peak, one read per spectrum segment), so a long capture no longer costs
-     4 bytes per sample time plus the file in RAM. Measured on a 30 s
-     2 x 30.72 MS/s sc12 capture (3.7 GB per channel as a Vec<i16>): peak
-     RSS 9.9 MB, same 918,449,400 sample times, every header checked. The
-     file path and the in-memory path share the moment sums, the level and
-     the Welch segment code, and a test requires their reports to be
-     identical, not merely close. `b210-plot` reads only the selected
-     interval (t0/t1), and `--view report` streams it through
-     analyze_file_range: a report on a 233 MB channel peaks at 3.3 MB, and
-     its text equals the in-memory report of the same window. The drawing
-     views (spectrum, waterfall, time, hist, IQ) hold their interval,
-     because they draw its samples.
-   - Soak (30.72 MS/s, sc12, both channels): 60 s of the pattern stream is
-     1,840,041,456 sample times with 0 lost and every counter 0; 30 s of
-     the tx loopback is 921,600,000 samples back at exactly their ticks;
-     a 30 s radio capture keeps 918,449,400 sample times per channel with
-     0 lost, 0 bad values and 1 value at the code rail in 1.84 G (the
-     isolated grade above). The longer run: 300 s of the pattern is
-     9,212,807,912 sample times, 0 lost, every counter 0, and 120 s of the
-     full-duplex tx loopback is 3,686,400,000 samples back at exactly their
-     ticks (OVERFLOW, UNDERFLOW, LATE, SEQ_ERROR, BAD_PACKET and
-     rx_cdc_lost all 0, one BURST_ACK). Before and after those ~7 minutes
-     the radio floor is unchanged (ch0 -42.9 -> -43.3 dBFS, ch1 -49.7 ->
-     -49.8) and RX IQ tracking stays on.
-   - The rx gain surface 0 .. 76 stands at every band: ADI's per-band
-     "maximum gain" (73 / 71 / 62 dB) is not a clamp on the table index -
-     at 2.45 GHz the measured noise floor rose 5.3 dB from index 70 to 76
-     (+4.9 from 60 to 65), so the extra rows carry gain. UHD clamps the
-     index at 76 only (set_gain), which is what the driver does too.
-   - Port asymmetry, resolved: on the FM band both ports receive the same
-     99.4 MHz station, ch1 about 8 dB stronger (tone -40.7 vs -49.0 dBFS
-     at 30 dB gain, -50.9 vs -59.4 at 20; ch0's falls below the detector
-     at 10). The first sweep's ch1 looked gain-independent and clipped at
-     14.7% for 45, 55 and 70 dB - that is a station far past full scale at
-     all three, not a gain-stage fault; the 0 .. 30 dB sweep is clean and
-     follows 1:1. So an earlier reading of "one antenna and the other port
-     open" is rejected: both ports are live, they differ by band (ch1 is
-     8 dB hotter at 100 MHz, ch0 6.4 dB hotter at 2.45 GHz), which is
-     coupling/orientation, not a data-path fault. At 50 dB gain the
-     strongest station is 104.1 MHz on ch0 and 99.4 MHz on ch1, each
-     moving 1:1 with its LO in the shift test: the two ports carry
-     different mixes of real stations.
-   The +/-1.31 MHz "pair" first reported as an internal spur was the
-   spectrum's own noise maxima: with 64 averaged segments the largest noise
-   bin sits 4-5 dB over the median (measured), and the plotter listed the
-   six strongest local maxima unconditionally. A peak is now a spur only at
-   floor + 10 dB (quality::SPUR_DB, with a gamma-noise test that also pins
-   the 6 dB case as noise); the 2.45 GHz captures then report none, while
-   the FM stations (about 40 dB over the floor) stay listed.
-   The mirror reading had the same shape of flaw one step further: a tone's
-   "mirror" was always read from a +-8-bin band at -f, but a tone within 2 x
-   8 bins of DC has that band over the DC lobe, so a DC offset was reported
-   as a component at the mirror frequency. Reproduced in a test (tone 9.4
-   bins from DC, DC offset 300/-200 codes): "MIRROR at -2.260 kHz, -17.5
-   dBc" where nothing sits at -f; the power is DC leakage. A mirror is now
-   measured only when its main lobe is disjoint from both the tone's and
-   DC's, and otherwise the report says so ("mirror not measurable"), with
-   no finding. Measured on the board through the loopback tone: 70.8 kHz
-   (9.4 bins of 4096 at 30.72 MS/s) reports "not measurable", 1.2342 MHz
-   reports "mirror -99.4 dBc". The same split appears on the antenna: with
-   the LO at 99.5 MHz and 30 dB gain (2 s, 58.26 M sample times per channel,
-   0 lost), channel 1's 99.4 MHz station sits at -100 kHz (13 bins) and the
-   report says "mirror not measurable" with no finding, while channel 0's
-   strongest component 3.5 MHz out still measures mirror -27.9 dBc and is
-   reported MIRROR - the same code, the geometry decides. (At 50 dB the
-   whole FM band clipped, peak -0.9/0.0 dBFS, ENOB ~2; the report's SEVERAL
-   COMPONENTS finding says those numbers are not the receiver's.)
-   The spur's kind is `Mirror` (not `Image`),
-   matching the finding's word: an I/Q image and a real signal there are
-   indistinguishable in one capture, and the LO-shift test is what decides.
-   No internal spur was found when moving through the band: with the LO
-   stepped 2.40 .. 2.50 GHz in 10 MHz steps (0.5 s each, 40 dB, 2.45 GHz
-   antenna), the floor stays -133.3 .. -134.3 dBFS/Hz (1.0 dB over 100 MHz)
-   and the only components above floor + 10 dB appear at 2410 and 2420 MHz,
-   each a cluster of lines about 1 MHz wide - modulated traffic, not tones.
-   No component recurs at a fixed baseband offset across the steps, which
-   is what an LO-independent (clock/DC/image) spur would do; the DC and
-   image handling is the mirror paragraph above. The analysis is also checked
-   for window artefacts by a test: one tone read at 1024, 2048, 8192 and
-   16384 FFT points and three segment offsets gives the same frequency
-   (within a bin), level (0.05 dB) and SNR (2 dB). The window and metrics
-   follow IEEE 1241-2010 section 8.8.1.2 (and NI's ADC measurement note):
-   7-term Blackman-Harris when the tone is not coherently sampled, ENOB =
-   (SINAD - 1.76 - tone dBFS) / 6.02, harmonics folded with the same bin
-   mapping as the signal. The impulsive threshold (crest > 20 dB) is
-   deliberately above the > 15 dB used for acoustic impulsiveness
-   (Pekkarinen & Starck), because a modulated RF carrier raises the crest
-   without being an impulse. The 2.45 GHz bursts are
-   real: in three 10 s captures, ch0 alone shows clusters of 204, 182 and
-   57 values >= 1500 codes (ch1, 6.4 dB cooler at this band, none), and a
-   5 s capture had exactly one sample time at the rail (frame 26 025 176,
-   Q = 2047 among 1413/1399) - a burst edge, not a data-path glitch: no
-   lost samples, no bad headers, and the PRBS eye test covers the pins.
-   The level also carries the longest clipped run, which separates a burst
-   edge from a one-sample excursion: the 10 s window whose only rail value
-   is the single sample above reports "(longest run 1 sample time)", while
-   a test's five-sample burst reports 5. The run is counted per sample time
-   (either I or Q at a rail).
-   Such a window is now named for what it is: a 43.4 dB crest factor (noise
-   is about 10-12 dB) with no clipping raises "IMPULSIVE: bursts or
-   transients dominate the peak, while the rms and the floor describe the
-   background between them" instead of leaving "NO TONE" and a near-full-
-   scale peak unexplained. A test pins both sides: noise alone has no
-   finding, four samples at 2000 codes in noise do.
-   The AD9361's own BIST tone (fs/32, -6 dBFS at the chip's rx port, so the
-   chip drives the pins the way RF does) now proves the pin capture at both
-   rates: 0.9600 MHz at -6.02 dBFS, SNR 67.9 dB, ENOB 11.70 on both
-   channels at 2 x 30.72 MS/s (2R2T), and 1.9200 MHz at the same level and
-   SNR at 1 x 61.44 MS/s (1R1T); the 12-bit limit at -6.02 dBFS is 68.0 dB,
-   so the capture is bit exact. `b210-radio test CONFIG tone|prbs|loopback|
-   none` selects it.
-   The TX RF path - the one stage the digital loopback never reaches - is
-   measured by `host/b210/examples/rf_tone.rs`: a +1 MHz complex tone at
-   -10 dBFS, transmitted with the tx gain at 89.75 (0 dB attenuation), is
-   received on the antenna at exactly +1.000 MHz (the rx and tx LOs agree
-   within the 1.875 kHz bin of a 16384-point spectrum) and follows the rx
-   gain at 0.91 and 0.96 dB per dB in two runs over 20 .. 70 dB (-65.0 ->
-   -19.4 and -66.9 -> -19.0 dBFS), with no clipping and no counter moved
-   once the burst had a 0.3 s lead (a 0.1 s lead underflowed the tx ring at
-   the start and put gaps in the tone). The example config's 29.75 dB of
-   tx attenuation puts the tone at the receiver's floor, so the tool asks
-   for a real transmit level. This is the only measurement that shows the
-   TX chain's RF output at all, and it confirms the gain steps against a
-   known signal rather than the ambient.
-   Artefacts across the frequency space, hunted with the antenna (a 5 MHz
-   LO sweep over 2.40 .. 2.50 GHz, 21 captures of 0.5 s at 30.72 MS/s,
-   gain 40): the floor stays within 0.9 dB (-133.4 .. -134.3 dBFS/Hz) and
-   not one capture has a component 10 dB above its floor - no internal
-   spur, no mirror of the ambient, nothing that moves with the window
-   instead of the RF. A second hunt with a *strong* signal - the rf_tone
-   example's +1 MHz tone at 0 dB tx attenuation, captured on air (the
-   example now writes the capture when given a prefix) - shows what a
-   strong carrier does: SNR 13.5 dB and ENOB 6.79, six spurs at
-   -32.6 .. -35.5 dBc scattered within +-2.2 MHz (none at a harmonic),
-   and the tone's mirror at -34.8 dBc. The control: the same band, same
-   gain, transmitter off, has no component above floor + 10 dB, so those
-   spurs are the *transmitter's* own spectrum - its phase-noise skirt
-   (the data sheet's 0.37 degrees rms integrated 100 Hz .. 100 MHz at
-   2.4 GHz) and spectral regrowth - received through the coupling, not a
-   receiver or analysis artefact. The mirror is the combined TX+RX
-   quadrature error: the digital path alone measures 70 .. 93 dBc, so the
-   RF path's image rejection is the TX's, and the rx tracking is already
-   at its floor. The analysis itself is excluded by the invariance test
-   and by the digital tone's SFDR 97.6 dBc: nothing there is ours.
-   The PRBS mode is checked bit by bit in the host (src/prbs.rs): the chip's
-   16-bit generator (taps {2,3,5..16}, ADI's BIST FAQ; Berlekamp-Massey on a
-   capture gives complexity 16 with the same taps) puts one bit per word and
-   per data line in bit 0, so each line's stream must obey
-   s[n] = s[n-2]^...^s[n-16]. Measured on the board: 110,320,320 bits at
-   2 x 30.72 MS/s sc16 and 110,276,672 at 1 x 61.44 MS/s sc12, 0 mismatches,
-   50.0% ones on both. A single-channel read of the 2R2T stream also passes:
-   decimating a maximal-length sequence by 2 is the same sequence shifted,
-   so that is not an error detector.
-   The rx eye, measured by our own scan (`b210-radio scan`: the BIST PRBS
-   at every chip clock/data delay, 0.2 s a point): the passing window at
-   clock delay 0 is data 4 .. 15 in both modes, so UHD's shipped 0xF sat one
-   0.24 ns step from the failing edge. The shipped value is now the window's
-   midpoint (ADI AN-1441's practice): 0x006 = 0x9, 1.44 ns to the near edge
-   and 1.68 ns to the far one; 1,216,224,240 bits of PRBS at the new point,
-   0 mismatches; the BIST tone unchanged (SNR 67.9 dB). The golden test
-   records it as the second allowed difference from UHD. The scan's point
-   count is a property of its dwell, not a constant: re-run four times at
-   0.02 s a point (2.5 M and 1.2 M PRBS bits a point) it gives 146, 148,
-   146, 149 of 256 at 2 x 30.72 and 152, 155, 154 at 1 x 61.44; every flip is at
-   clock 2/4/9/11/12/14, the window's edges, where a point's error rate is
-   around one per point's bit count, so it passes or fails by chance. The
-   stable result is the window (clock 0, data 4 .. 15) and 0x09 in it; the
-   tool now prints the bits a point, so a count is read with its dwell.
-   Mixed channel counts work: 2 rx + 1 tx at 30.72 MS/s applies with the
-   port in 2R2T (0x005 = 30720), the 2-channel pattern stream is clean, a
-   1-channel tx burst loops back exact (153.6 M samples), and a 2-channel
-   radio capture runs with the transmitter on. The single channel of a
-   direction is channel 0, so ch1 alone is rejected (a one-channel port
-   carries channel 0; before the check it applied and streamed channel 0
-   under the name ch1). The eye is measured by the driver's own scan, the
-   entry above.
-   Build 10 also carries the tx rule that a packet with samples but
-   neither START_OF_BURST nor an open burst is malformed (PROTOCOL.md 3.3):
-   playing it left the sample side in a burst the deframer could not end.
-3. Device API, configuration applied through config.rs, CLI rx / tx /
-   record; a board check in just.
-4. No Python, no v1 left in the tree (v1 is tag v1-ettus-uhd).
+Each entry is a property the code relies on and the measurement behind it.
+
+### Transport
+
+- The pattern stream is lossless at 2 x 30.72 MS/s (sc12 and sc16) and at
+  1 x 61.44 MS/s, and the full-duplex loopback returns every sample at its
+  tick (`b210 rx-test`, `b210 loop-test`).
+- Soak, 2 x 30.72 MS/s sc12: 300 s of the pattern is 9,212,807,912 sample
+  times, 0 lost, every counter 0; 120 s of the full-duplex loopback is
+  3,686,400,000 samples back at exactly their ticks; a 30 s radio capture
+  keeps 918,449,400 sample times per channel, 0 lost. The radio floor and
+  RX IQ tracking are unchanged across it.
+- A tx packet with samples but neither START_OF_BURST nor an open burst is
+  malformed (PROTOCOL.md 3.3): playing it left the sample side in a burst
+  the deframer could not end.
+- Mixed channel counts work: 2 rx + 1 tx at 30.72 MS/s applies in 2R2T,
+  streams clean, and a 1-channel tx burst loops back exact (153.6 M
+  samples). A one-channel direction is channel 0: `ch1` alone is rejected.
+- 20 ms of transfers in flight (`usb::DEPTH_MS_DEFAULT`, the most the stock
+  16 MiB usbfs limit holds). On a host at load 100 .. 170 and swapping, 2 s
+  at 61.44 MS/s into memory was whole in 98 of 100 runs at 20 ms and 86 of
+  100 at 8 ms (interleaved). Timed per transfer, the rx thread waits
+  4 .. 20 ms for a completion a few times a capture; what remains past
+  20 ms are stretches of 20 .. 90 ms in which the thread, real-time, is
+  neither running nor runnable: the host's, and no queue depth bounds them
+ .
+- nusb's event thread, which delivers every completion, inherits its
+  opener's scheduling, so `Usb::open` opens from a real-time thread. In
+  captures it made no measurable difference (26 of 30 whole without, 23
+  of 30 with); it stays because the stream's real-time threads wait on it.
+
+### The AD9361's pins
+
+- The chip's BIST tone (fs/32, -6.02 dBFS) reads SNR 67.9 dB, ENOB 11.70
+  on both channels in both modes; the 12-bit limit at that level is
+  68.0 dB, so the pin capture is bit exact (`b210-radio test CONFIG tone`).
+- The BIST PRBS is checked bit by bit (`prbs.rs`: taps {2,3,5..16}, each
+  data line obeys s[n] = s[n-2]^...^s[n-16]): 110,320,320 bits at
+  2 x 30.72 MS/s and 110,276,672 at 1 x 61.44 MS/s, 0 mismatches. A
+  one-channel read of a 2R2T stream also passes (a maximal-length sequence
+  decimated by 2 is itself, shifted), so that is no error detector.
+- The rx eye (`b210-radio scan`: the PRBS at every clock/data delay) is
+  clock 0, data 4 .. 15 in both modes. UHD's 0xF sat one 0.24 ns step from
+  the failing edge; the shipped value is the midpoint 0x9 (ADI AN-1441),
+  1.44 and 1.68 ns from the edges: 1,216,224,240 bits, 0 mismatches. It is
+  the golden test's second allowed difference from UHD. Points at the
+  window's edge pass or fail by chance at a short dwell (146 .. 149 of 256
+  at 0.02 s a point), so the tool prints the bits a point.
+
+### Configuration
+
+- The incremental plan was checked on the chip: apply B from A, then read
+  every register 0x000 .. 0x2FF, against a fresh apply of B. The one real
+  difference was 0x169: the TX quadrature calibration of the chains step
+  leaves RX IQ tracking off. The plan re-enables it after every chains
+  change with rx on: image rejection 49.3 dB off, 78.9 .. 93.2 dB on. A
+  driver test pins the calibration's 0xC0, a device test the plan's 0xCF.
+  What else differs is the disabled direction's gain, TIA and filter
+  values, the TX VCO divider with TX off, calibration scratch and
+  readback, and the LO fractional word by one LSB (4.8 Hz) after a rate
+  change.
+- The rx gain index runs 0 .. 76 at every band. ADI's per-band maximum
+  (73 / 71 / 62 dB) is not a clamp: at 2.45 GHz the floor rose 5.3 dB from
+  index 70 to 76. UHD clamps at 76 only, and so does the driver.
+- The gain is 1:1 on a signal (a station rose 65 dB for 70 dB), but the
+  chip has its own output floor: an empty channel is -62 dBFS rms for
+  every index 0 .. 40 (1 x 30.72 MS/s, 20 MHz filter), then follows the
+  input at 0.9 dB a step. It is inside the chip: the same at 1.5 and
+  2.45 GHz, 2.8 dB for a bandwidth of 2 -> 30 MHz (thermal noise would
+  move 11.8), 1.4 dB for 30.72 -> 3.84 MS/s; not the gain table and not
+  the IQ tracking. So below about 45 dB the index buys headroom, not
+  sensitivity. That is ~10 effective bits through the analog path against
+  11.7 through the digital one, an open number: ADI specifies no ENOB for
+  the sigma-delta ADC (EngineerZone 80646).
+- Both ports receive, and differ by band (ch1 8 dB hotter at 100 MHz, ch0
+  6.4 dB hotter at 2.45 GHz): coupling, not the data path.
+- The TX RF path (`examples/rf_tone.rs`): a +1 MHz tone at -10 dBFS and
+  full tx gain arrives at +1.000 MHz (the two LOs agree within a
+  1.875 kHz bin) and follows the rx gain at 0.91 .. 0.96 dB per dB over
+  20 .. 70. A burst needs a 0.3 s lead: 0.1 s underflowed the tx ring.
+
+### Capture
+
+- A clipped ADC is refused (exit 1) at 1e-6 of the I/Q values or more
+  (`quality::CLIP_REFUSE`); below that the note says "isolated" and the
+  capture is kept, without gain advice (one rail code in 1.84 G values
+  once advised a 47 dB cut). The FM band at 70 dB exits 1 (9.7 % / 11.4 %
+  clipped), at 30 dB exits 0.
+- The refusal is the ADC's alone. A digital source spans the code range by
+  construction and is checked bit for bit: the pattern (0.0488 % at the
+  rails) and a 0 dBFS tone (1.92 %) exit 0.
+- The test tone's conjugate channel clamps to +2047: -(-2048) wraps on the
+  wire (216,090 mismatched values at 0 dBFS before).
+- A stream that lost sample times is a splice and is not analysed.
+  `capture` says whether the FPGA announced the drop (OVERFLOW headers:
+  the host fell behind) or not (the data path lost it), writes the count
+  into the sidecar and exits 1; `b210-plot` marks such a file SPLICE.
+- A capture is `seconds x rate` sample times counted from its first
+  packet, not a stretch of wall time: the stream's start (the endpoint
+  flush alone waits up to 100 ms) otherwise shortens the record. 0.1 s at
+  61.44 MS/s kept 16,368 of 6,144,000 sample times by the clock, and
+  keeps exactly 6,144,000 now.
+- The rate in the sidecar is the median of 7 one-millisecond windows
+  (`regs::sample_rate`). One window read 61,441 kS/s for 61.44 MS/s:
+  16 ppm wrong in every frequency computed from the file.
+- The disk never stops the radio. The rx loop queues up to 1 GiB of
+  packets for the file writer (4.4 s at the highest rate) and reuses the
+  written buffers, so it allocates only while the queue grows. With the
+  file stalled for 2 s during a 4 s capture at 61.44 MS/s: a 67 MB queue
+  lost 92.6 M sample times, 1 GiB with fresh buffers 4.9 .. 6.3 M, 1 GiB
+  with reused buffers 0 (3 of 3). A disk that stays slower than the
+  stream needs a capture that fits the queue, or a file in memory
+  (`--out /dev/shm/...`).
+- The queue's buffers are made and touched before the stream starts (as
+  many as the capture needs, up to the 1 GiB). Taking them as the queue
+  grew, on a host short of memory, stalled the rx callback 27 .. 146 ms in
+  8 of the 13 lost captures of 90; with them made first, no callback took
+  more than 0.1 ms.
+- The rx loop copies nothing for the writer: the callback gets the loop's
+  own unpacked buffer and swaps a written one in. With other jobs taking
+  the memory bandwidth every copy ran 10x slower and the thread, busy 1.9
+  .. 3.2 s of a 2 s capture, fell behind with no wait over 4 ms (5 losses
+  of 40). Interleaved, 20 ms deep: 40 of 40 whole with the swap, 39 of 40
+  with the copy; pattern and loopback at 15.36 MS/s, 6 of 6 with every
+  value right.
+- The file is analysed in bounded memory (`quality::analyze_file`): a 30 s
+  2 x 30.72 MS/s capture (3.7 GB a channel) peaks at 9.9 MB RSS, and a
+  test requires the file path's report to equal the in-memory one.
+  `b210-plot` reads only the selected interval.
+- `b210-plot --png PREFIX --sheet` composes the views into one image with
+  no font and no dependency: the fixed layout is the caption.
+
+### Analysis (`quality.rs`)
+
+- A spur is a peak 10 dB over the floor (`SPUR_DB`): with 64 averaged
+  segments the largest noise bin already sits 4 .. 5 dB over the median.
+- A tone's mirror is measured only where its main lobe is clear of the
+  tone's and of DC's; otherwise the report says "mirror not measurable"
+  (a tone 9.4 bins from DC with a DC offset read as a -17.5 dBc mirror).
+  On the board: 70.8 kHz is not measurable, 1.2342 MHz reads -99.4 dBc.
+  The kind is `Mirror`, not `Image`: an I/Q image and a real signal there
+  cannot be told apart in one capture; the LO-shift test decides.
+- The level carries the longest clipped run, counted per sample time: a
+  burst edge and a one-sample excursion differ.
+- IMPULSIVE is a crest factor over 20 dB without clipping (noise is
+  10 .. 12 dB; acoustics uses 15 dB, which a modulated carrier exceeds).
+- Window and metrics follow IEEE 1241-2010 8.8.1.2: 7-term
+  Blackman-Harris, ENOB = (SINAD - 1.76 - tone dBFS) / 6.02, harmonics
+  folded like the signal. One tone read at 1024 .. 16384 points and three
+  offsets gives the same frequency (a bin), level (0.05 dB) and SNR (2 dB).
+- No internal spur: with the LO stepped over 2.40 .. 2.50 GHz (21
+  captures) the floor stays within 0.9 dB (-133.4 .. -134.3 dBFS/Hz) and
+  nothing stands 10 dB over it. A strong tx tone on air shows spurs at
+  -32.6 .. -35.5 dBc and a mirror at -34.8 dBc; with the transmitter off
+  they are gone, and the digital path measures 70 .. 93 dBc, so they are
+  the transmitter's spectrum, not the receiver's or the analysis's.
+- Tone figures (SNR, SFDR) mean nothing in a crowded band; the SEVERAL
+  COMPONENTS finding says so.
 
 ## Live view (`b210-live`), measured
 
@@ -492,9 +320,9 @@ On the board at 1 x 61.44 MS/s, sc12, on a 32-core host:
 - The FFT's butterflies as equal slices, with twiddles and window computed
   once per size (`dsp::Plan`): 16384 points went from 76 to 112 MS/s a core
   (loop alone), bit-identical output.
-- nusb's event thread inherits its opener's priority, so a real-time thread
-  opens the device. On a host loaded by other work the default view lost
-  samples in 2 of 15 runs before and 0 of 15 after: suggestive, not proof.
+- With the device opened from a real-time thread (Transport), the default
+  view lost samples in 0 of 15 runs on a loaded host, 2 of 15 before:
+  suggestive, not proof.
 - 2^20-point FFTs overran the rx ring before that loop change; 2^19 is the
   limit offered.
 - `rx_cdc_lost` (and OVERFLOW with it) moves during an apply, with no stream
@@ -540,6 +368,9 @@ and classified:
 
 ## Risks
 
-- Full duplex sc12 is 92 % of the 400 MB/s bus.
+- Full duplex sc12 is 92 % of the 400 MB/s bus. On a host loaded by other
+  work (load 90 on 64 threads) 2 x 30.72 MS/s lost sample times in most 2 s
+  runs, to memory as to disk, while 1 x 61.44 MS/s (46 % of the bus) lost
+  none.
 - Ring size against host service gaps: rx_hwm / tx_hwm (PROTOCOL.md 6)
   measure the margin.
