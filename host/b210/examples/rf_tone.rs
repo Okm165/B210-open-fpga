@@ -10,7 +10,7 @@
 //!   at the transmitted frequency.
 //! - The rx gain index moves a *known* signal: the level steps with the gain,
 //!   unlike an empty channel, whose floor hides gains below about 45 dB
-//!   (docs/DESIGN.md, "the receiver's own floor").
+//!   (docs/DESIGN.md, Configuration).
 //! - The two LOs agree: the tone's frequency offset from nominal is their
 //!   difference (same 40 MHz reference, so it is small).
 //!
@@ -124,7 +124,7 @@ fn main() -> Result<()> {
             // the whole capture holds the tone
             std::thread::sleep(Duration::from_secs_f64(LEAD + 0.15));
             let r = stream::rx_stream(rx, ctrl, s, depth, &mut check, &|_t| [0i16; 4], |packet, _| {
-                if let Some((_, v)) = packet { iq.extend_from_slice(v); }
+                if let Some((_, v)) = packet { iq.extend_from_slice(v.as_slice()); }
                 Ok(begin.elapsed().as_secs_f64() >= CAPTURE_S)
             });
             (r, sender.join().expect("tx thread"))

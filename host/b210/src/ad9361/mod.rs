@@ -112,7 +112,7 @@
 //! *RF PLL lock.* UHD waits 2 ms after a synthesizer write and reads the
 //! lock bit once; ADI polls it until set (no-OS ad9361_check_cal_done).
 //! Here: the same 2 ms wait, then a POLL of the lock bit for up to
-//! [`PLL_LOCK_MS`]. A POLL is recorded as its first read, so a chip that is
+//! `PLL_LOCK_MS`. A POLL is recorded as its first read, so a chip that is
 //! locked at once (the golden traces' `settled` rule) gives UHD's accesses.
 //!
 //! # Conversions

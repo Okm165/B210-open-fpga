@@ -135,15 +135,33 @@ pub fn counters(ctrl: &mut Ctrl) -> Result<Counters> {
     Ok(std::array::from_fn(|i| r[i]))
 }
 
+/// Windows `sample_rate` reads.
+const RATE_WINDOWS: usize = 7;
+
 /// The sample rate the sample domain sees, from the bus side's count of
-/// data-clock edges (0x005, kS/s). A stopped sample clock is an error: the
-/// AD9361 must be running before any stream.
+/// strobes per 1 ms window (0x005, kS/s): the median of `RATE_WINDOWS`
+/// windows read 1.1 ms apart. One window is off by one when its edges fall
+/// between strobes (measured: 61441 for 61.44 MS/s, a 16 ppm wrong rate in
+/// a capture's sidecar) and far off while the AD9361 relocks
+/// (`settled_rate`); the median is exact for a rate of whole kS/s. A stopped
+/// sample clock is an error: the AD9361 must be running before any stream.
 pub fn sample_rate(ctrl: &mut Ctrl) -> Result<f64> {
-    let ksps = ctrl.read(SAMPLE_RATE)?;
-    if ksps == 0 {
-        return Err(Error::NoSampleClock);
+    let mut ksps = [0u32; RATE_WINDOWS];
+    for (i, k) in ksps.iter_mut().enumerate() {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(1100));
+        }
+        *k = ctrl.read(SAMPLE_RATE)?;
     }
-    Ok(ksps as f64 * 1e3)
+    match median(ksps) {
+        0 => Err(Error::NoSampleClock),
+        k => Ok(k as f64 * 1e3),
+    }
+}
+
+fn median<const N: usize>(mut v: [u32; N]) -> u32 {
+    v.sort_unstable();
+    v[N / 2]
 }
 
 /// `sample_rate` once it agrees with the configured `want`, Hz: for a stream
@@ -221,6 +239,15 @@ mod tests {
         // one switch per direction, and the directions apart
         assert_eq!(RX & TX, 0);
         assert_eq!((RX_A | RX_B | RX_C | TX_A | TX_B).count_ones(), 5);
+    }
+
+    #[test]
+    fn the_rate_is_the_median_window() {
+        use super::median;
+        // one window off by one, one in a relock: neither moves the rate
+        assert_eq!(median([61440, 61441, 61440, 114_689, 61440, 61439, 61440]), 61440);
+        // negative control: a single window is what the register says
+        assert_eq!(median([61441]), 61441);
     }
 
     #[test]

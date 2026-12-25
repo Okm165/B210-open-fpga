@@ -61,7 +61,7 @@ enum View { All, Report, Spectrum, Waterfall, Time, Hist, Iq }
 #[derive(Parser)]
 #[command(about = "Analyse and draw one channel of a b210 capture")]
 struct Cli {
-    /// one channel, interleaved i16 I, Q (`b210 capture` writes <prefix>_chN.raw)
+    /// one channel, interleaved i16 I, Q (`b210 capture` writes PREFIX_chN.raw)
     file: PathBuf,
     /// a TOML file of settings, keyed exactly like the flags below
     /// (`fft = 65536`, `lo = -2e6`, `view = ["report", "spectrum"]`); a flag

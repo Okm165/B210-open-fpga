@@ -6,7 +6,7 @@
 //! Each endpoint is alone on its interface (1 tx, 2 rx, 3 command, 4
 //! result/event). Commands are synchronous, one in flight: [`Ctrl::exec`]
 //! sends the command packet on EP4, then waits on EP8, where
-//! [`RESULT_TRANSFERS`] 1024-byte transfers stay queued for the life of the
+//! `RESULT_TRANSFERS` 1024-byte transfers stay queued for the life of the
 //! device, until the result carrying the command's sequence number arrives.
 //! The EP8 byte stream is split into packets by the S(L) rule of
 //! docs/PROTOCOL.md section 1 (`proto::packets`: a transfer may begin or end
@@ -61,14 +61,14 @@ const _: () = assert!(proto::CONTROL_BUFFER.is_multiple_of(MAX_PACKET));
 /// Host buffering per direction, in milliseconds of
 /// `proto::BUS_BYTES_PER_SEC`: planned at the bus ceiling because that is
 /// the worst case any legal stream can ask of one direction.
-/// 8 ms is the knee measured on this board streaming 2 RX x 30.72 MS/s
-/// (245 MB/s) through UHD with receive queues of 16 360-byte frames: 32
-/// frames (2.1 ms) lost samples in 7 of 15 runs, 128 (8.5 ms) in 1 of 15,
-/// and 512 (34 ms) did no better (v1 measurement, docs/STATUS.md at tag
-/// v1-ettus-uhd). 1 ms is below one scheduler slice and would hold
-/// fewer than 25 transfers; 100 ms caps the plan (80 MB for both
-/// directions) so the usbfs message stays actionable.
-pub const DEPTH_MS_DEFAULT: f64 = 8.0;
+/// 20 ms is the most the kernel's stock usbfs limit (16 MiB) holds for both
+/// directions, so the default needs no system change. On a loaded host the
+/// rx thread is now and then late by 4 .. 20 ms; at 61.44 MS/s 2 s captures
+/// were whole in 98 of 100 runs with 20 ms against 86 of 100 with 8 ms
+/// (docs/DESIGN.md, Transport). 1 ms is below one scheduler slice; 100 ms
+/// caps the plan (80 MB for both directions) so the usbfs message stays
+/// actionable.
+pub const DEPTH_MS_DEFAULT: f64 = 20.0;
 pub const DEPTH_MS_MIN: f64 = 1.0;
 pub const DEPTH_MS_MAX: f64 = 100.0;
 
@@ -229,15 +229,22 @@ impl Usb {
     /// to [`DEPTH_MS_MIN`] .. [`DEPTH_MS_MAX`] and converted to a transfer
     /// count by [`depth_transfers`]; the planned usbfs memory is checked
     /// before any buffer is allocated.
+    ///
+    /// The board is opened from a thread of its own, real-time where the
+    /// system allows: nusb's event thread starts with the first open,
+    /// inherits its opener's scheduling, and delivers every completion the
+    /// real-time stream threads wait for, so it must not wait behind
+    /// ordinary work itself.
     pub fn open(depth_ms: f64) -> Result<Usb> {
+        std::thread::spawn(move || {
+            let _ = realtime();
+            Usb::open_here(depth_ms)
+        }).join().expect("the opening thread")
+    }
+
+    fn open_here(depth_ms: f64) -> Result<Usb> {
         let depth = depth_transfers(depth_ms, proto::BUS_BYTES_PER_SEC);
-        // Planned usbfs memory: `depth` 16 KiB transfers for the rx and the
-        // tx direction (both can be in flight in loopback), the EP8 result
-        // transfers, one command packet, and one vendor FPGA-load chunk.
-        // Each is allocated once and reused, so this is the peak.
-        let plan = 2 * depth * proto::DATA_BUFFER
-            + (RESULT_TRANSFERS + 1) * proto::CONTROL_BUFFER
-            + VREQ_CHUNK;
+        let plan = usbfs_plan(depth);
 
         let info = nusb::list_devices()
             .wait()?
@@ -277,6 +284,14 @@ pub fn depth_transfers(depth_ms: f64, bytes_per_sec: f64) -> usize {
     };
     let bytes = bytes_per_sec.max(0.0) * ms / 1000.0;
     ((bytes / proto::DATA_BUFFER as f64).ceil() as usize).max(1)
+}
+
+/// Planned usbfs memory for `depth` transfers per direction: 16 KiB
+/// transfers for rx and tx (both can be in flight in loopback), the EP8
+/// result transfers, one command packet, and one vendor FPGA-load chunk.
+/// Each is allocated once and reused, so this is the peak.
+fn usbfs_plan(depth: usize) -> usize {
+    2 * depth * proto::DATA_BUFFER + (RESULT_TRANSFERS + 1) * proto::CONTROL_BUFFER + VREQ_CHUNK
 }
 
 /// The `usbfs_memory_mb` limit in bytes, or `None` if the kernel has no such
@@ -395,7 +410,7 @@ impl Ctrl {
 
     /// Run operations in one command packet; their results, in order, one
     /// per operation (statuses not checked: a POLL's timeout is its
-    /// caller's to see). The result must arrive within [`CONTROL_TIMEOUT`]
+    /// caller's to see). The result must arrive within `CONTROL_TIMEOUT`
     /// plus the operations' own WAIT and POLL time.
     pub fn exec(&mut self, ops: &[Op]) -> Result<Vec<Reply>> {
         let extra: Duration = ops
@@ -543,7 +558,7 @@ fn check_reply(reply: Reply) -> Result<Reply> {
 }
 
 /// Cancel every transfer queued on `ep` and collect them, discarding their
-/// data. A cancelled transfer is returned at once; [`DRAIN_WAIT`] only bounds
+/// data. A cancelled transfer is returned at once; `DRAIN_WAIT` only bounds
 /// one that is not, and the first wait that runs out ends the drain (the
 /// endpoint is then dropped or reused with that transfer still pending,
 /// rather than the caller hanging).
@@ -556,7 +571,24 @@ pub fn drain<D: EndpointDirection>(ep: &mut Endpoint<Bulk, D>) {
     }
 }
 
-/// Put the calling thread in SCHED_FIFO at [`RT_PRIORITY`]: for the threads
+/// SCHED_FIFO at `RT_PRIORITY` for the calling thread, or why not.
+#[cfg(target_os = "linux")]
+fn realtime() -> std::io::Result<()> {
+    let param = libc::sched_param { sched_priority: RT_PRIORITY };
+    // SAFETY: pid 0 is this thread and `param` is a valid sched_param for
+    // the duration of the call.
+    match unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn realtime() -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Put the calling thread in SCHED_FIFO at `RT_PRIORITY`: for the threads
 /// that serve the data endpoints while streaming, so that a loaded host does
 /// not starve them of the CPU (the FPGA's rings then overflow or run dry).
 /// Never fatal: without RLIMIT_RTPRIO >= the priority (or root) the kernel
@@ -564,14 +596,7 @@ pub fn drain<D: EndpointDirection>(ep: &mut Endpoint<Bulk, D>) {
 /// a completion to scheduling delay; that is said once per process.
 #[cfg(target_os = "linux")]
 pub fn set_realtime_priority() {
-    let param = libc::sched_param { sched_priority: RT_PRIORITY };
-    // SAFETY: pid 0 is this thread and `param` is a valid sched_param for
-    // the duration of the call.
-    let rc = unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) };
-    if rc == 0 {
-        return;
-    }
-    let err = std::io::Error::last_os_error();
+    let Err(err) = realtime() else { return };
     static WARNED: Once = Once::new();
     WARNED.call_once(|| {
         let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
@@ -840,7 +865,7 @@ pub fn download_firmware(image: &FirmwareImage) -> Result<()> {
     Ok(())
 }
 
-/// Poll every [`FIRMWARE_POLL`] until 2500:0020 with the firmware is listed
+/// Poll every `FIRMWARE_POLL` until 2500:0020 with the firmware is listed
 /// and can be opened (udev may apply its permissions a little after the
 /// device appears), for at most `limit`.
 pub fn wait_firmware(limit: Duration) -> Result<()> {
@@ -959,10 +984,19 @@ mod tests {
     }
 
     #[test]
+    fn the_default_depth_fits_the_stock_usbfs_limit() {
+        let stock = 16 * MIB as usize;
+        assert!(usbfs_plan(depth_transfers(DEPTH_MS_DEFAULT, proto::BUS_BYTES_PER_SEC)) <= stock);
+        assert!(usbfs_plan(depth_transfers(DEPTH_MS_DEFAULT + 1.0, proto::BUS_BYTES_PER_SEC)) > stock,
+                "the default is the deepest the stock limit holds");
+    }
+
+    #[test]
     fn depth_ms_to_transfer_count_boundaries() {
         let total = |ms: f64| depth_transfers(ms, proto::BUS_BYTES_PER_SEC);
         assert_eq!(total(1.0), 25, "400000 B / 16384 = 24.4 -> 25");
-        assert_eq!(total(8.0), 196, "default: 3200000 B / 16384 = 195.3 -> 196");
+        assert_eq!(total(8.0), 196, "3200000 B / 16384 = 195.3 -> 196");
+        assert_eq!(total(20.0), 489, "default: 8000000 B / 16384 = 488.3 -> 489");
         assert_eq!(total(100.0), 2442, "40000000 B / 16384 = 2441.4 -> 2442");
         // Clamps: below 1 ms is 1 ms, above 100 ms is 100 ms, NaN is default.
         assert_eq!(total(0.0), total(1.0));
