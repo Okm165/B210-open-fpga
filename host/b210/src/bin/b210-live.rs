@@ -2,7 +2,7 @@
 
 //! b210-live - the antenna as a live spectrum and waterfall in the terminal.
 //!
-//!   b210-live host/b210/examples/config-144mhz.toml
+//!   b210-live host/b210/examples/amateur/2m.toml
 //!   b210-live CONFIG --span-hz 4e6            # start zoomed in
 //!   b210-live CONFIG --seconds 2 | cat        # no terminal: one picture, the
 //!                                             # mean of the whole run
@@ -10,7 +10,7 @@
 //! The configuration file is the radio's whole state; the flags and keys are
 //! the view. The keys also change the LO, the rx gain, the filter and the rate,
 //! through the same `Device::apply` (only the difference is written); leaving
-//! prints the configuration they made. A [tx] section is ignored: a viewer never transmits.
+//! prints the configuration they made. A `[tx]` section is ignored: a viewer never transmits.
 //!
 //! Every sample time is analysed. The rx thread only checks packets and cuts
 //! the stream into blocks of at most 2^18 sample times (`block_len`);

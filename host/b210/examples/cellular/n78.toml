@@ -1,0 +1,12 @@
+# Band n78 (3.5 GHz), 3300 .. 3800 MHz: 5G NR, TDD.
+# One 56 MHz window of it, flat 3572 .. 3628 MHz; a carrier is up to 100 MHz
+# wide, so step lo_hz by 50e6 to walk the band. Downlink and uplink share
+# the frequency: the level is bursts, so leave 12 dB under CLIPPING.
+#   b210-live host/b210/examples/cellular/n78.toml
+#   b210-radio apply host/b210/examples/cellular/n78.toml && b210 capture --channels 1 --seconds 1 --out n78.raw
+rate_hz = 61.44e6         # one channel's maximum: the widest window
+
+[rx]                      # no [tx] section: nothing here transmits
+lo_hz        = 3600e6     # the chip removes DC: keep it off a carrier you want
+bandwidth_hz = 56e6       # the widest rx filter: flat over LO +-28 MHz
+ch0 = { gain_db = 60 }    # a start: up until CLIPPING, then 6 dB down

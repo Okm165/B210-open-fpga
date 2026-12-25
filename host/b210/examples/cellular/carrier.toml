@@ -1,0 +1,18 @@
+# One LTE carrier alone: its centre on the LO, at LTE's own sample rate, the
+# neighbours filtered out. This is the file layout LTE decoders read
+# (README.md), and the gain can go higher than in the band's window.
+#
+#   carrier   rate_hz    bandwidth_hz   occupied
+#    5 MHz     7.68e6     6e6            4.5 MHz
+#   10 MHz    15.36e6    12e6            9 MHz
+#   15 MHz    23.04e6    17e6           13.5 MHz
+#   20 MHz    30.72e6    22e6           18 MHz
+#
+#   b210-live host/b210/examples/cellular/carrier.toml --span-hz 1.5e6    # PSS, SSS, PBCH: the centre 1.08 MHz
+#   b210-radio apply host/b210/examples/cellular/carrier.toml && b210 capture --channels 1 --seconds 1 --out carrier.raw
+rate_hz = 15.36e6         # a 10 MHz carrier
+
+[rx]
+lo_hz        = 796e6      # the carrier's centre: read yours off the band's window
+bandwidth_hz = 12e6       # 1.1 x the carrier, at most rate_hz
+ch0 = { gain_db = 40 }    # a start: up until CLIPPING, then 6 dB down
