@@ -3,6 +3,8 @@ members = ["b210"]
 resolver = "3"
 
 [workspace.package]
+# the oldest toolchain the suite was run green on (b210/tests/manifest.rs)
+rust-version = "1.95"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
