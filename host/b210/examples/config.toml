@@ -1,6 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # The whole radio state, read by host/b210/src/config.rs: applied whole,
 # only the differences from the state before are written.
-# Full duplex, 2 rx + 2 tx channels at 30.72 MS/s (sc12: 369 of 400 MB/s).
+# 2 rx + 2 tx channels at 30.72 MS/s (sc12: 369 of 400 MB/s on the bus).
 
 rate_hz   = 30.72e6     # sample rate of every channel, Hz (the AD9361 has one)
 reference = "internal"  # the 40 MHz TCXO free-running (default; "external",
@@ -17,7 +18,10 @@ bandwidth_hz = 20e6     # one analog filter setting for both rx channels, Hz
 ch0 = { gain_db = 60 }
 ch1 = { gain_db = 55 }
 
-[tx]                    # present = transmitting; absent = both tx channels off
+# [tx]: the AD9361's tx chains. The image holds the board's TX amplifiers
+# off and the RF switches in their off state, so nothing is transmitted from
+# the antenna ports whatever this section says (README.md, Status).
+[tx]                    # present = tx chains on; absent = both tx channels off
 lo_hz        = 2.45e9   # one synthesizer for both tx channels, Hz
 bandwidth_hz = 20e6     # one analog filter setting for both tx channels, Hz
                         # (1.08e6 .. 40e6, at most rate_hz)

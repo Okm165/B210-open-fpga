@@ -1,10 +1,6 @@
-# Preserve exact bytes.  The upstream B210 RTL uses a mix of CRLF and LF
-# line endings, and automatic EOL conversion would change it.
+# Check out every file byte for byte, with no line-ending conversion on any
+# platform: the scripts run under bash and the golden traces are compared
+# exactly.
 * -text
-
-# Keep true binary artifacts out of textual diffs if they are ever added.
-*.bit binary
-*.bin binary
-*.dcp binary
-*.frames binary
-*.bba binary
+# Written by host/b210/tests/ad9361_golden/generate.sh: folded in diffs.
+*.trace linguist-generated

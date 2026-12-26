@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Band 28 / n28 (700 MHz) downlink, 758 .. 788 MHz in Europe's plan: LTE and NR.
 # The whole band in one window, flat 745 .. 801 MHz; band 20's lowest
 # carriers (from 791 MHz) are in it too.

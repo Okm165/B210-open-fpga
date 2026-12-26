@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Band 38 / n38 (2600 MHz TDD), 2570 .. 2620 MHz: between band 7's uplink
 # and downlink, NR or LTE. The whole band in one window, flat 2572 .. 2628 MHz
 # (its bottom 2 MHz in the filter's roll-off). Downlink and uplink share

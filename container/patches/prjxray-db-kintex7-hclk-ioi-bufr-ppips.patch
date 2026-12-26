@@ -1,3 +1,6 @@
+openXC7/prjxray-db (CC0-1.0) at PRJXRAY_DB_REV (scripts/env.sh); applied by
+`scripts/toolchain.sh engine`, whose header says what this fixes.
+
 diff --git a/kintex7/ppips_hclk_ioi.db b/kintex7/ppips_hclk_ioi.db
 index 0de6c48..34c3da5 100644
 --- a/kintex7/ppips_hclk_ioi.db

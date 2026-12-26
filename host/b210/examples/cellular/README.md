@@ -31,7 +31,7 @@ it. Another band is a copy with its own `lo_hz`.
 
 ```sh
 b210-live host/b210/examples/cellular/b20.toml
-b210-live host/b210/examples/cellular/b8.toml --center-hz 950e6 --span-hz 600e3    # one GSM channel
+b210-live host/b210/examples/cellular/b8.toml --center-hz 950e6 --span-hz 600e3      # one GSM channel (n = 75)
 b210-live host/b210/examples/cellular/b1.toml --seconds 3 > b1.txt                   # no terminal: one mean picture
 ```
 
@@ -65,7 +65,7 @@ is a pure tone 67.708 kHz (1625/24) above its carrier, five times per
 235 ms, and a base station is within 0.05 ppm. On a broadcast carrier f:
 
 ```sh
-b210-live host/b210/examples/cellular/b8.toml --center-hz 950.0677e6 --span-hz 100e3 --fft 65536
+b210-live host/b210/examples/cellular/b8.toml --center-hz 950.0677e6 --span-hz 100e3 --fft 65536   # f = 950 MHz: use one you see
 ```
 
 The tone is the spike on the hump; `p` centres it and the header reads its
@@ -148,15 +148,20 @@ python3 -c 'import numpy as n,sys; (n.fromfile(sys.argv[1],"<i2").astype("f4")/2
   ports from the MIB. In file mode the file must begin on a frame boundary
   and the PHICH resource is assumed to be one, and it reads SIB1's subframe
   only: the SI messages need SIB1's schedule (36.331 5.2.3), each in its own
-  window.
+  window. It has also been seen to miss SIB1 grants on 20 MHz carriers and
+  to map distributed (gap) allocations unlike 36.211 6.2.3.2: check what
+  it does not decode before concluding a cell sends nothing.
 - GSM: gr-gsm's `grgsm_decode`.
 
-What these windows taught a decoder, on this board with base stations in
-sight (18 windows over six bands, each captured three times):
+Notes for writing a decoder for these captures. They come from captures
+of these windows decoded with tools that are not part of this repository:
+read them as observations to check, not as results this repository
+reproduces.
 
-- **The clock first.** Every carrier of every standard showed the same
-  error (+3.3 .. +3.4 ppm here). At 2.6 GHz that is 9 kHz, over half an LTE
-  subcarrier; measure it once on any carrier and give it to every decoder.
+- **The clock first.** Every carrier of every standard shows the same
+  error: the board's free-running TCXO (a few ppm). At 2.6 GHz, 3 ppm is
+  7.8 kHz, over half an LTE subcarrier; measure it once on any carrier
+  (above) and give it to every decoder.
 - **A synchronisation match is not a cell, and its absence is no proof.**
   A bursty carrier correlates with LTE's PSS better than a weak real cell
   unless the correlation is divided by the energy under it, and a GSM
@@ -194,7 +199,7 @@ sight (18 windows over six bands, each captured three times):
   under the LO lost 3 dB. An LTE carrier has nothing at its centre.
 - **An LTE MIB says whether LTE-M is served:** `schedulingInfoSIB1-BR-r13`
   non-zero schedules a SIB1 for LTE-M devices (36.213 Tables 7.1.6-1,
-  7.1.7.2.7-1). Here only the 800 and 900 MHz cells did. LTE-M's
+  7.1.7.2.7-1); which bands carry it is the operator's choice. LTE-M's
   broadcast needs no control channel: SIB1-BR's subframes, narrowbands and
   redundancy versions follow from that field and the cell id, and SIB1-BR
   schedules the SI messages in the same way. Two traps: an SI message keeps
@@ -202,8 +207,8 @@ sight (18 windows over six bands, each captured three times):
   `si-Narrowband` counts from 1. Both need the turbo code.
 - **The network keeps time for you.** SIB1-BR carries the hyper frame
   number, so (H-SFN x 1024 + SFN) x 10 ms is the network's clock mod
-  10485.76 s. Every cell here counted GPS time (frame 0 at the GPS epoch,
-  GPS = UTC + 18 s): a check of a capture's own timestamp to the
+  10485.76 s. A network that counts GPS time (frame 0 at the GPS epoch,
+  GPS = UTC + 18 s) gives a check of a capture's own timestamp to the
   millisecond, and of the host clock with it.
 - **NB-IoT sits at the edges.** One 180 kHz block, stand-alone in a GSM
   channel or in an LTE carrier's guard band, megahertz from that carrier's
@@ -216,9 +221,8 @@ sight (18 windows over six bands, each captured three times):
 - **An NR MIB says whether there is more.** A cell that only serves as an
   LTE cell's second carrier says so (k_SSB 31: no SIB1 to look for); one
   that points at a CORESET 0 sends SIB1 there, even when it bars phones
-  from camping. Every such SIB1 here decoded but one, whose cell sat 15 dB
-  under a co-channel neighbour. Every SIB1 on the air came as RV 0, the
-  redundancy version that decodes alone. A SIB1 without a tracking area
+  from camping. Every SIB1 observed came as RV 0, the redundancy version
+  that decodes alone. A SIB1 without a tracking area
   code says the same as k_SSB 31: "the cell only supports PSCell/SCell
   functionality" (38.331, PLMN-IdentityInfo), a carrier to add under LTE,
   never one to camp on. From the LTE side, SIB2's optional

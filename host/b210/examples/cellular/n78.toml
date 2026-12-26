@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Band n78 (3.5 GHz), 3300 .. 3800 MHz: 5G NR, TDD.
 # One 56 MHz window of it, flat 3572 .. 3628 MHz; a carrier is up to 100 MHz
 # wide, so step lo_hz by 50e6 to walk the band. Downlink and uplink share

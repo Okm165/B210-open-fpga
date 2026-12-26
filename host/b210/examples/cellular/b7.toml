@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Band 7 (2600 MHz) downlink, 2620 .. 2690 MHz: LTE.
 # 70 MHz does not fit one window: this is the middle, flat 2627 .. 2683 MHz.
 # lo_hz = 2648e6 reaches the bottom edge, 2662e6 the top.

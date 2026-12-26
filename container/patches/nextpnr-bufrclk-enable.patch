@@ -1,5 +1,8 @@
---- a/himbaechel/uarch/xilinx/fasm.cc	2026-11-24 09:54:43.760532819 -0500
-+++ b/himbaechel/uarch/xilinx/fasm.cc	2026-11-24 09:54:43.762532847 -0500
+openXC7/nextpnr (ISC licence) at NEXTPNR_REV (scripts/env.sh); applied by
+`scripts/toolchain.sh engine`, whose header says what this fixes.
+
+--- a/himbaechel/uarch/xilinx/fasm.cc
++++ b/himbaechel/uarch/xilinx/fasm.cc
 @@ -2252,6 +2252,10 @@
  
          std::set<std::string> all_gclk;

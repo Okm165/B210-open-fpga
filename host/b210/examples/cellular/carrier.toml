@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # One LTE carrier alone: its centre on the LO, at LTE's own sample rate, the
 # neighbours filtered out. This is the file layout LTE decoders read
 # (README.md), and the gain can go higher than in the band's window.

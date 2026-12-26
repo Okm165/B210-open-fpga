@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Band 3 (1800 MHz) downlink, 1805 .. 1880 MHz: LTE and GSM.
 # 75 MHz does not fit one window: this is the middle, flat 1814.5 .. 1870.5 MHz.
 # lo_hz = 1833e6 reaches the bottom edge, 1852e6 the top.

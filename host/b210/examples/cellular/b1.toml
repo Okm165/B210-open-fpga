@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Band 1 (2100 MHz) downlink, 2110 .. 2170 MHz: UMTS, LTE and NR.
 # Flat 2112 .. 2168 MHz: the band's last 2 MHz at each end are in the
 # filter's roll-off, still received.

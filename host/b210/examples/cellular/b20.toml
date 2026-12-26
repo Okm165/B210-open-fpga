@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Band 20 (800 MHz) downlink, 791 .. 821 MHz: LTE.
 # The whole band in one window, flat 778 .. 834 MHz.
 #   b210-live host/b210/examples/cellular/b20.toml

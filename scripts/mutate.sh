@@ -12,6 +12,8 @@
 # line (file name, line number, ...) to run a subset. Cases run as
 # fpga/tests/run.sh does, so LIMIT applies.
 set -u
+# sort as in the C locale: the same order of results on every host
+LC_ALL=C; export LC_ALL
 cd "$(dirname "$0")/.."
 MUT=build/mut
 

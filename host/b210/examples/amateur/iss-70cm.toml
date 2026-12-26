@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # ISS on 70 cm, all of it in one window: cross-band voice repeater
 # downlink 437.800 (uplink 145.990, PL 67 Hz, see iss-2m.toml), the APRS
 # RS0ISS is currently testing on 437.825 (145.825 is the legacy spot), and

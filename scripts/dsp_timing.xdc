@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 create_clock -period 5.000 [get_ports codec_main_clk_p]
 set_property LOC AA17 [get_ports codec_main_clk_p]
 set_property IOSTANDARD LVDS [get_ports codec_main_clk_p]

@@ -1,5 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # The B210 open FPGA container image: synthesis (Yosys) and bitstream
-# assembly (Project X-Ray).  `just setup` builds it.
+# assembly (Project X-Ray).  `scripts/toolchain.sh image` (part of
+# `just setup`) builds it with the build arguments scripts/env.sh holds;
+# no argument has a default here, so the pins live in one place.
 #
 # Place and route is NOT in here: nextpnr is built on the host from pinned
 # sources by scripts/toolchain.sh, together with the device database that
@@ -7,17 +10,18 @@
 #
 # One builder stage compiles both tools into /opt/fpga; the image is the same
 # base with the run-time libraries only, no compiler and no sources.
-
-# Pinned by manifest-list digest, not by tag: `24.04` is mutable and a silent
-# base-image refresh changes package versions.  Changing the digest means
-# rebuilding and re-measuring (scripts/build.sh records the image with every
-# bitstream).
-ARG UBUNTU=ubuntu:24.04@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
+#
+# What is pinned: the base image by digest (a tag is mutable), Yosys and
+# Project X-Ray by commit, the Python packages by version.  The Ubuntu
+# packages come from the archive as it is on the day of the build, so two
+# images built on different days need not be bit-identical; scripts/build.sh
+# records the Yosys version with every bitstream.
+ARG UBUNTU
 
 # ---------------------------------------------------------------------------
 FROM ${UBUNTU} AS build
 ARG DEBIAN_FRONTEND=noninteractive
-ARG JOBS=32
+ARG JOBS
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 FPGA_HOME=/opt/fpga
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -28,11 +32,14 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 
-# Yosys: the Verilog compiler.
-ARG YOSYS_REV=v0.69
-RUN git clone --depth 1 --branch "${YOSYS_REV}" \
-      https://github.com/YosysHQ/yosys.git yosys \
+# Yosys: the Verilog compiler.  Cloned by its release tag (its version string
+# comes from there), then checked against the commit: a moved tag fails here.
+ARG YOSYS_URL
+ARG YOSYS_TAG
+ARG YOSYS_REV
+RUN git clone --depth 1 --branch "${YOSYS_TAG}" "${YOSYS_URL}" yosys \
  && cd yosys \
+ && test "$(git rev-parse HEAD)" = "${YOSYS_REV}" \
  && git submodule update --init --recursive --depth 1 \
  && cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
@@ -45,14 +52,15 @@ RUN git clone --depth 1 --branch "${YOSYS_REV}" \
 # HP-bank (1.8 V) I/O handling the Kintex-7 flow needs, and from 658b304 on it
 # no longer forces the OLOGIC bypass on a pad whose OLOGIC holds a register
 # (which kept every ODDR output static).
-ARG PRJXRAY_REV=6dabf706681c604ce7cc4f6f8e99fe8a15c0a91d
+ARG PRJXRAY_URL
+ARG PRJXRAY_REV
 
 # The network steps are retried: a dropped connection to the source host
 # must not decide whether the image builds.
 RUN retry() { for n in 1 2 3 4 5 6; do "$@" && return 0; sleep $((n * 15)); done; return 1; } \
  && git init prjxray \
  && cd prjxray \
- && git remote add origin https://github.com/openXC7/prjxray.git \
+ && git remote add origin "${PRJXRAY_URL}" \
  && retry git fetch --depth 1 origin "${PRJXRAY_REV}" \
  && git checkout --detach FETCH_HEAD \
  && retry git submodule update --init --depth 1 \

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # ISS on 2 m, all of it in one window: crew voice and SSTV 145.800, APRS
 # 145.825 (legacy; RS0ISS is testing 437.825), repeater uplink 145.990
 # (PL 67 Hz — you only need the uplink if you work it).

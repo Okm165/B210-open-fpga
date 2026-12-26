@@ -161,11 +161,11 @@ no tx configuration register. Rules, as built:
   entry, {present 0, START_OF_BURST, END_OF_BURST}, which no other case
   produces; it ends the burst at once with DAC 0 and no BURST_ACK.
 - **UNDERFLOW**: a tick inside a burst with no sample ready. Counted once
-  per gap; during the gap the DAC gets 0 and the burst is not active
-  (antenna switches, LED); the rest of the burst plays when samples come,
-  shifted by the gap, and gets no BURST_ACK. The host must treat UNDERFLOW
-  as a broken burst and start a new one. A burst that never sends its
-  END_OF_BURST ends in an UNDERFLOW.
+  per gap; during the gap the DAC gets 0 and the burst is not active (the
+  TX/RX LED; the antenna switches do not follow bursts); the rest of the
+  burst plays when samples come, shifted by the gap, and gets no
+  BURST_ACK. The host must treat UNDERFLOW as a broken burst and start a
+  new one. A burst that never sends its END_OF_BURST ends in an UNDERFLOW.
 - Outside bursts the DAC gets 0.
 
 ## 4. Commands and results (EP4, EP8)

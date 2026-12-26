@@ -1,3 +1,6 @@
+openXC7/nextpnr (ISC licence) at NEXTPNR_REV (scripts/env.sh); applied by
+`scripts/toolchain.sh engine`, whose header says what this fixes.
+
 diff --git a/himbaechel/uarch/xilinx/fasm.cc b/himbaechel/uarch/xilinx/fasm.cc
 index 58fec30..f369433 100644
 --- a/himbaechel/uarch/xilinx/fasm.cc

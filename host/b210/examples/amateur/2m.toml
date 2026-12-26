@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # The 2 m amateur band (144 .. 146 MHz, to 148 outside Region 1) in the widest
 # window the AD9361 gives: one rx channel at 61.44 MS/s, 118.28 .. 179.72 MHz,
 # flat over the filter's 121 .. 177 MHz. sc12 carries it losslessly at 184 MB/s.
