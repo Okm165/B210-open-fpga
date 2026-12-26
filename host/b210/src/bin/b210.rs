@@ -359,8 +359,7 @@ fn load(image: &std::path::Path, firmware: Option<&std::path::Path>) -> Result<(
     let start = Instant::now();
     // identified once loaded: refused if not this project's or protocol
     let i = board.load_fpga(&bytes)?;
-    println!("loaded {} ({} bytes) in {:.1} s; protocol {}, build {}, commit {:08x}",
-             image.display(), bytes.len(), start.elapsed().as_secs_f64(), i.protocol, i.build, i.commit);
+    println!("loaded {} ({} bytes) in {:.1} s; {i}", image.display(), bytes.len(), start.elapsed().as_secs_f64());
     Ok(())
 }
 

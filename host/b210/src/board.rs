@@ -45,6 +45,15 @@ pub struct Image {
     pub commit: u32,
 }
 
+/// The one text of an image's identity, for every tool that names it: each
+/// field under its register's name (`b210 load` once called the commit
+/// "build" and `b210-radio` the build number, and they disagreed).
+impl std::fmt::Display for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "protocol {}, build {}, commit {:08x}", self.protocol, self.build, self.commit)
+    }
+}
+
 /// The board, open: the control side and the two data endpoints.
 pub struct Board<T: Transport = Nusb> {
     image: Option<Image>,
@@ -982,6 +991,8 @@ mod tests {
         let b = Board::new(link).unwrap();
         let i = b.image().expect("identified");
         assert_eq!((i.protocol, i.build, i.commit), (2, 9, 0x744_100E));
+        // U12: every tool names the fields alike
+        assert_eq!(i.to_string(), "protocol 2, build 9, commit 0744100e");
         assert!(m(&h).writes.is_empty(), "identifying writes nothing");
         for (id, version, want) in [
             // protocol 1: an image from before rx_ctrl bit 2; no v1 path

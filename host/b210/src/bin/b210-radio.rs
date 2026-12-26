@@ -73,7 +73,7 @@ fn main() -> Result<()> {
     }
     // Board::open identified the image (and refused another protocol)
     if let Some(i) = board.image() {
-        println!("FPGA protocol {} build {} commit {:08x}", i.protocol, i.build, i.commit);
+        println!("FPGA {i}");
     }
     match args.cmd {
         Cmd::Id => {
