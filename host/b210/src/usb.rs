@@ -888,11 +888,16 @@ pub struct NotRealtime {
 
 impl std::fmt::Display for NotRealtime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "streaming threads stay normal threads ({})", self.err)?;
-        if let Some((cur, max)) = self.limit {
-            write!(f, "; RLIMIT_RTPRIO is {cur} of {max}, raise it with `ulimit -r {RT_PRIORITY}`")?;
+        write!(f, "streaming threads stay normal threads ({}): on a loaded host a completion can then wait past \
+                   the FPGA's ring, and sample times are lost (OVERFLOW)", self.err)?;
+        match self.limit {
+            Some((cur, max)) if max >= RT_PRIORITY as u64 => write!(f, "; RLIMIT_RTPRIO is {cur} of {max}: \
+                `ulimit -r {RT_PRIORITY}` in the shell that runs it"),
+            Some((cur, max)) => write!(f, "; RLIMIT_RTPRIO is {cur} of {max} (the hard limit): a line \
+                `@GROUP - rtprio {RT_PRIORITY}` (GROUP one of yours) in /etc/security/limits.d/, then log in again; \
+                a systemd service takes LimitRTPRIO={RT_PRIORITY}"),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -1200,6 +1205,20 @@ pub fn load_firmware(hex: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// F4: the refusal said "raise it with `ulimit -r 50`", which fails
+    /// for a normal user when the hard limit is 0 (a default account). It
+    /// names what works for the limits it read, and what is at stake.
+    #[test]
+    fn a_refused_priority_says_what_raises_it() {
+        let refused = |limit| NotRealtime { err: std::io::Error::from_raw_os_error(libc::EPERM), limit }.to_string();
+        let hard0 = refused(Some((0, 0)));
+        assert!(hard0.contains("/etc/security/limits.d/") && hard0.contains("rtprio 50") && hard0.contains("log in again")
+                && hard0.contains("LimitRTPRIO=50") && !hard0.contains("ulimit"), "{hard0}");
+        assert!(hard0.contains("OVERFLOW"), "what it costs: {hard0}");
+        let soft0 = refused(Some((0, 99)));
+        assert!(soft0.contains("ulimit -r 50") && !soft0.contains("limits.d"), "{soft0}");
+    }
+
     /// F14: without the udev rule, opening the board failed with nusb's
     /// text behind "USB: ", no pointer to the remedy. A permission error,
     /// on the open or the claim, names the device node and `just udev`.
