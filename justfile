@@ -54,7 +54,12 @@ mutate filter='.':
 golden:
     source scripts/env.sh && UHD_SRC="$UHD_SRC" bash host/b210/tests/ad9361_golden/generate.sh
 
-# Load an image into the board's FPGA (after a power-up, the FX3 firmware first)
-load img="build/fpga/b210.bin":
+# Load an image into the FPGA: `just load [IMAGE]`, IMAGE by position (default build/fpga/b210.bin); after a power-up the FX3 firmware first
+load image="build/fpga/b210.bin":
     source scripts/env.sh && cargo run --manifest-path host/Cargo.toml --release --locked --bin b210 -- \
-      load --firmware "$B210_FIRMWARE" '{{ img }}'
+      load --firmware "$B210_FIRMWARE" '{{ image }}'
+
+# Every tool and example on the board, each step against the output it must show (scripts/usage.sh; `just usage --tx` also transmits)
+usage *args:
+    cargo build --manifest-path host/Cargo.toml --release --locked --bins --examples
+    scripts/usage.sh {{ args }}

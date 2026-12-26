@@ -228,6 +228,14 @@ mod tests {
         assert!(verdict("loop-test", false, false, 10.0, 10.0, "x").unwrap_err().to_string().contains("loop-test FAILED"));
     }
 
+    /// U33: `just load` with no image built said "build/fpga/b210.bin: No
+    /// such file or directory": the file, not the next step.
+    #[test]
+    fn a_missing_image_says_what_makes_one() {
+        let e = format!("{:#}", read_image(std::path::Path::new("build/fpga/b210.bin")).unwrap_err());
+        assert!(e.contains("build/fpga/b210.bin") && e.contains("just build") && e.contains("just load PATH"), "{e}");
+    }
+
     /// U36: every option says what it is.
     #[test]
     fn every_option_has_a_help_line() {
@@ -448,9 +456,19 @@ fn main() -> Result<()> {
 
 /// `b210 load`: from the FX3 bootloader or a running firmware to a running
 /// FPGA image, each step printed with its duration.
+/// An FPGA image's bytes; a missing one says what makes one.
+fn read_image(image: &std::path::Path) -> Result<Vec<u8>> {
+    std::fs::read(image).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => anyhow::anyhow!(
+            "no FPGA image at {}: `just build` makes build/fpga/b210.bin from fpga/rtl; to load another, give its \
+             path (`just load PATH`, `b210 load PATH`)", image.display()),
+        _ => anyhow::Error::new(e).context(image.display().to_string()),
+    })
+}
+
 fn load(image: &std::path::Path, firmware: Option<&std::path::Path>) -> Result<()> {
     // Read the image first: a wrong path fails before the board is touched.
-    let bytes = std::fs::read(image).with_context(|| format!("{}", image.display()))?;
+    let bytes = read_image(image)?;
     match usb::on_bus()? {
         OnBus::Running => println!("FX3 firmware: already running ({:04x}:{:04x})", usb::VID, usb::PID),
         OnBus::Bootloader => {
