@@ -428,7 +428,8 @@ const UNKNOWN: u32 = u32::MAX;
 /// down (only the bus: after an error, a reset held, or a failed bring-up),
 /// when the next `apply` brings it up again.
 enum Chip<E: Exec> {
-    Up(Ad9361<Spi<E>>),
+    /// Boxed: the driver's state is several times the bus's.
+    Up(Box<Ad9361<Spi<E>>>),
     Down(Spi<E>),
     /// Only inside `restart` and `poison`, between taking the bus and
     /// putting it back; nothing between the two can fail or panic.
@@ -520,7 +521,7 @@ impl<E: Exec> Device<E> {
             return Err(e.into());
         }
         match Ad9361::try_init(spi) {
-            Ok(ad) => self.chip = Chip::Up(ad),
+            Ok(ad) => self.chip = Chip::Up(Box::new(ad)),
             Err((e, spi)) => {
                 self.chip = Chip::Down(spi);
                 return Err(e.into());
@@ -723,6 +724,13 @@ impl<E: Exec> Device<E> {
     /// Every poll's outcome since the last call.
     pub fn take_polls(&mut self) -> Vec<PollRecord> {
         std::mem::take(&mut self.spi().polls)
+    }
+
+    /// The last TX quadrature calibration, if it did not converge with
+    /// nothing transmitting (`Ad9361::tx_quadrature_miss`): for the caller
+    /// to report. None with the chip down.
+    pub fn tx_quadrature_miss(&mut self) -> Option<ad9361::TxQuadMiss> {
+        self.ad().ok()?.tx_quadrature_miss()
     }
 
     /// Mute the transmitter: both tx gains to 0 dB, the maximum attenuation

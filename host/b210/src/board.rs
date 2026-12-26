@@ -301,6 +301,12 @@ impl<T: Transport> Radio<T> {
         self.dev.quiesce()
     }
 
+    /// A TX quadrature calibration that did not converge with nothing
+    /// transmitting, to report (`ad9361::Ad9361::tx_quadrature_miss`).
+    pub fn tx_quadrature_miss(&mut self) -> Option<crate::ad9361::TxQuadMiss> {
+        self.dev.tx_quadrature_miss()
+    }
+
     /// The rx sample rate the AD9361 runs at, read back (`Board::configured_rate`).
     pub fn configured_rate(&mut self) -> Result<f64, device::Error> {
         device::configured_rate(self.dev.ctrl())

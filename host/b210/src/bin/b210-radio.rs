@@ -364,6 +364,11 @@ fn apply(board: Board, old: Option<&Config>, new: &Config, verbose: bool) -> Res
         }
     }
     polls_ok &= radio.take_polls().iter().all(|p| p.ok);
+    // U66: reported, not fatal (a transmitting configuration's own
+    // calibration is an error if it does not converge)
+    if let Some(miss) = radio.tx_quadrature_miss() {
+        println!("note: {miss}");
+    }
     if !verbose {
         let rate = radio.configured_rate()?;
         let status = radio.read(STATUS_REGS)?;
