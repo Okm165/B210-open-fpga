@@ -70,7 +70,9 @@ b210-live host/b210/examples/cellular/b8.toml --center-hz 950.0677e6 --span-hz 1
 
 The tone is the spike on the hump; `p` centres it and the header reads its
 frequency. (measured - f - 67 708 Hz) / f is the board's clock error. The
-TCXO runs free, so that one number, in ppm, holds on every band.
+TCXO runs free, so that one number, in ppm, holds on every band at one
+moment; it drifts by a few tenths of a ppm over minutes (and while the
+board warms up streaming), so a long decode tracks it rather than fixing it.
 
 **A TDD frame** is shorter than a waterfall line, so it needs a capture:
 
