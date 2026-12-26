@@ -26,7 +26,8 @@
 //!   rx_spp, radio (RESETB low resets the AD9361's registers), bands, the
 //!   event counters, rx_source, scratch.
 //! - EP6: while a stream runs, every rx transfer waited for gets the next
-//!   packet (spp sample times of the source: the pattern f(t), else zeros;
+//!   packet (spp sample times of the source: the pattern f(t), the loopback
+//!   the tx samples played at each tick (0 where none), else zeros;
 //!   START_OF_BURST and sequence 0 on the first; HAS_TIME on every one);
 //!   every command executed meanwhile adds one more packet (time passes);
 //!   with no stream, each command moves the time on by 1000 ticks.
@@ -104,6 +105,7 @@ pub(crate) mod map {
     pub const RX_CDC_LOST: u16 = 0x086;
     pub const RX_SOURCE: u16 = 0x0F0;
     pub const PATTERN: u32 = 1;
+    pub const LOOPBACK: u32 = 2;
 
     /// rx_ctrl's format (7:4) and channels (9:8).
     pub fn rx_config(data: u32) -> (u8, u8) {
@@ -196,6 +198,12 @@ pub(crate) struct Faults {
     pub first_packet_late: bool,
     /// sample_rate reads that give 0 after each sample-path reset.
     pub zero_rate_reads: usize,
+    /// (n, ticks): tx packet n (1-based, packets played) comes `ticks`
+    /// after its first sample's tick: the ring ran dry, a gap.
+    pub tx_late: Vec<(usize, u64)>,
+    /// (tick, ticks): the first rx packet at or after `tick` is preceded by
+    /// `ticks` sample times dropped (its OVERFLOW flag set).
+    pub rx_gaps: Vec<(u64, u64)>,
     /// AD9361 status registers whose condition never comes: a calibration
     /// that does not finish (0x016 keeps its bits), a BBPLL that does not
     /// lock (0x05E), a charge pump calibration that does not finish (0x244,
@@ -222,6 +230,8 @@ impl Default for Faults {
             ring: usize::MAX,
             first_packet_late: false,
             zero_rate_reads: 0,
+            tx_late: Vec::new(),
+            rx_gaps: Vec::new(),
         }
     }
 }
@@ -279,6 +289,9 @@ pub(crate) struct Model {
     /// The bursts closed without a gap, by the tick after their last
     /// sample: each a BURST_ACK once the time is there.
     tx_acks: Vec<u64>,
+    /// tx packets played, and the values played at each tick (I0 Q0 I1 Q1).
+    tx_played: usize,
+    played: std::collections::HashMap<u64, [i16; 4]>,
     time: u64,
     /// The time just after the last sample sent (0 after configuration).
     t_end: u64,
@@ -342,6 +355,8 @@ impl Model {
             tx_open: None,
             tx_discard: false,
             tx_acks: Vec::new(),
+            tx_played: 0,
+            played: std::collections::HashMap::new(),
             time: 1_000,
             t_end: 0,
             x_rst: false,
@@ -527,13 +542,28 @@ impl Model {
     fn make_packet(&mut self) -> Vec<u8> {
         self.rx_made += 1;
         let pattern = self.rx_source == map::PATTERN;
+        let loopback = self.rx_source == map::LOOPBACK;
+        // an injected rx gap: sample times dropped before this packet
+        let dropped = self.faults.rx_gaps.iter().position(|(at, _)| *at <= self.time).map(|k| self.faults.rx_gaps.remove(k).1);
+        self.time += dropped.unwrap_or(0);
         let time = self.time;
+        let played = &self.played;
         let s = self.stream.as_mut().expect("a stream runs");
         let nv = 2 * s.channels.count();
+        // the loopback's value k is its channel's slot of the played four
+        let slots: Vec<usize> = [0, 1].into_iter().filter(|c| s.channels.contains(*c)).flat_map(|ch| [2 * ch, 2 * ch + 1]).collect();
+        let slots = &slots;
         let values: Vec<i16> = (0..s.spp as u64)
-            .flat_map(|i| (0..nv).map(move |k| if pattern { map::pattern(time + i, k) } else { 0 }))
+            .flat_map(|i| (0..nv).map(move |k| {
+                if pattern { map::pattern(time + i, k) }
+                else if loopback { played.get(&(time + i)).map_or(0, |v| v[slots[k]]) }
+                else { 0 }
+            }))
             .collect();
         let mut flags = Flags::HAS_TIME;
+        if dropped.is_some() {
+            flags |= Flags::OVERFLOW;
+        }
         if s.first {
             flags |= Flags::START_OF_BURST;
         }
@@ -695,12 +725,12 @@ impl Model {
     fn tx_transfer(&mut self, bytes: &[u8]) {
         if let Ok(h) = Header::decode(bytes) {
             self.tx.push(h);
-            self.play(&h);
+            self.play(&h, &bytes[proto::HEADER.min(bytes.len())..]);
         }
     }
 
     /// One tx packet into the sample domain (the module comment, EP2).
-    fn play(&mut self, h: &Header) {
+    fn play(&mut self, h: &Header, body: &[u8]) {
         const UNDERFLOW: usize = 1;
         const LATE: usize = 2;
         let times = h.format.map_or(0, |f| (h.length.get() - proto::HEADER) / f.bytes_per_time(h.channels.count()).max(1)) as u64;
@@ -719,12 +749,27 @@ impl Model {
             return;
         }
         let Some((next, gapped)) = self.tx_open else { return };
+        self.tx_played += 1;
+        let late = self.faults.tx_late.iter().find(|(k, _)| *k == self.tx_played).map(|(_, t)| *t);
         // its first sample's tick passed before it came: a gap
-        let gap = !sob && times > 0 && next < self.time;
+        let gap = !sob && times > 0 && (next < self.time || late.is_some());
         if gap {
             self.counters[UNDERFLOW] += 1; // once per gap: each late packet follows one
         }
-        let next = if gap { self.time } else { next } + times;
+        let first = if gap { self.time.max(next + late.unwrap_or(0)) } else { next };
+        if let Some(f) = h.format {
+            let count = h.channels.count();
+            let values = unpack(f, &body[..(times as usize * f.bytes_per_time(count)).min(body.len())]);
+            for (i, frame) in values.chunks(2 * count).enumerate() {
+                let mut v = [0i16; 4];
+                for (j, ch) in [0, 1].into_iter().filter(|c| h.channels.contains(*c)).enumerate() {
+                    v[2 * ch] = frame[2 * j];
+                    v[2 * ch + 1] = frame[2 * j + 1];
+                }
+                self.played.insert(first + i as u64, v);
+            }
+        }
+        let next = first + times;
         self.tx_open = Some((next, gapped || gap));
         if eob {
             self.tx_open = None;
@@ -759,6 +804,17 @@ fn s_of_l(l: usize, b: usize) -> usize {
     }
     let w = l.div_ceil(4) * 4;
     if w.is_multiple_of(1024) { w + 4 } else { w }
+}
+
+/// `pack`'s inverse: the codes of whole sample times in `format`.
+fn unpack(format: Format, bytes: &[u8]) -> Vec<i16> {
+    let code = |v: u32| ((v << 20) as i32 >> 20) as i16;
+    match format {
+        Format::Sc16 => bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) >> 4).collect(),
+        Format::Sc12 => bytes.as_chunks::<3>().0.iter()
+            .flat_map(|b| { let w = b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16; [code(w & 0xFFF), code(w >> 12)] })
+            .collect(),
+    }
 }
 
 /// Values of whole sample times in `format` (PROTOCOL.md section 3): sc16

@@ -988,6 +988,55 @@ mod tests {
         assert_eq!(regs::counters(&mut rx).unwrap()[1..5], [0, 1, 0, 1]);
     }
 
+    /// U19: a loopback capture under load reported 112.9 M bad values for
+    /// 61 M values. A tx gap (UNDERFLOW: the ring ran dry) delays the rest
+    /// of the burst (sample_domain.v: it plays on, shifted); compared tick
+    /// by tick, every later value was 'bad'. The check follows the burst
+    /// over a tx gap (zeros where it was due) and over an rx gap (the
+    /// headers' times), and counts only values that differ.
+    #[test]
+    fn the_loopback_check_follows_the_burst_over_gaps() {
+        let rate = 30.72e6;
+        let tone = crate::dsp::TestTone::new(1.5e6, rate, -6.0);
+        let n = 12 * TWO.spp() as u64;
+        // the board's time when the burst is scheduled is 1000 + a command per
+        // step; the gaps are placed relative to it
+        let (mut b, h) = board(Faults::default());
+        let (mut rx, _) = b.split();
+        let at = regs::now(&mut rx).unwrap() + 20_000;
+        m(&h).faults.tx_late = vec![(4, 500)];
+        m(&h).faults.rx_gaps = vec![(at + 8 * TWO.spp() as u64, 700)];
+        let (mut rx, mut tx) = b.split();
+        tx.send(burst(TWO, at, n, |i, k| tone.value(i, k)), Duration::ZERO).unwrap();
+        let expect = |t: u64| -> [i16; 4] {
+            if t >= at && t < at + n { std::array::from_fn(|k| tone.value(t - at, k)) } else { [0; 4] }
+        };
+        let mut check = Check::default();
+        check.follow_tx_gaps = true;
+        let end = at + n + 4000;
+        rx.stream(TWO, rx_source::LOOPBACK).unwrap()
+            .run(&mut check, &expect, |_, c| Ok(c.next.is_some_and(|(t, _)| t >= end))).unwrap();
+        let counters = regs::counters(&mut rx).unwrap();
+        assert_eq!(counters[1], 1, "one UNDERFLOW");
+        assert_eq!((check.lost, check.overflow_flags), (700, 1), "the rx gap");
+        assert_eq!(check.bad_values, 0, "{:?}", &check.mismatches[..check.mismatches.len().min(3)]);
+        assert_eq!(check.tx_gap_times, 500);
+        // negative control: a value that differs still counts
+        m(&h).faults.tx_late.clear();
+        let (mut rx, mut tx) = b.split();
+        let at = regs::now(&mut rx).unwrap() + 20_000;
+        tx.send(burst(TWO, at, n, |i, k| tone.value(i, k) ^ (i == 100 && k == 2) as i16), Duration::ZERO).unwrap();
+        let expect = |t: u64| -> [i16; 4] {
+            if t >= at && t < at + n { std::array::from_fn(|k| tone.value(t - at, k)) } else { [0; 4] }
+        };
+        let mut check = Check::default();
+        check.follow_tx_gaps = true;
+        let end = at + n + 4000;
+        rx.stream(TWO, rx_source::LOOPBACK).unwrap()
+            .run(&mut check, &expect, |_, c| Ok(c.next.is_some_and(|(t, _)| t >= end))).unwrap();
+        assert_eq!((check.bad_values, check.tx_gap_times), (1, 0));
+    }
+
     #[test]
     fn a_broken_burst_is_closed() {
         let s = TWO;

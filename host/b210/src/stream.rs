@@ -211,6 +211,16 @@ pub struct Check {
     /// Whether `values` compares sample_times against `expect` at all: off for a
     /// source with no closed form (the radio).
     pub check_values: bool,
+    /// The values are a timed tx burst played back (the loopback). A tx
+    /// gap (UNDERFLOW: the FPGA's tx ring ran dry) plays zeros where the
+    /// burst was due, and the rest of the burst plays shifted by the gap
+    /// (sample_domain.v): so a sample time of zeros where a value was due
+    /// is a gap tick, and `expect` is asked for the tick shifted by the gap
+    /// ticks so far. rx gaps need nothing: the headers' times say them.
+    pub follow_tx_gaps: bool,
+    /// Gap ticks so far: zeros where the burst was due. The caller tells
+    /// them from a data path that zeroes values by the UNDERFLOW count.
+    pub tx_gap_times: u64,
     /// When set, sample_times are instead checked against the AD9361's BIST
     /// pseudo-random sequence (prbs.rs), bit 0 of every word.
     pub prbs: Option<crate::prbs::Checker>,
@@ -268,6 +278,8 @@ impl Default for Check {
             resync: false,
             bad_in_a_row: 0,
             check_values: true,
+            follow_tx_gaps: false,
+            tx_gap_times: 0,
             prbs: None,
         }
     }
@@ -277,6 +289,7 @@ impl Check {
     /// Nothing lost, flagged or wrong.
     pub fn clean(&self) -> bool {
         self.lost == 0 && self.bad_values == 0 && self.bad_headers == 0 && self.bad_transfers == 0 && self.overflow_flags == 0
+            && self.tx_gap_times == 0
             && self.prbs.as_ref().is_none_or(crate::prbs::Checker::ok)
     }
 
@@ -365,7 +378,12 @@ impl Check {
         }
         for (k, got) in v.chunks(2 * s.count()).enumerate() {
             let time = h.time + k as u64;
-            let want = expect(time);
+            let mut want = expect(time.saturating_sub(self.tx_gap_times));
+            if self.follow_tx_gaps && got.iter().all(|g| *g == 0) && want[..got.len()].iter().any(|w| *w != 0) {
+                // a tx gap tick: the burst is due one tick later
+                self.tx_gap_times += 1;
+                want = [0; 4];
+            }
             for (j, &g) in got.iter().enumerate() {
                 if g != want[j] {
                     if self.mismatches.len() < REPORTED {

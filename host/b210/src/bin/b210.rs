@@ -652,6 +652,8 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     };
     let mut check = Check::default();
     check.check_values = src != rx_source::RADIO;
+    // a tx gap delays the rest of the burst: checked shifted, not all bad
+    check.follow_tx_gaps = src == rx_source::LOOPBACK;
     if c.prbs {
         if src != rx_source::RADIO {
             bail!("--prbs is for --source radio (the AD9361's BIST)");
@@ -724,6 +726,19 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     let after = regs::counters(&mut rx)?;
     let want = if src == rx_source::LOOPBACK { BURST_COUNTERS } else { [0; 7] };
     let counters_ok = check_counters(&before, &after, want);
+    if check.tx_gap_times > 0 {
+        const UNDERFLOW: usize = 1;
+        let underflows = after[UNDERFLOW].wrapping_sub(before[UNDERFLOW]);
+        if underflows > 0 {
+            println!("  tx gaps: zeros at {} sample times where the burst was due ({underflows} UNDERFLOW: tx was not \
+                      fed in time); the burst played on shifted by them, and was checked shifted", check.tx_gap_times);
+        } else {
+            // zeros no tx gap announced: the data path's, so bad values
+            check.bad_values += check.tx_gap_times * nv as u64;
+            println!("  zeros at {} sample times where the burst was due, and no UNDERFLOW: not tx gaps but the data \
+                      path's, counted as bad values", check.tx_gap_times);
+        }
+    }
     report_mismatches(&check);
     println!("kept {kept} sample times per channel; rx lost {}, bad values {}, bad headers {}, bad transfers {}",
              check.lost, check.bad_values, check.bad_headers, check.bad_transfers);
