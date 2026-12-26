@@ -50,6 +50,39 @@ pub const RX_RING_WORDS: u32 = 1 << 17;
 pub const TX_RING_WORDS: u32 = 1 << 16;
 pub const RX_SOURCE: u16 = 0x0F0;
 
+/// Whether the host may read and write a register (PROTOCOL.md 6,
+/// Access: r, rw; time_ctrl's "w / r" is both).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    ReadWrite,
+}
+
+/// The register map, one row per address the image decodes, as
+/// PROTOCOL.md section 6 lists them (tests/protocol_tables.rs holds the
+/// two equal). The one table: an address not in it reads 0 and takes no
+/// write on the image, so `b210 read/write` refuse it.
+pub const MAP: [(u16, &str, Access); 31] = {
+    use Access::{Read as R, ReadWrite as RW};
+    [
+        (ID, "id", R), (VERSION, "version", R), (BUILD, "build", R), (SCRATCH, "scratch", RW),
+        (STATUS, "status", R), (SAMPLE_RATE, "sample_rate", R),
+        (TIME_LO, "time_lo", R), (TIME_HI, "time_hi", R), (TIME_SET_LO, "time_set_lo", RW),
+        (TIME_SET_HI, "time_set_hi", RW), (TIME_CTRL, "time_ctrl", RW),
+        (RX_CTRL, "rx_ctrl", RW), (RX_COUNT, "rx_count", RW), (RX_AT_LO, "rx_at_lo", RW), (RX_AT_HI, "rx_at_hi", RW),
+        (RX_SPP, "rx_spp", RW), (RADIO, "radio", RW), (BANDS, "bands", RW),
+        (EVENTS, "events 1", R), (EVENTS + 1, "events 2", R), (EVENTS + 2, "events 3", R),
+        (EVENTS + 3, "events 4", R), (EVENTS + 4, "events 5", R), (EVENTS + 5, "events 6", R),
+        (RX_CDC_LOST, "rx_cdc_lost", R), (CMD_DROPPED, "cmd_dropped", R), (RX_USED, "rx_used", R),
+        (RX_HWM, "rx_hwm", RW), (TX_USED, "tx_used", R), (TX_HWM, "tx_hwm", RW), (RX_SOURCE, "rx_source", RW),
+    ]
+};
+
+/// The row of `MAP` at `addr`: its name and access.
+pub fn register(addr: u16) -> Option<(&'static str, Access)> {
+    MAP.iter().find(|(a, _, _)| *a == addr).map(|(_, n, x)| (*n, *x))
+}
+
 /// `id`: "B210".
 pub const ID_VALUE: u32 = 0x4232_3130;
 

@@ -323,3 +323,41 @@ fn protocol_vh_protocol_version_is_the_hosts() {
     // the two versions are distinct constants
     assert_eq!(get("VERSION"), proto::HEADER_VERSION as u32);
 }
+
+/// PROTOCOL.md section 6's register table, one row per address: "0x012 /
+/// 0x013" and "time_set_lo / hi" are two rows, "0x080 + k - 1" six
+/// ("events k"); "w / r" is both.
+fn register_rows() -> Vec<(u16, String, b210::regs::Access)> {
+    use b210::regs::Access;
+    let doc = read("../../docs/PROTOCOL.md");
+    let section = doc.split("\n## ").find(|s| s.starts_with("6. Registers")).expect("PROTOCOL.md section 6");
+    let hex = |s: &str| u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap_or_else(|_| panic!("address {s}"));
+    let mut rows = Vec::new();
+    for l in section.lines().filter(|l| l.starts_with("| 0x")) {
+        let cells: Vec<&str> = l.trim_matches('|').split('|').map(str::trim).collect();
+        let access = match cells[2] { "r" => Access::Read, "rw" | "w / r" => Access::ReadWrite, a => panic!("access {a}: {l}") };
+        if let Some(base) = cells[0].strip_suffix(" + k - 1") {
+            for k in 1..=6u16 {
+                rows.push((hex(base) + k - 1, format!("{} {k}", cells[1]), access));
+            }
+        } else if let Some((a, b)) = cells[0].split_once(" / ") {
+            let (lo, hi) = cells[1].split_once(" / ").unwrap_or_else(|| panic!("two names: {l}"));
+            let stem = lo.strip_suffix("lo").unwrap_or_else(|| panic!("lo / hi: {l}"));
+            rows.push((hex(a), lo.to_string(), access));
+            rows.push((hex(b), format!("{stem}{hi}"), access));
+        } else {
+            rows.push((hex(cells[0]), cells[1].to_string(), access));
+        }
+    }
+    assert!(rows.len() >= 25, "section 6's table not found: {rows:?}");
+    rows
+}
+
+/// U21: regs::MAP, the table `b210 read/write` check addresses against,
+/// is PROTOCOL.md section 6's, row for row.
+#[test]
+fn protocol_md_section_6_is_regs_map() {
+    let doc = register_rows();
+    let map: Vec<(u16, String, b210::regs::Access)> = b210::regs::MAP.iter().map(|(a, n, x)| (*a, n.to_string(), *x)).collect();
+    assert_eq!(map, doc);
+}

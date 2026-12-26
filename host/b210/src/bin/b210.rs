@@ -161,6 +161,23 @@ mod tests {
         assert!(state(OnBus::Absent, || panic!("no board")).is_err());
     }
 
+    /// U21: `b210 read 0xffff` printed 00000000: the image reads 0 at an
+    /// address it does not decode, so a typo looked like a value. Only the
+    /// map's addresses are taken, and a write only to a writable one.
+    #[test]
+    fn only_mapped_registers_are_read_or_written() {
+        let e = register_arg(0xFFFF, false).unwrap_err().to_string();
+        assert!(e.contains("0xffff") && e.contains("PROTOCOL.md"), "{e}");
+        assert!(register_arg(0x006, false).is_err(), "a gap in the map");
+        assert!(register_arg(0x086 + 0x10, false).is_err());
+        for a in [0x000, 0x003, 0x030, 0x080, 0x085, 0x08B, 0x0F0] {
+            assert_eq!(register_arg(a, false).unwrap(), a);
+        }
+        assert_eq!(register_arg(0x003, true).unwrap(), 0x003);
+        let e = register_arg(0x000, true).unwrap_err().to_string();
+        assert!(e.contains("id") && e.contains("read-only"), "{e}");
+    }
+
     #[test]
     fn a_register_address_is_16_bits_or_refused() {
         assert_eq!(super::number::<u16>("0x030").unwrap(), 0x030);
@@ -271,6 +288,18 @@ fn state(on_bus: OnBus, fx3: impl FnOnce() -> Result<u8>) -> Result<String> {
     })
 }
 
+/// The address `b210 read` (`write`: false) or `b210 write` takes: one in
+/// the register map (`regs::MAP`), writable for a write. The image reads 0
+/// at an address it does not decode, which would pass for a value.
+fn register_arg(addr: u16, write: bool) -> Result<u16> {
+    match regs::register(addr) {
+        None => bail!("no register at {addr:#06x}: the map (docs/PROTOCOL.md section 6) has {}",
+                      regs::MAP.iter().map(|(a, n, _)| format!("{a:#05x} {n}")).collect::<Vec<_>>().join(", ")),
+        Some((name, regs::Access::Read)) if write => bail!("{name} ({addr:#05x}) is read-only: a write does nothing"),
+        Some(_) => Ok(addr),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     // `load` starts from whatever the FX3 runs, possibly its bootloader, so
@@ -311,8 +340,8 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Load { .. } => unreachable!("handled above"),
         Cmd::State => unreachable!("handled above"),
-        Cmd::Read { addr } => println!("{:08x}", board.ctrl().read(addr)?),
-        Cmd::Write { addr, value } => board.ctrl().write(addr, value)?,
+        Cmd::Read { addr } => println!("{:08x}", board.ctrl().read(register_arg(addr, false)?)?),
+        Cmd::Write { addr, value } => board.ctrl().write(register_arg(addr, true)?, value)?,
         Cmd::RxTest(a) => rx_test(&mut board, &a)?,
         Cmd::LoopTest(a) => loop_test(&mut board, &a)?,
         Cmd::Monitor { interval_ms } => monitor(&mut board, interval_ms)?,
