@@ -83,7 +83,8 @@ pub struct Level {
     /// Every I and Q value exactly 0: no level at all (the dBFS fields then
     /// hold `dsp::dbfs`'s floor for 0, not a measurement). An ADC's output
     /// always moves by its own noise, so nothing drives the receive port.
-    pub all_zero: bool,
+    /// (`Report::floor` classifies it, with the floor: read that.)
+    all_zero: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -161,8 +162,8 @@ pub struct Component {
     pub freq: f64,
     /// dBFS: the power in its main lobe.
     pub dbfs: f64,
-    /// dB its bin stands over the floor bin.
-    pub over_floor_db: f64,
+    /// dB its bin stands over the floor bin, when there is a floor.
+    pub over_floor_db: Option<f64>,
 }
 
 /// The one-line summary of the strongest component: a dominant tone's
@@ -187,11 +188,48 @@ pub struct Report {
     /// one, else the strongest bin's.
     pub strongest: Component,
     pub spurs: Vec<Spur>,
-    /// median bin, dBFS per bin, and the same as a density, dBFS/Hz
-    pub floor_dbfs_bin: f64,
-    pub floor_dbfs_hz: f64,
+    /// What the values hold to measure against: all zero, no noise floor,
+    /// or a floor. The one classification every report and finding reads.
+    pub floor: Floor,
     pub fft: usize,
 }
+
+/// The values' floor, classified once (`report`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Floor {
+    /// Every value exactly 0: no level, no spectrum ([`ALL_ZERO`]).
+    AllZero,
+    /// No noise: the bins between the signal's components hold nothing
+    /// but the FFT's own rounding, far below the quantisation of one code
+    /// step that any converter's values carry ([`NO_FLOOR`]). A noiseless
+    /// periodic signal, a digital source's: the AD9361's test tone at
+    /// rate/32 repeats every 32 samples, its error with it.
+    None,
+    /// The median bin, dBFS per bin and as a density, dBFS/Hz.
+    Measured { dbfs_bin: f64, dbfs_hz: f64 },
+}
+
+impl Floor {
+    /// The floor's density, dBFS/Hz, when there is one.
+    pub fn dbfs_hz(&self) -> Option<f64> {
+        match self { Floor::Measured { dbfs_hz, .. } => Some(*dbfs_hz), _ => None }
+    }
+}
+
+/// The finding of values with no noise floor.
+pub const NO_FLOOR: &str = "NO NOISE FLOOR: the bins between the signal's components are empty (the FFT's rounding \
+    only, far below one code step's quantisation, which every converter's values carry): a noiseless periodic \
+    signal, as a digital source gives (the AD9361's test tone repeats every 32 samples). There is no floor and \
+    no density to give; the tone's figures count its harmonics only.";
+
+/// The floor per bin of the quantisation of one code step (1/12 code^2 per
+/// value, white) in an `n`-point spectrum: the least noise a converter's
+/// values hold. A floor this far below it is none.
+fn quantisation_bin(n: usize) -> f64 {
+    2.0 / 12.0 / n as f64
+}
+/// dB below the quantisation floor at which a median bin is no floor.
+const NO_FLOOR_DB: f64 = 20.0;
 
 use crate::dsp::LOBE;
 /// A peak must stand this far above the estimated floor to be called a
@@ -349,16 +387,23 @@ fn report(sp: Spectrum, frames: usize, rate: f64, level: Level, balance: Balance
     let near = |a: usize, b: usize| { let d = a.abs_diff(b); d.min(n - d) <= LOBE };
     let peak = (0..n).filter(|&k| !near(k, dc)).max_by(|a, b| sp.power[*a].total_cmp(&sp.power[*b]))?;
     let has_tone = sp.power[peak] > median * 10f64.powf(TONE_DB / 10.0);
+    // the one classification: all zero, no floor, or one
+    let floor = if level.all_zero {
+        Floor::AllZero
+    } else if floor_bin < quantisation_bin(n) * 10f64.powf(-NO_FLOOR_DB / 10.0) {
+        Floor::None
+    } else {
+        Floor::Measured { dbfs_bin: dsp::dbfs(floor_bin), dbfs_hz: dsp::dbfs(floor_bin / sp.df()) }
+    };
     let (tone, spurs) = if has_tone { tone(&sp, peak) } else { (None, spurs_of(&sp, None, floor_bin)) };
     let strongest = Component {
         freq: centroid(&sp, peak),
         dbfs: dsp::dbfs(sp.band(peak, LOBE)),
-        over_floor_db: 10.0 * (sp.power[peak] / floor_bin).log10(),
+        over_floor_db: matches!(floor, Floor::Measured { .. }).then(|| 10.0 * (sp.power[peak] / floor_bin).log10()),
     };
     Some(Report {
         frames, rate, level, balance, tone, strongest, spurs,
-        floor_dbfs_bin: dsp::dbfs(floor_bin),
-        floor_dbfs_hz: dsp::dbfs(floor_bin / sp.df()),
+        floor,
         fft: n,
     })
 }
@@ -553,7 +598,7 @@ pub const ALL_ZERO: &str = "ALL ZERO: every I/Q value is exactly 0, which no ADC
 pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
     let mut out = Vec::new();
     let l = &r.level;
-    if l.all_zero {
+    if r.floor == Floor::AllZero {
         // no signal to measure: every number below would describe nothing
         return vec![ALL_ZERO.to_string()];
     }
@@ -562,6 +607,10 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
     } else if origin == Origin::Adc && l.peak_dbfs < -40.0 {
         out.push(format!("LOW LEVEL: the peak is {:.1} dBFS, {:.0} dB of the converter's range unused; \
             raise the rx gain (aim for a peak near {:.0} dBFS).", l.peak_dbfs, -l.peak_dbfs, -l.crest_db.max(3.0) - 3.0));
+    }
+    // a fact of the source, less serious than clipping or the level
+    if r.floor == Floor::None {
+        out.push(NO_FLOOR.to_string());
     }
     if l.clipped_fraction == 0.0 && l.crest_db > 20.0 {
         out.push(format!("IMPULSIVE: crest factor {:.1} dB (Gaussian noise is about 10-12 dB) - bursts or \
@@ -614,8 +663,11 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
                 product, or a second signal in the band.", s.freq / 1e3, s.db));
         }
     } else {
-        out.push(format!("NO TONE: no bin stands {TONE_DB:.0} dB above the floor ({:.1} dBFS/Hz); a noise-like or \
-            wideband signal - read the level, the floor and the spectrum's shape.", r.floor_dbfs_hz));
+        out.push(match r.floor.dbfs_hz() {
+            Some(hz) => format!("NO TONE: no bin stands {TONE_DB:.0} dB above the floor ({hz:.1} dBFS/Hz); a noise-like \
+                or wideband signal - read the level, the floor and the spectrum's shape."),
+            None => "NO TONE: no bin stands out alone; several components and no floor - read the spectrum.".to_string(),
+        });
     }
     out
 }
@@ -992,6 +1044,32 @@ mod tests {
         assert!((dbfs - dsp::dbfs(30.0 * 30.0)).abs() < 1.0, "{dbfs} dBFS, the tone {}", dsp::dbfs(900.0));
     }
 
+    /// U32: the AD9361's test tone at rate/32 was reported "floor -186.5
+    /// dBFS per bin = -200.0 dBFS/Hz" beside SNR 67.8 dB: it repeats every
+    /// 32 samples, its rounding error with it, so the bins between its
+    /// harmonics hold only the FFT's rounding. That is no floor, and says
+    /// so; with one code of noise, or a tone not periodic in the record
+    /// (its quantisation white), there is one.
+    #[test]
+    fn a_periodic_noiseless_tone_has_no_floor() {
+        let a = 1024.0;
+        let s: Vec<i16> = (0..1 << 16).flat_map(|t| {
+            let p = 2.0 * std::f64::consts::PI * (t % 32) as f64 / 32.0;
+            [(a * p.cos()).round() as i16, (a * p.sin()).round() as i16]
+        }).collect();
+        let r = analyze(&s, 30.72e6, 4096).unwrap();
+        assert_eq!(r.floor, Floor::None);
+        let f = findings(&r, Origin::Digital);
+        assert!(f.iter().any(|x| x.starts_with("NO NOISE FLOOR")), "{f:?}");
+        assert!(f.iter().all(|x| !x.contains("dBFS/Hz")), "{f:?}");
+        assert!(r.tone.is_some(), "the tone is still measured");
+        // controls: a floor with a code of noise, and a tone not periodic in the record
+        let noisy = signal(1 << 16, 1.0 / 32.0, a, 1.0, 0.0, (0.0, 0.0), 1.0);
+        assert!(matches!(analyze(&noisy, 30.72e6, 4096).unwrap().floor, Floor::Measured { .. }));
+        let aperiodic = signal(1 << 16, 0.1234567, a, 1.0, 0.0, (0.0, 0.0), 0.0);
+        assert!(matches!(analyze(&aperiodic, 30.72e6, 4096).unwrap().floor, Floor::Measured { .. }));
+    }
+
     #[test]
     fn noise_alone_has_no_tone_and_its_density_is_right() {
         // sigma = 100 per component: power 2e4 codes^2 over 1 MHz
@@ -999,7 +1077,8 @@ mod tests {
         let r = analyze(&s, 1e6, 2048).unwrap();
         assert!(r.tone.is_none());
         let want = dsp::dbfs(2e4 / 1e6);
-        assert!((r.floor_dbfs_hz - want).abs() < 0.5, "floor {} want {want}", r.floor_dbfs_hz);
+        let floor = r.floor.dbfs_hz().unwrap();
+        assert!((floor - want).abs() < 0.5, "floor {floor} want {want}");
         assert!((r.level.crest_db - 12.0).abs() < 3.0, "gaussian crest {}", r.level.crest_db);
     }
 

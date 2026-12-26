@@ -299,7 +299,7 @@ fn report_of(r: &quality::Report, origin: quality::Origin) -> Result<()> {
     let l = &r.level;
     let b = &r.balance;
     println!("REPORT  ({} sample times, {}-point spectrum)", r.frames, r.fft);
-    if l.all_zero {
+    if r.floor == quality::Floor::AllZero {
         println!("  {}", quality::ALL_ZERO);
         return Ok(());
     }
@@ -324,7 +324,11 @@ fn report_of(r: &quality::Report, origin: quality::Origin) -> Result<()> {
         }
         None => println!("  tone      none ({} dB above the floor needed)", 30),
     }
-    println!("  floor     {:.1} dBFS per bin ({:.0} Hz) = {:.1} dBFS/Hz", r.floor_dbfs_bin, r.rate / r.fft as f64, r.floor_dbfs_hz);
+    match r.floor {
+        quality::Floor::Measured { dbfs_bin, dbfs_hz } =>
+            println!("  floor     {dbfs_bin:.1} dBFS per bin ({:.0} Hz) = {dbfs_hz:.1} dBFS/Hz", r.rate / r.fft as f64),
+        _ => println!("  floor     none: the bins between the components are empty (a noiseless periodic signal)"),
+    }
     for s in &r.spurs {
         let unit = if r.tone.is_some() { "dBc" } else { "dBFS/bin" };
         println!("  spur      {} {:7.1} {unit}  {:?}", mhz(s.freq), s.db, s.kind);

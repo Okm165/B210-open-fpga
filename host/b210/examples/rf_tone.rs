@@ -180,7 +180,7 @@ fn main() -> Result<()> {
         let tone = b210::dsp::dbfs(amplitude(&iq, rate, TONE_HZ).powi(2));
         let peak = r.strongest;
         println!("{:>6.0}  {:>10.2}  {:>9.2}  {:>7.4}%   {:>9.2}  {:>+9.3}  {:>7.1}",
-                 g, tone, l.rms_dbfs, 100.0 * l.clipped_fraction, peak.dbfs, peak.freq / 1e6, peak.over_floor_db);
+                 g, tone, l.rms_dbfs, 100.0 * l.clipped_fraction, peak.dbfs, peak.freq / 1e6, peak.over_floor_db.unwrap_or(f64::NAN));
         if !check.clean() {
             println!("  the rx stream was not clean: lost {}, bad values {}, bad headers {}, bad transfers {}",
                      check.lost, check.bad_values, check.bad_headers, check.bad_transfers);

@@ -805,7 +805,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         reports.push((ch, r));
         let r = &reports.last().unwrap().1;
         let l = &r.level;
-        if l.all_zero {
+        if r.floor == quality::Floor::AllZero {
             println!("  ch{ch} {}: every value 0, no level", path.display());
             continue;
         }
