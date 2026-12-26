@@ -18,12 +18,14 @@
 //! compares the FPGA's event counters before and after.
 
 use anyhow::{bail, Context, Result};
+use b210::board::{Board, Rx};
 use b210::dsp::TestTone;
 use b210::proto::{self, Channels, Format};
 use b210::regs::{self, rx_source, Counters, COUNTER_NAMES};
 use b210::stream::{self, Check, Shape};
-use b210::usb::{self, Board, Ctrl, Usb, DEPTH_MS_DEFAULT};
+use b210::usb::{self, Nusb, OnBus, DEPTH_MS_DEFAULT};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
@@ -184,7 +186,7 @@ fn channel_count(s: &str) -> std::result::Result<Channels, String> {
 
 /// A stream's shape.
 fn shape(a: &StreamArgs) -> Shape {
-    Shape { format: a.format, channels: a.channels }
+    Shape::new(a.format, a.channels).expect("--channels is 1 or 2 (channel_count)")
 }
 
 fn mbytes(s: Shape, rate: f64) -> f64 {
@@ -214,20 +216,28 @@ fn main() -> Result<()> {
         Cmd::RxTest(a) | Cmd::LoopTest(a) | Cmd::Capture { stream: a, .. } => a.depth_ms,
         _ => DEPTH_MS_DEFAULT,
     };
-    let mut usb = Usb::open(depth_ms)?;
+    let mut board = Board::open(depth_ms)?;
+    for w in board.warnings() {
+        eprintln!("b210: warning: {w}");
+    }
     if matches!(cli.cmd, Cmd::RxTest(_) | Cmd::LoopTest(_) | Cmd::Capture { .. }) {
-        // this thread runs the rx loop
-        usb::set_realtime_priority();
+        // this thread runs the rx loop; the tx threads get the same answer,
+        // said here once
+        if let Err(e) = usb::set_realtime_priority() {
+            eprintln!("b210: warning: {e}");
+        }
+        // Ctrl-C ends the stream as its time does: STOP, the files closed
+        stream::sigint();
     }
     match cli.cmd {
         Cmd::Load { .. } => unreachable!("handled above"),
-        Cmd::State => println!("{}", usb.ctrl.fx3_state()?),
-        Cmd::Read { addr } => println!("{:08x}", usb.ctrl.read(addr)?),
-        Cmd::Write { addr, value } => usb.ctrl.write(addr, value)?,
-        Cmd::RxTest(a) => rx_test(&mut usb, &a)?,
-        Cmd::LoopTest(a) => loop_test(&mut usb, &a)?,
-        Cmd::Monitor { interval_ms } => monitor(&mut usb, interval_ms)?,
-        Cmd::Capture { stream, capture: c } => capture(&mut usb, &stream, &c)?,
+        Cmd::State => println!("{}", board.ctrl().fx3_state()?),
+        Cmd::Read { addr } => println!("{:08x}", board.ctrl().read(addr)?),
+        Cmd::Write { addr, value } => board.ctrl().write(addr, value)?,
+        Cmd::RxTest(a) => rx_test(&mut board, &a)?,
+        Cmd::LoopTest(a) => loop_test(&mut board, &a)?,
+        Cmd::Monitor { interval_ms } => monitor(&mut board, interval_ms)?,
+        Cmd::Capture { stream, capture: c } => capture(&mut board, &stream, &c)?,
     }
     Ok(())
 }
@@ -237,9 +247,9 @@ fn main() -> Result<()> {
 fn load(image: &std::path::Path, firmware: &std::path::Path) -> Result<()> {
     // Read the image first: a wrong path fails before the board is touched.
     let bytes = std::fs::read(image).with_context(|| format!("{}", image.display()))?;
-    match usb::board()? {
-        Board::Running => println!("FX3 firmware: already running ({:04x}:{:04x})", usb::VID, usb::PID),
-        Board::Bootloader => {
+    match usb::on_bus()? {
+        OnBus::Running => println!("FX3 firmware: already running ({:04x}:{:04x})", usb::VID, usb::PID),
+        OnBus::Bootloader => {
             let t = Instant::now();
             let fw = usb::read_firmware(firmware)?;
             println!("FX3 firmware: {} verified (SHA-256 {}), {} bytes in {} writes, entry {:#010x} ({:.3} s)",
@@ -252,18 +262,20 @@ fn load(image: &std::path::Path, firmware: &std::path::Path) -> Result<()> {
             usb::wait_firmware(usb::FIRMWARE_BOOT_WAIT)?;
             println!("FX3 firmware: running as {:04x}:{:04x} ({:.2} s)", usb::VID, usb::PID, t.elapsed().as_secs_f64());
         }
-        Board::Absent => bail!(
+        OnBus::Absent => bail!(
             "no B210 on USB: neither the firmware ({:04x}:{:04x}) nor the FX3 bootloader ({:04x}:{:04x})",
             usb::VID, usb::PID, usb::BOOT_VID, usb::BOOT_PID
         ),
     }
-    let mut usb = Usb::open(DEPTH_MS_DEFAULT)?;
+    let mut board = Board::open(DEPTH_MS_DEFAULT)?;
+    for w in board.warnings() {
+        eprintln!("b210: warning: {w}");
+    }
     let start = Instant::now();
-    usb.ctrl.load_fpga(&bytes)?;
-    let id = usb.ctrl.read(regs::ID)?;
+    let id = board.load_fpga(&bytes)?;
     println!("loaded {} ({} bytes) in {:.1} s; id {id:08x}, version {:08x}, build {:08x}",
              image.display(), bytes.len(), start.elapsed().as_secs_f64(),
-             usb.ctrl.read(regs::VERSION)?, usb.ctrl.read(regs::BUILD)?);
+             board.ctrl().read(regs::VERSION)?, board.ctrl().read(regs::BUILD)?);
     if id != regs::ID_VALUE {
         bail!("id {id:08x}, expected {:08x}", regs::ID_VALUE);
     }
@@ -296,8 +308,8 @@ fn report_counters(before: &Counters, after: &Counters) {
 
 /// Events met on the result endpoint, for information only: every count is
 /// also in the registers printed above and accumulating there is lossless.
-fn report_events(ctrl: &mut Ctrl) {
-    let n = ctrl.drain_events().len();
+fn report_events(rx: &mut Rx<'_, Nusb>) {
+    let n = rx.drain_events().len();
     if n > 0 {
         println!("usb events: {n} records (informational; the registers above are authoritative)");
     }
@@ -306,6 +318,13 @@ fn report_events(ctrl: &mut Ctrl) {
 fn report_mismatches(c: &Check) {
     for m in &c.mismatches {
         println!("time {} value {}: {}, expected {}", m.time, m.value, m.got, m.want);
+    }
+}
+
+/// Say so when Ctrl-C ended the stream before its time.
+fn report_interrupted() {
+    if stream::sigint().load(Relaxed) {
+        println!("interrupted (Ctrl-C): the stream was stopped early, everything up to its end checked");
     }
 }
 
@@ -319,22 +338,24 @@ fn report_rx(c: &Check, seconds: f64) {
 
 // -- the tests ----------------------------------------------------------------------------------
 
-fn rx_test(usb: &mut Usb, a: &StreamArgs) -> Result<()> {
+fn rx_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let s = shape(a);
-    let before = regs::setup(&mut usb.ctrl, rx_source::PATTERN)?;
-    let rate = regs::sample_rate(&mut usb.ctrl)?;
+    let mut rx = board.rx();
+    let rate = regs::sample_rate(&mut rx)?;
     s.check_bus(rate)?;
     println!("rx-test {} x{}: {:.3} MS/s, {:.1} MB/s", a.format, a.channels.count(), rate / 1e6, mbytes(s, rate));
     let pattern = |t: u64| std::array::from_fn(|k| rx_source::pattern(t, k));
     let begin = Instant::now();
     let mut check = Check::default();
-    let seconds = stream::rx_stream(&mut usb.rx, &mut usb.ctrl, s, usb.depth, &mut check, &pattern,
-                                    |_, _| Ok(begin.elapsed().as_secs_f64() >= a.seconds))?;
+    let run = rx.stream(s, rx_source::PATTERN)?.stop_on(stream::sigint());
+    let before = run.before();
+    let seconds = run.run(&mut check, &pattern, |_, _| Ok(begin.elapsed().as_secs_f64() >= a.seconds))?;
+    report_interrupted();
     report_rx(&check, seconds);
-    let after = regs::counters(&mut usb.ctrl)?;
+    let after = regs::counters(&mut rx)?;
     let counters_ok = check_counters(&before, &after, [0; 7]);
     report_counters(&before, &after);
-    report_events(&mut usb.ctrl);
+    report_events(&mut rx);
     if !(counters_ok & check.clean()) {
         bail!("rx-test FAILED");
     }
@@ -352,43 +373,46 @@ fn burst_value(i: u64, k: usize) -> i16 {
 /// One BURST_ACK, nothing else.
 const BURST_COUNTERS: Counters = [0, 0, 0, 0, 1, 0, 0];
 
-fn loop_test(usb: &mut Usb, a: &StreamArgs) -> Result<()> {
+fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let s = shape(a);
-    let before = regs::setup(&mut usb.ctrl, rx_source::LOOPBACK)?;
-    let rate = regs::sample_rate(&mut usb.ctrl)?;
+    let (mut rx, mut tx) = board.split();
+    let rate = regs::sample_rate(&mut rx)?;
     s.check_bus_full_duplex(rate)?;
     println!("loop-test {} x{}: {:.3} MS/s, {:.1} MB/s each way", a.format, a.channels.count(), rate / 1e6, mbytes(s, rate));
-    let at = regs::now(&mut usb.ctrl)? + (LEAD * rate) as u64;
+    let at = regs::now(&mut rx)? + (LEAD * rate) as u64;
     let n = (a.seconds * rate) as u64;
     let end = at + n;
     let tail = (TAIL * rate) as u64;
     let expect = move |t: u64| -> [i16; 4] {
         if t >= at && t < end { std::array::from_fn(|k| burst_value(t - at, k)) } else { [0; 4] }
     };
-    let Usb { ctrl, tx, rx, depth } = usb;
-    let depth = *depth;
     let mut check = Check::default();
+    // rx runs before the burst is queued, so it covers the burst's start
+    let run = rx.stream(s, rx_source::LOOPBACK)?.stop_on(stream::sigint());
+    let before = run.before();
     let (rx_result, tx_result) = std::thread::scope(|scope| {
         let sender = scope.spawn(move || {
-            usb::set_realtime_priority();
-            stream::send(tx, stream::burst(s, at, n, burst_value), depth, Duration::from_secs_f64(LEAD))
+            let _ = usb::set_realtime_priority(); // said by the rx thread
+            // Ctrl-C ends the burst too: the packets stop, the burst is closed
+            let packets = stream::burst(s, at, n, burst_value).take_while(|_| !stream::sigint().load(Relaxed));
+            tx.send(packets, Duration::from_secs_f64(LEAD))
         });
-        let r = stream::rx_stream(rx, ctrl, s, depth, &mut check, &expect,
-                                  |_, c| Ok(c.next.is_some_and(|(time, _)| time >= end + tail)));
+        let r = run.run(&mut check, &expect, |_, c| Ok(c.next.is_some_and(|(time, _)| time >= end + tail)));
         (r, sender.join().expect("tx thread"))
     });
     let seconds = rx_result?;
     let packets = tx_result?;
+    report_interrupted();
     report_rx(&check, seconds);
     println!("tx: {n} sample_times in {packets} packets, burst at tick {at}");
     let covered = check.first.is_some_and(|f| f <= at) && check.next.is_some_and(|(t, _)| t >= end);
     if !covered {
         println!("  rx did not cover the whole burst");
     }
-    let after = regs::counters(ctrl)?;
+    let after = regs::counters(&mut rx)?;
     let counters_ok = check_counters(&before, &after, BURST_COUNTERS);
     report_counters(&before, &after);
-    report_events(ctrl);
+    report_events(&mut rx);
     if !(counters_ok & check.clean() & covered) {
         bail!("loop-test FAILED");
     }
@@ -405,20 +429,21 @@ fn loop_test(usb: &mut Usb, a: &StreamArgs) -> Result<()> {
 /// is trouble: OVERFLOW = rx sample_times dropped, UNDERFLOW = tx ran dry in a
 /// burst, LATE = a burst came after its time, SEQ_ERR / BAD_PKT = broken tx
 /// packets, cdc_lost = a design error, cmd_drop = malformed commands.
-fn monitor(usb: &mut Usb, interval_ms: u64) -> Result<()> {
+fn monitor(board: &mut Board, interval_ms: u64) -> Result<()> {
+    let ctrl = board.ctrl();
     // fast enough to see a burst or a fault; the 17 reads per line take a
     // few microseconds of the bus, so even 50 ms costs nothing
     let interval = Duration::from_millis(interval_ms.max(50));
     let ring = |used: u32, words: u32| 100.0 * used as f64 / words as f64;
-    let mut last = regs::health(&mut usb.ctrl)?;
-    usb.ctrl.write(regs::RX_HWM, 0)?;
-    usb.ctrl.write(regs::TX_HWM, 0)?;
+    let mut last = regs::health(ctrl)?;
+    ctrl.write(regs::RX_HWM, 0)?;
+    ctrl.write(regs::TX_HWM, 0)?;
     println!("lock clk  rate MS/s  rx ring % (max)  tx ring % (max)  OVERFLOW UNDERFLOW LATE SEQ_ERR BURST_ACK BAD_PKT cdc_lost cmd_drop");
     loop {
         std::thread::sleep(interval);
-        let h = regs::health(&mut usb.ctrl)?;
-        usb.ctrl.write(regs::RX_HWM, 0)?;
-        usb.ctrl.write(regs::TX_HWM, 0)?;
+        let h = regs::health(ctrl)?;
+        ctrl.write(regs::RX_HWM, 0)?;
+        ctrl.write(regs::TX_HWM, 0)?;
         let d: [u32; 8] = std::array::from_fn(|i| h.counts[i].wrapping_sub(last.counts[i]));
         println!("{:>4} {:>3}  {:>9.3}  {:>6.1} ({:>5.1})   {:>6.1} ({:>5.1})   {:>8} {:>9} {:>4} {:>7} {:>9} {:>7} {:>8} {:>8}{}",
                  if h.status & 1 != 0 { "ok" } else { "NO" }, if h.status & 2 != 0 { "ok" } else { "NO" },
@@ -430,7 +455,7 @@ fn monitor(usb: &mut Usb, interval_ms: u64) -> Result<()> {
         if h.time <= last.time && h.status & 2 != 0 {
             println!("  the sample tick did not advance ({} -> {}) with the clock reported running", last.time, h.time);
         }
-        for e in usb.ctrl.drain_events() {
+        for e in ctrl.drain_events() {
             println!("  event {:?} +{} at tick {}", e.code, e.count, e.time);
         }
         last = h;
@@ -474,7 +499,7 @@ fn first_n(first: u64, n: u64) -> (u64, u64) {
 /// refuses a capture, because only there is the data a measurement of an input.
 /// A stream that lost sample times is not analysed at all: the file is a
 /// splice, and its sidecar says so for `b210-plot`.
-fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
+fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     use b210::{capture, quality};
     use std::io::Write;
     let s = shape(a);
@@ -485,16 +510,16 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         Source::Loopback => rx_source::LOOPBACK,
         Source::Radio => rx_source::RADIO,
     };
-    let before = regs::setup(&mut usb.ctrl, src)?;
-    let rate = regs::sample_rate(&mut usb.ctrl)?;
+    let (mut rx, mut tx) = board.split();
+    let rate = regs::sample_rate(&mut rx)?;
     s.check_bus(rate)?;
     if c.source == Source::Loopback && !(c.tone_hz.abs() < rate / 2.0 && c.tone_dbfs <= 0.0) {
         bail!("--tone-hz within +-rate/2 ({:.0} Hz), --tone-dbfs <= 0", rate / 2.0);
     }
     println!("capture {} x{} from {}: {:.3} MS/s -> {}", a.format, a.channels.count(), c.source.name(), rate / 1e6,
              paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
-    // sample times, not wall time: the stream's start (the endpoint flush
-    // alone waits up to 100 ms) must not shorten the record
+    // sample times, not wall time: the stream's start must not shorten the
+    // record
     let n = (a.seconds * rate).round() as u64;
     let tone = TestTone::new(c.tone_hz, rate, c.tone_dbfs);
     if c.source == Source::Loopback {
@@ -517,7 +542,7 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     // stream starts), else the first n from the first packet (known when it
     // arrives: `first_n`).
     let burst = if src != rx_source::LOOPBACK { None } else {
-        let at = regs::now(&mut usb.ctrl)? + (LEAD * rate) as u64;
+        let at = regs::now(&mut rx)? + (LEAD * rate) as u64;
         Some((at, at + n))
     };
     let (from, to) = burst.unwrap_or((0, u64::MAX));
@@ -535,8 +560,9 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         }
         check.prbs = Some(b210::prbs::Checker::default());
     }
-    let Usb { ctrl, tx, rx, depth } = &mut *usb;
-    let depth = *depth;
+    // rx runs before a burst is queued, so it covers the burst's start
+    let run = rx.stream(s, src)?.stop_on(stream::sigint());
+    let before = run.before();
     // Three threads: the rx loop only checks and queues packets, a writer
     // splits them into the channel files, and for the loopback a sender
     // feeds the burst. Writing 2 x 123 MB/s on the thread that serves the USB
@@ -569,10 +595,12 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
             Ok(kept)
         });
         let sender = (src == rx_source::LOOPBACK).then(|| scope.spawn(move || {
-            usb::set_realtime_priority();
-            stream::send(tx, stream::burst(s, from, n, |i, v| tone.value(i, v)), depth, Duration::from_secs_f64(LEAD))
+            let _ = usb::set_realtime_priority(); // said by the rx thread
+            // Ctrl-C ends the burst too: the packets stop, the burst is closed
+            let packets = stream::burst(s, from, n, |i, v| tone.value(i, v)).take_while(|_| !stream::sigint().load(Relaxed));
+            tx.send(packets, Duration::from_secs_f64(LEAD))
         }));
-        let streamed = stream::rx_stream(rx, ctrl, s, depth, &mut check, &expect, |data, c| {
+        let streamed = run.run(&mut check, &expect, |data, c| {
             if let Some((h, v)) = data {
                 // the packet's last sample time had arrived by now: the
                 // anchor of the record's UTC (read here, not in the writer,
@@ -594,7 +622,8 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         streamed?;
         Ok(kept)
     })?;
-    let after = regs::counters(ctrl)?;
+    report_interrupted();
+    let after = regs::counters(&mut rx)?;
     let want = if src == rx_source::LOOPBACK { BURST_COUNTERS } else { [0; 7] };
     let counters_ok = check_counters(&before, &after, want);
     report_mismatches(&check);
@@ -655,7 +684,9 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     // never leaves its biggest anomaly unnamed - a 42 dB-crest window is not
     // just "no tone".
     for (ch, r) in &reports {
-        if let Some(note) = quality::findings(r).first() { println!("  ch{ch}: {note}"); }
+        if let Some(note) = quality::findings(r, quality::Origin::of_source(c.source.name())).first() {
+            println!("  ch{ch}: {note}");
+        }
     }
     if !counters_ok { bail!("capture: an event counter moved during the stream - the samples may be sound, \
                               the run is not (see above)"); }

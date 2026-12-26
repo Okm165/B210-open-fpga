@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The board's life as types: each state is a value that exists only once
+//! the hardware has confirmed it, and each resource is closed by its owner
+//! on every path (docs/DESIGN.md, Lifecycle).
+//!
+//! ```text
+//!   Board::open        the link checked (SuperSpeed, 1024-byte packets),
+//!                      the result transfers queued: registers, FPGA load
+//!     .bring_up()  ->  Radio: the AD9361 reset, identified, initialised
+//!       .apply(cfg)    only the differences; any AD9361 error leaves the
+//!                      chip down and the next apply starts from reset
+//!       drop           the transmitter muted (a chip that is down: held
+//!                      in reset)
+//!     .rx() / .split() Rx (and Tx), from a Board or a Radio
+//!       Rx::stream ->  RxStream: START .. END_OF_BURST, closed on drop
+//!       Tx::send       a tx burst, closed on any error
+//! ```
+//!
+//! A stream needs the FPGA and a running sample clock, not a radio this
+//! process configured: `b210 capture` streams from a `Board` whose AD9361
+//! `b210-radio apply` set up, which is why `Rx` comes from either. While a
+//! stream or burst borrows it, nothing else can reach the board: a
+//! configuration cannot change under a running stream.
+
+use crate::ad9361::Test;
+use crate::config::{Change, Config};
+use crate::device::{self, Device, PollRecord, Probe, Stats};
+use crate::proto::{Event, Header, Op};
+use crate::regs::{self, Registers};
+use crate::stream::{self, RxStream, Shape};
+use crate::usb::{self, Ctrl, Link, Nusb, Transport, Warning};
+use std::time::Duration;
+
+/// The board, open: the control side and the two data endpoints.
+pub struct Board<T: Transport = Nusb> {
+    ctrl: Ctrl<T>,
+    rx: T::In,
+    tx: T::Out,
+    depth: usize,
+    warnings: Vec<Warning>,
+}
+
+impl Board<Nusb> {
+    /// Open the board (`usb::open`: `depth_ms` of buffering per data
+    /// direction) and check its link.
+    pub fn open(depth_ms: f64) -> usb::Result<Self> {
+        Board::new(usb::open(depth_ms)?)
+    }
+}
+
+impl<T: Transport> Board<T> {
+    /// A board on `link`, refused below SuperSpeed (`Link::check`) before
+    /// anything is sent.
+    pub fn new(link: Link<T>) -> usb::Result<Self> {
+        link.check()?;
+        let Link { transport, tx, rx, cmd, rsp, depth, warnings } = link;
+        Ok(Board { ctrl: Ctrl::start(transport, cmd, rsp), rx, tx, depth, warnings })
+    }
+
+    /// What opening found working but not as planned, for the caller to
+    /// say.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+
+    /// Load an FPGA image, start the bus, and wait until the image answers
+    /// (`Ctrl::sync`, reading its id); the id.
+    pub fn load_fpga(&mut self, image: &[u8]) -> usb::Result<u32> {
+        self.ctrl.load_fpga(image)?;
+        Ok(self.ctrl.sync(Op::Read { addr: regs::ID })?.data)
+    }
+
+    /// The control side: FPGA registers (read and write), the FPGA load,
+    /// the FX3's state, events.
+    pub fn ctrl(&mut self) -> &mut Ctrl<T> {
+        &mut self.ctrl
+    }
+
+    /// Transfers planned per data direction.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// The rx side: streams and register reads.
+    pub fn rx(&mut self) -> Rx<'_, T> {
+        Rx { ctrl: &mut self.ctrl, pipe: &mut self.rx, depth: self.depth }
+    }
+
+    /// Both sides, for a tx burst on its own thread while rx streams.
+    pub fn split(&mut self) -> (Rx<'_, T>, Tx<'_, T>) {
+        (Rx { ctrl: &mut self.ctrl, pipe: &mut self.rx, depth: self.depth }, Tx { pipe: &mut self.tx, depth: self.depth })
+    }
+
+    /// Reset the AD9361, require its product id and run its initialisation
+    /// (every calibration; FDD; TX1 on at maximum attenuation). An rx
+    /// stream left running is stopped and read out first
+    /// (`stream::stop_left_running`: a reset under it can hold the sample
+    /// path in reset). On an error the board comes back with it (boxed: the
+    /// error is the common case's size).
+    pub fn bring_up(mut self) -> Result<Radio<T>, (device::Error, Box<Board<T>>)> {
+        if let Err(e) = stream::stop_left_running(&mut self.ctrl, &mut self.rx) {
+            return Err((e.into(), Box::new(self)));
+        }
+        let Board { ctrl, rx, tx, depth, warnings } = self;
+        match Device::bring_up(ctrl) {
+            Ok(dev) => Ok(Radio { dev, rx, tx, depth }),
+            Err((e, ctrl)) => Err((e, Box::new(Board { ctrl, rx, tx, depth, warnings }))),
+        }
+    }
+}
+
+/// The board with its AD9361 brought up: configurations are applied to it.
+/// Every state it records was confirmed by the chip (`device`); dropping
+/// it mutes the transmitter.
+pub struct Radio<T: Transport = Nusb> {
+    dev: Device<Ctrl<T>>,
+    rx: T::In,
+    tx: T::Out,
+    depth: usize,
+}
+
+impl<T: Transport> Radio<T> {
+    /// Take the chip from the configuration it holds to `cfg`, writing only
+    /// the differences (`Config::changes`). After an earlier error the chip
+    /// is down and this brings it up first. Any error leaves it down.
+    pub fn apply(&mut self, cfg: &Config) -> Result<(), device::Error> {
+        self.apply_with(cfg, |_, _, _| {})
+    }
+
+    /// `apply`, calling `after` with each change, its duration and a probe
+    /// of the chip (its bus counts, polls and registers).
+    pub fn apply_with(&mut self, cfg: &Config, after: impl FnMut(&Change, Duration, &mut Probe<'_, Ctrl<T>>)) -> Result<(), device::Error> {
+        if self.dev.is_down() {
+            // the apply begins with the reset
+            stream::stop_left_running(self.dev.ctrl(), &mut self.rx)?;
+        }
+        self.dev.apply_with(cfg, after)
+    }
+
+    /// The configuration the chip holds, if known.
+    pub fn config(&self) -> Option<&Config> {
+        self.dev.config()
+    }
+
+    /// Bring the chip up again from reset; its configuration is then
+    /// unknown until the next `apply`.
+    pub fn restart(&mut self) -> Result<(), device::Error> {
+        stream::stop_left_running(self.dev.ctrl(), &mut self.rx)?;
+        self.dev.restart()
+    }
+
+    /// Select a digital test mode at the chip's data port. It stays until
+    /// the chip is reset; it is no configuration value.
+    pub fn set_test(&mut self, test: Test) -> Result<(), device::Error> {
+        self.dev.set_test(test)
+    }
+
+    /// The chip's data port delays (registers 0x006, 0x007).
+    pub fn set_delays(&mut self, rx: u8, tx: u8) -> Result<(), device::Error> {
+        self.dev.set_delays(rx, tx)
+    }
+
+    /// AD9361 registers, read over SPI (nothing remembered changes).
+    pub fn read<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N], device::Error> {
+        self.dev.read(regs)
+    }
+
+    /// The AD9361 bus's counts.
+    pub fn stats(&mut self) -> Stats {
+        self.dev.stats()
+    }
+
+    /// Every poll's outcome since the last call.
+    pub fn take_polls(&mut self) -> Vec<PollRecord> {
+        self.dev.take_polls()
+    }
+
+    /// Mute the transmitter (both tx gains to 0 dB, the maximum
+    /// attenuation); a chip that is down is held in reset. Dropping the
+    /// radio does this.
+    pub fn quiesce(&mut self) -> Result<(), device::Error> {
+        self.dev.quiesce()
+    }
+
+    /// Hold the chip in reset; the next `apply` brings it up.
+    pub fn hold_reset(&mut self) -> Result<(), device::Error> {
+        self.dev.hold_reset()
+    }
+
+    /// The rx side: streams and register reads.
+    pub fn rx(&mut self) -> Rx<'_, T> {
+        Rx { ctrl: self.dev.ctrl(), pipe: &mut self.rx, depth: self.depth }
+    }
+
+    /// Both sides, for a tx burst on its own thread while rx streams.
+    pub fn split(&mut self) -> (Rx<'_, T>, Tx<'_, T>) {
+        (Rx { ctrl: self.dev.ctrl(), pipe: &mut self.rx, depth: self.depth }, Tx { pipe: &mut self.tx, depth: self.depth })
+    }
+}
+
+impl<T: Transport> Drop for Radio<T> {
+    fn drop(&mut self) {
+        // best effort: nothing to report to on the way out
+        let _ = self.dev.quiesce();
+    }
+}
+
+/// The rx side of a board: rx streams, FPGA register reads, events. It
+/// writes no register but its stream's own.
+pub struct Rx<'a, T: Transport> {
+    ctrl: &'a mut Ctrl<T>,
+    pipe: &'a mut T::In,
+    depth: usize,
+}
+
+impl<T: Transport> Rx<'_, T> {
+    /// Start a stream of `shape` from `source` (`regs::rx_source`), as
+    /// `stream::RxStream` describes; run it with `RxStream::run`.
+    pub fn stream(&mut self, shape: Shape, source: u32) -> stream::Result<RxStream<'_, T>> {
+        RxStream::start(self.ctrl, self.pipe, self.depth, shape, source)
+    }
+
+    /// Event records met on the result endpoint since the last call.
+    pub fn drain_events(&mut self) -> Vec<Event> {
+        self.ctrl.drain_events()
+    }
+}
+
+impl<T: Transport> Registers for Rx<'_, T> {
+    fn read_all(&mut self, addrs: &[u16]) -> usb::Result<Vec<u32>> {
+        self.ctrl.read_all(addrs)
+    }
+}
+
+/// The tx side of a board: bursts.
+pub struct Tx<'a, T: Transport> {
+    pipe: &'a mut T::Out,
+    depth: usize,
+}
+
+impl<T: Transport> Tx<'_, T> {
+    /// Send `packets` (a burst: `stream::burst`) with at most `depth`
+    /// transfers in flight and wait for the last; the packets sent. `lead`
+    /// is the time until the burst's first tick. On any error, or a panic
+    /// unwinding, the queued transfers are cancelled and the burst is
+    /// closed with a header-only END_OF_BURST.
+    pub fn send(&mut self, packets: impl IntoIterator<Item = (Header, Vec<i16>)>, lead: Duration) -> stream::Result<u64> {
+        stream::send(self.pipe, packets, self.depth, lead)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::fake::{self, Fake, Faults, Handle, Model};
+    use crate::proto::{self, Channels, Flags, Format, Kind, Op};
+    use crate::usb::Pipe;
+    use crate::regs::{self, rx_source};
+    use crate::stream::{burst, Check, Error as StreamError};
+    use nusb::Speed;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::MutexGuard;
+
+    const DEPTH: usize = 4;
+    const TWO: Shape = Shape::new(Format::Sc12, Channels::BOTH).unwrap();
+    const ONE: Shape = Shape::new(Format::Sc16, Channels::CH0).unwrap();
+    const RX_ONLY: &str = "rate_hz = 30.72e6\n[rx]\nlo_hz = 915e6\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\nch1 = { gain_db = 40 }\n";
+
+    fn board(faults: Faults) -> (Board<Fake>, Handle) {
+        let (link, model) = fake::link(faults, DEPTH);
+        let Ok(mut b) = Board::new(link) else { panic!("the fake's link is SuperSpeed") };
+        // the data port in 2R2T, as an applied two-channel configuration leaves it
+        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        (b, model)
+    }
+
+    fn radio(faults: Faults) -> (Radio<Fake>, Handle) {
+        let (link, model) = fake::link(faults, DEPTH);
+        let Ok(b) = Board::new(link) else { panic!("the fake's link is SuperSpeed") };
+        let Ok(r) = b.bring_up() else { panic!("bring-up on the fake") };
+        (r, model)
+    }
+
+    fn m(h: &Handle) -> MutexGuard<'_, Model> {
+        fake::lock(h)
+    }
+
+    fn pattern(t: u64) -> [i16; 4] {
+        std::array::from_fn(|k| rx_source::pattern(t, k))
+    }
+
+    /// After a stream, whichever way it ended: rx_ctrl stopped by exactly
+    /// `stops` STOP writes, every packet read (the END_OF_BURST included)
+    /// and no transfer left on the endpoint.
+    fn closed(b: &Board<Fake>, h: &Handle, stops: usize) {
+        let m = m(h);
+        assert!(!m.running(), "rx_ctrl still running");
+        assert_eq!(m.stops_since(0), stops, "STOP writes");
+        assert_eq!(m.rx_waiting(), 0, "packets left unread");
+        assert_eq!(b.rx.pending(), 0, "transfers left on the endpoint");
+    }
+
+    #[test]
+    fn usb_2_is_refused_at_open() {
+        for speed in [Some(Speed::High), Some(Speed::Full), None] {
+            let (link, model) = fake::link(Faults { speed, ..Faults::default() }, DEPTH);
+            let Err(e) = Board::new(link) else { panic!("{speed:?} accepted") };
+            assert!(matches!(e, usb::Error::NotSuperSpeed(s) if s == speed), "{e}");
+            let model = m(&model);
+            assert!(model.commands.is_empty() && model.vendor.is_empty(), "nothing sent");
+        }
+        let (link, _) = fake::link(Faults { speed: Some(Speed::High), ..Faults::default() }, DEPTH);
+        let Err(e) = Board::new(link) else { panic!() };
+        let text = e.to_string();
+        assert!(text.contains("USB 2 high speed") && text.contains("needs SuperSpeed") && text.contains("USB 3 port"), "{text}");
+        // SuperSpeed with another packet size (a link the system misreports)
+        let (link, _) = fake::link(Faults { max_packet: 512, ..Faults::default() }, DEPTH);
+        let Err(e) = Board::new(link) else { panic!("512-byte packets accepted") };
+        assert!(matches!(e, usb::Error::MaxPacket { got: 512, .. }), "{e}");
+        // negative control: SuperSpeed and SuperSpeed+ open
+        for speed in [Speed::Super, Speed::SuperPlus] {
+            let (link, _) = fake::link(Faults { speed: Some(speed), ..Faults::default() }, DEPTH);
+            assert!(Board::new(link).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_stream_ends_with_one_stop_and_its_end_of_burst() {
+        let (mut b, h) = board(Faults::default());
+        let mut check = Check::default();
+        let mut n = 0;
+        let mut rx = b.rx();
+        let s = rx.stream(TWO, rx_source::PATTERN).unwrap();
+        assert_eq!(s.before(), [0; 7]);
+        s.run(&mut check, &pattern, |_, _| {
+            n += 1;
+            Ok(n >= 3)
+        })
+        .unwrap();
+        closed(&b, &h, 1);
+        assert!(check.started() && check.clean() && check.packets >= 3, "{check:?}");
+        assert_eq!(check.stale, 0);
+        // source, packet size, count, counters and START in one command
+        let m = m(&h);
+        let start = m.commands.iter().find(|c| c.contains(&Op::Write { addr: regs::RX_CTRL, data: regs::rx::START | regs::rx::config(TWO.format(), TWO.channels()) })).unwrap();
+        assert_eq!(&start[..3], &[Op::Write { addr: regs::RX_SOURCE, data: rx_source::PATTERN },
+                                 Op::Write { addr: regs::RX_SPP, data: TWO.spp() as u32 },
+                                 Op::Write { addr: regs::RX_COUNT, data: 0 }]);
+    }
+
+    #[test]
+    fn dropping_a_stream_sends_stop_once() {
+        // never run
+        let (mut b, h) = board(Faults::default());
+        drop(b.rx().stream(TWO, rx_source::PATTERN).unwrap());
+        closed(&b, &h, 1);
+        // the consumer's error
+        let (mut b, h) = board(Faults::default());
+        let mut n = 0;
+        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| {
+            n += 1;
+            if n == 2 { Err(StreamError::Sink("the file writer stopped")) } else { Ok(false) }
+        });
+        assert!(matches!(r, Err(StreamError::Sink(_))));
+        closed(&b, &h, 1);
+        // a panic in the consumer, unwinding through the stream
+        let (mut b, h) = board(Faults::default());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| panic!("the consumer"))
+        }));
+        assert!(r.is_err());
+        closed(&b, &h, 1);
+        // the consumer asks for the end twice: one STOP
+        let (mut b, h) = board(Faults::default());
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true)).unwrap();
+        closed(&b, &h, 1);
+    }
+
+    #[test]
+    fn an_error_mid_stream_leaves_rx_stopped_and_drained() {
+        // a transfer that fails
+        let (mut b, h) = board(Faults { rx_errors: vec![4], ..Faults::default() });
+        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
+        assert!(matches!(r, Err(StreamError::Transfer(nusb::transfer::TransferError::Fault))), "{r:?}");
+        closed(&b, &h, 1);
+        // a header that does not decode: the stream cannot be followed
+        let (mut b, h) = board(Faults { bad_headers: vec![3], ..Faults::default() });
+        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
+        let Err(e) = r else { panic!("a bad header passed") };
+        assert!(e.to_string().contains("header version 2 (word 0 bits 31:28), expected 1"), "{e}");
+        closed(&b, &h, 1);
+        // the next stream on the same board starts clean
+        let mut check = Check::default();
+        let mut n = 0;
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        assert!(check.clean() && check.stale == 0, "{check:?}");
+        closed(&b, &h, 2);
+    }
+
+    #[test]
+    fn the_stop_flag_ends_the_stream_through_the_same_path() {
+        let (mut b, h) = board(Faults::default());
+        let flag = AtomicBool::new(false);
+        let mut check = Check::default();
+        let mut n = 0;
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().stop_on(&flag).run(&mut check, &pattern, |_, _| {
+            n += 1;
+            if n == 3 {
+                flag.store(true, Ordering::Relaxed); // what the handler does
+            }
+            Ok(false) // the consumer never asks
+        })
+        .unwrap();
+        closed(&b, &h, 1);
+        assert!(check.clean() && check.packets >= 3);
+    }
+
+    /// SIGINT is still routed to the flag (not to the default action,
+    /// which ends the process without any drop running).
+    fn sigint_is_handled() -> bool {
+        // SAFETY: sigaction with no new action only reads the current one
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut old);
+            old.sa_sigaction != libc::SIG_DFL
+        }
+    }
+
+    /// The only test that raises SIGINT (the disposition is the process's).
+    /// A sweep of streams as `b210-radio scan` runs them, Ctrl-C mid-sweep
+    /// as `timeout -s INT` sends it: to the process and to its process
+    /// group, so it can arrive twice (as a user pressing Ctrl-C twice). The
+    /// sweep ends after the point it interrupts, and no stream is left
+    /// running.
+    #[test]
+    fn sigint_twice_mid_sweep_leaves_no_stream_running() {
+        let (mut b, h) = board(Faults::default());
+        let flag = stream::sigint();
+        let mut points = 0;
+        for point in 0..16 {
+            let mut n = 0;
+            b.rx().stream(TWO, rx_source::PATTERN).unwrap().stop_on(flag).run(&mut Check::default(), &pattern, |_, _| {
+                n += 1;
+                if point == 2 && n == 2 {
+                    // SAFETY: raise delivers SIGINT to this thread; the
+                    // handler only stores the flag
+                    assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+                    assert!(sigint_is_handled(), "after one SIGINT the next one ends the process, drops unrun");
+                    assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+                }
+                Ok(n >= 4)
+            })
+            .unwrap();
+            points += 1;
+            if flag.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        assert_eq!(points, 3, "the sweep ends after the interrupted point");
+        assert!(sigint_is_handled());
+        closed(&b, &h, 3);
+    }
+
+    /// A STOP that reaches the framer before the stream's first packet
+    /// (rx_framer's START state: the flag set between two points, the
+    /// stream stopped at once) is answered by one header-only packet with
+    /// START_OF_BURST + END_OF_BURST whose time is the previous stream's end
+    /// (PROTOCOL.md 3.2: "undefined"): it is this stream's end, not a
+    /// leftover.
+    #[test]
+    fn a_stream_stopped_before_its_first_packet_ends_cleanly() {
+        let (mut b, h) = board(Faults { first_packet_late: true, ..Faults::default() });
+        // a first stream, so the next one's header-only packet carries its end time
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true)).unwrap();
+        let flag = AtomicBool::new(true);
+        let mut check = Check::default();
+        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().stop_on(&flag).run(&mut check, &pattern, |_, _| Ok(false));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!((check.packets, check.sample_times), (0, 0), "{check:?}");
+        closed(&b, &h, 2);
+    }
+
+    /// A stream left running by a process that died, its ring full (nobody
+    /// read it): bring-up's RESETB pulse would end it, but its
+    /// END_OF_BURST cannot be written, so the FPGA holds the sample path in
+    /// reset (b210.v x_rst) and the rate reads 0. Bring-up first stops it
+    /// and reads it out.
+    #[test]
+    fn a_stream_left_running_is_closed_before_the_reset() {
+        let (link, h) = fake::link(Faults { ring: 8, ..Faults::default() }, DEPTH);
+        let Ok(mut b) = Board::new(link) else { panic!() };
+        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        m(&h).leave_running(8);
+        let Ok(mut r) = b.bring_up() else { panic!("bring-up") };
+        {
+            let model = m(&h);
+            let reset = model.writes.iter().position(|&(a, d)| a == regs::RADIO && d & 1 == 0).expect("the reset");
+            assert!(model.writes[..reset].iter().any(|&(a, d)| a == regs::RX_CTRL && d & regs::rx::STOP != 0),
+                    "no STOP before the reset");
+            assert!(!model.sample_path_reset(), "the sample path is held in reset");
+        }
+        r.apply(&Config::parse(RX_ONLY).unwrap()).unwrap();
+        let mut rx = r.rx();
+        assert_eq!(regs::settled_rate(&mut rx, 30.72e6).unwrap(), 30.72e6);
+        let mut n = 0;
+        let mut check = Check::default();
+        rx.stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        assert!(check.clean(), "{check:?}");
+    }
+
+    /// The rate register reads 0 for a few windows after a sample-path
+    /// reset: not settled yet, not "no sample clock".
+    #[test]
+    fn settled_rate_waits_out_zero_windows() {
+        let (mut b, h) = board(Faults { zero_rate_reads: 10, ..Faults::default() });
+        b.ctrl().write(regs::RADIO, 0).unwrap();
+        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        assert_eq!(regs::settled_rate(&mut b.rx(), 30.72e6).unwrap(), 30.72e6);
+        // negative control: a sample path held for the whole bound is no clock
+        b.ctrl().write(regs::RADIO, 0).unwrap();
+        assert!(m(&h).sample_path_reset());
+        assert!(matches!(regs::settled_rate(&mut b.rx(), 30.72e6), Err(usb::Error::NoSampleClock)));
+    }
+
+    #[test]
+    fn a_stream_left_running_is_stopped_and_read_out_first() {
+        let (mut b, h) = board(Faults::default());
+        m(&h).leave_running(5);
+        let mut check = Check::default();
+        let mut n = 0;
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        // its STOP and ours; its START and ours, which was not ignored
+        closed(&b, &h, 2);
+        assert_eq!(m(&h).starts(), 2);
+        assert!(check.clean() && check.stale == 0, "{check:?}");
+        // a stopped stream's packets still on the endpoint: stale, not ours
+        let (mut b, h) = board(Faults::default());
+        m(&h).leave_running(3);
+        b.ctrl().write(regs::RX_CTRL, regs::rx::STOP).unwrap();
+        let mut check = Check::default();
+        let mut n = 0;
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        // its first packet too carries START_OF_BURST and sequence 0: its
+        // time, before this START's, tells it apart
+        assert_eq!(check.stale, 3 + 1, "its three packets and its END_OF_BURST");
+        assert!(check.clean() && check.first.is_some(), "{check:?}");
+        closed(&b, &h, 2);
+    }
+
+    #[test]
+    fn a_start_that_is_not_confirmed_is_an_error() {
+        let (mut b, h) = board(Faults { ignore_start: true, ..Faults::default() });
+        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
+        let Err(e) = r else { panic!("no START_OF_BURST, yet the stream ran") };
+        assert!(matches!(e, StreamError::NotStarted { rx_ctrl, status: 0b1111, .. } if rx_ctrl & 1 == 0), "{e}");
+        closed(&b, &h, 1);
+    }
+
+    #[test]
+    fn a_stream_must_match_the_data_port() {
+        let (mut b, h) = board(Faults::default());
+        let Err(e) = b.rx().stream(ONE, rx_source::PATTERN) else { panic!("1 channel on 2R2T") };
+        assert!(matches!(e, StreamError::Port { channels: 1, port: "2R2T" }));
+        assert_eq!(m(&h).starts(), 0, "refused before anything started");
+        assert_eq!(b.rx.pending(), 0);
+    }
+
+    #[test]
+    fn a_failed_lock_is_tuned_again_and_reported_truthfully() {
+        let (mut r, h) = radio(Faults::default());
+        let cfg = Config::parse(RX_ONLY).unwrap();
+        r.apply(&cfg).unwrap();
+        // every tune from now on fails to lock
+        let base = m(&h).tunes;
+        m(&h).faults.locks = Box::new(move |n| n <= base);
+        let mut other = cfg.clone();
+        other.rx.as_mut().unwrap().lo_hz = 2.4e9;
+        let e = r.apply(&other).unwrap_err();
+        assert!(matches!(e, device::Error::Ad9361(crate::ad9361::Error::Poll { reg: 0x247, .. })), "{e}");
+        assert_eq!(r.config(), None);
+        // the retry starts from reset, tunes again, and still fails: no
+        // success claimed for a PLL that does not lock
+        let commands = m(&h).commands.len();
+        let tunes = m(&h).tunes;
+        let e = r.apply(&other).unwrap_err();
+        assert!(matches!(e, device::Error::Ad9361(crate::ad9361::Error::Poll { reg: 0x247, .. })), "{e}");
+        assert_eq!(m(&h).commands[commands][0], Op::Read { addr: regs::RX_CTRL }, "the retry first looks for a stream left running");
+        assert_eq!(m(&h).commands[commands + 1][0], Op::Write { addr: regs::RADIO, data: 0 }, "then resets");
+        assert_eq!(m(&h).tunes, tunes + 2, "init tunes both synthesizers again, and stops at the first lock");
+        assert_eq!(r.config(), None);
+        // the PLL locks again: the retry reaches the configuration
+        m(&h).faults.locks = Box::new(|_| true);
+        r.apply(&other).unwrap();
+        assert_eq!(r.config(), Some(&other));
+        assert_eq!(m(&h).bands & regs::bands::RX, regs::bands::RX_B, "2.4 GHz: band B");
+        // negative control: the same configuration again is no change
+        let commands = m(&h).commands.len();
+        r.apply(&other).unwrap();
+        assert_eq!(m(&h).commands.len(), commands);
+    }
+
+    /// A poll whose condition never comes is an error, at bring-up and in
+    /// an apply, and the radio is not taken to be where it was sent.
+    #[test]
+    fn a_calibration_or_lock_that_never_comes_is_an_error() {
+        // the BBPLL never locks: bring-up fails and the board comes back
+        let (link, h) = fake::link(Faults { stuck: vec![0x05E], ..Faults::default() }, DEPTH);
+        let Ok(b) = Board::new(link) else { panic!() };
+        let Err((e, b)) = b.bring_up() else { panic!("bring-up without a BBPLL lock") };
+        assert!(matches!(e, device::Error::Ad9361(crate::ad9361::Error::Poll { reg: 0x05E, mask: 0x80, want: 0x80, value: 0 })), "{e}");
+        m(&h).faults.stuck.clear();
+        let Ok(mut r) = b.bring_up() else { panic!("bring-up once the BBPLL locks") };
+        // a calibration that never finishes during an apply
+        let cfg = Config::parse(RX_ONLY).unwrap();
+        m(&h).faults.stuck = vec![0x016];
+        let e = r.apply(&cfg).unwrap_err();
+        assert!(matches!(e, device::Error::Ad9361(crate::ad9361::Error::Poll { reg: 0x016, .. })), "{e}");
+        assert_eq!(r.config(), None);
+        // negative control: once it finishes, the next apply starts from reset and arrives
+        m(&h).faults.stuck.clear();
+        let n = m(&h).commands.len();
+        r.apply(&cfg).unwrap();
+        assert_eq!(m(&h).commands[n + 1][0], Op::Write { addr: regs::RADIO, data: 0 });
+        assert_eq!(r.config(), Some(&cfg));
+    }
+
+    #[test]
+    fn a_command_without_a_result_is_not_resent() {
+        let (mut r, h) = radio(Faults::default());
+        let cfg = Config::parse(RX_ONLY).unwrap();
+        let n = m(&h).commands.len();
+        m(&h).faults.drop_results = vec![n + 3];
+        let e = r.apply(&cfg).unwrap_err();
+        let lost = m(&h).commands[n + 2].clone();
+        assert!(e.to_string().contains("not sent again"), "{e}");
+        assert_eq!(m(&h).commands.len(), n + 3, "nothing after the lost command");
+        // the next apply starts from reset, and the packet after the reset
+        // is init's first as a fresh bring-up sends it: the lost operations
+        // do not ride in front of it (the same step's packet comes again
+        // later, rebuilt by the plan, which is no resend)
+        r.apply(&cfg).unwrap();
+        let (_fresh, f) = radio(Faults::default());
+        let model = m(&h);
+        // the rx_ctrl read (a stream left running?), the reset, init
+        assert_eq!(model.commands[n + 4][0], Op::Write { addr: regs::RADIO, data: 0 });
+        assert_eq!(model.commands[n + 5], m(&f).commands[2], "the lost operations were sent again");
+        assert!(!model.commands[n + 5].starts_with(&lost));
+        drop(model);
+        assert_eq!(r.config(), Some(&cfg));
+    }
+
+    #[test]
+    fn dropping_the_radio_mutes_the_transmitter() {
+        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let (mut r, h) = radio(Faults::default());
+        r.apply(&example).unwrap();
+        // the example transmits at 60 and 55.5 dB: attenuation 119 and 137
+        let attenuation = [0x073, 0x075].map(|a| m(&h).ad(a));
+        assert_eq!(attenuation, [119, 137]);
+        drop(r);
+        let model = m(&h);
+        // 4 x 89.75 = 359 = 0x167 on both channels
+        assert_eq!([0x073, 0x074, 0x075, 0x076].map(|a| model.ad(a)), [0x67, 0x01, 0x67, 0x01]);
+        assert_eq!(model.radio, device::RUN, "muted, not reset: the rx side keeps running");
+        drop(model);
+        // a radio down after an error is held in reset instead
+        let (mut r, h) = radio(Faults::default());
+        let base = m(&h).tunes;
+        m(&h).faults.locks = Box::new(move |n| n <= base);
+        assert!(r.apply(&example).is_err());
+        drop(r);
+        assert_eq!(m(&h).radio, 0);
+    }
+
+    #[test]
+    fn a_broken_burst_is_closed() {
+        let s = TWO;
+        let n = 5 * s.spp() as u64;
+        let value = |i: u64, v: usize| (i as i16 + v as i16) & 0x7FF;
+        // the second transfer fails
+        let (mut b, h) = board(Faults { tx_errors: vec![2], ..Faults::default() });
+        let (_, mut tx) = b.split();
+        let r = tx.send(burst(s, 1000, n, value), Duration::ZERO);
+        assert!(matches!(r, Err(StreamError::Transfer(_))), "{r:?}");
+        let end = *m(&h).tx.last().unwrap();
+        assert_eq!((end.length, end.kind, end.flags), (proto::Length::MIN, Kind::Tx, Flags::END_OF_BURST), "a header-only END_OF_BURST");
+        assert_eq!((end.format, end.channels), (Some(s.format()), s.channels()));
+        assert_eq!(b.tx.pending(), 0);
+        // a panic in the packets' source
+        let (mut b, h) = board(Faults::default());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_, mut tx) = b.split();
+            tx.send(burst(s, 1000, n, value).map(|(h, v)| if h.sequence == 2 { panic!("the source") } else { (h, v) }), Duration::ZERO)
+        }));
+        assert!(r.is_err());
+        let m2 = m(&h);
+        assert_eq!(m2.tx.len(), 3, "two packets and the END_OF_BURST");
+        assert_eq!((m2.tx[2].flags, m2.tx[2].sequence), (Flags::END_OF_BURST, 2));
+        drop(m2);
+        assert_eq!(b.tx.pending(), 0);
+        // packets that stop early (Ctrl-C): the burst is closed after them
+        let (mut b, h) = board(Faults::default());
+        let (_, mut tx) = b.split();
+        assert_eq!(tx.send(burst(s, 1000, n, value).take(2), Duration::ZERO).unwrap(), 2);
+        let m2 = m(&h);
+        assert_eq!(m2.tx.len(), 3);
+        assert_eq!((m2.tx[2].length, m2.tx[2].flags, m2.tx[2].sequence), (proto::Length::MIN, Flags::END_OF_BURST, 2));
+        drop(m2);
+        assert_eq!(b.tx.pending(), 0);
+        // negative control: a whole burst is not closed again
+        let (mut b, h) = board(Faults::default());
+        let (_, mut tx) = b.split();
+        assert_eq!(tx.send(burst(s, 1000, n, value), Duration::ZERO).unwrap(), 5);
+        assert_eq!(m(&h).tx.len(), 5);
+        assert!(m(&h).tx[4].flags.contains(Flags::END_OF_BURST));
+    }
+
+    #[test]
+    fn sync_waits_for_the_fpga_to_answer() {
+        // the first three commands after the load go unanswered
+        let (link, h) = fake::link(Faults { drop_results: vec![1, 2, 3], ..Faults::default() }, DEPTH);
+        let Ok(mut b) = Board::new(link) else { panic!() };
+        assert_eq!(b.load_fpga(&[0; 1500]).unwrap(), regs::ID_VALUE);
+        let m = m(&h);
+        assert_eq!(m.commands.len(), 4, "three tries unanswered, the fourth answered");
+        assert_eq!(m.vendor.iter().filter(|&&r| r == 0x12).count(), 3, "1500 bytes in 512-byte requests");
+    }
+}

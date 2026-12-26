@@ -19,6 +19,15 @@
 //! Before any of that, [`load_firmware`] brings the FX3 from its ROM
 //! bootloader to Ettus's stock firmware (section "FX3 boot" below).
 //!
+//! The device is reached through [`Transport`] (vendor requests, the speed)
+//! and [`Pipe`] (one bulk endpoint: buffers, submit, wait, cancel): [`Nusb`]
+//! is the board, and the tests' fake FX3 (`fake.rs`) the other. [`open`]
+//! returns a [`Link`]: the transport and its four endpoints, not yet used.
+//! [`Link::check`] refuses a link below SuperSpeed before anything is sent:
+//! on USB 2 the endpoints' packets are 512 bytes and the protocol's
+//! transfer sizes (PROTOCOL.md 1) do not hold.
+//! After an FPGA load, [`Ctrl::sync`] waits for the image to answer.
+//!
 //! FPGA load, the sequence of the firmware's vendor requests
 //! (b200_main.c, b200_const.h):
 //!   0x55 FPGA_CONFIG, wait for state 1 (ready for an image)
@@ -29,11 +38,10 @@
 
 use crate::proto::{self, Event, Header, Kind, Op, Reply, Status};
 use nusb::transfer::{
-    Buffer, Bulk, ControlIn, ControlOut, ControlType, EndpointDirection, In, Out, Recipient, TransferError,
+    Buffer, Bulk, Completion, ControlIn, ControlOut, ControlType, EndpointDirection, In, Out, Recipient, TransferError,
 };
-use nusb::{Endpoint, MaybeFuture};
+use nusb::{Endpoint, MaybeFuture, Speed};
 use std::path::Path;
-use std::sync::Once;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -113,12 +121,12 @@ const FX3_RUN_WAIT: Duration = Duration::from_secs(5);
 const FX3_STATE_POLL: Duration = Duration::from_millis(10);
 
 /// After a load the FPGA answers once its clocks have locked and left
-/// reset; a command sent earlier is lost. It is asked every 100 ms, up to
-/// 20 times (2 s): 100 ms is 50 000 command packets at the bus rate, so each
-/// probe is far longer than a healthy answer, and 20 probes cover clock
-/// lock (the gate measures lock in milliseconds).
-const PROBE_TIMEOUT: Duration = Duration::from_millis(100);
-const PROBES: u32 = 20;
+/// reset; a command sent earlier is lost. [`Ctrl::sync`] asks every
+/// `SYNC_TRY` until `SYNC_WAIT`: 100 ms is 50 000 command packets at the bus
+/// rate, so each try is far longer than a healthy answer, and 2 s covers
+/// clock lock (the gate measures lock in milliseconds).
+const SYNC_TRY: Duration = Duration::from_millis(100);
+const SYNC_WAIT: Duration = Duration::from_secs(2);
 
 /// Per-transfer bound of [`drain`]: a cancelled transfer comes back within
 /// microseconds; 100 ms is long enough for a loaded host and short enough
@@ -173,9 +181,20 @@ pub enum Error {
     Usb(#[from] nusb::Error),
     #[error("USB transfer: {0}")]
     Transfer(#[from] TransferError),
+    #[error(
+        "the B210 is connected at {}: this driver needs SuperSpeed (USB 3, 5 Gb/s). Below it the FX3 \
+         firmware's buffers are 512 bytes, which the 1024-byte command and result packets of \
+         docs/PROTOCOL.md section 1 and the FPGA load do not fit; connect it to a USB 3 port with a \
+         USB 3 cable and no USB 2 hub",
+        speed_name(.0)
+    )]
+    NotSuperSpeed(Option<Speed>),
+    #[error("endpoint {ep:#04x} has {got}-byte packets, expected {MAX_PACKET} (SuperSpeed bulk), which the \
+             transfer sizes of docs/PROTOCOL.md section 1 assume")]
+    MaxPacket { ep: u8, got: usize },
     #[error("FX3 firmware state {state} while waiting for {want}")]
     Fx3State { state: u8, want: u8 },
-    #[error("protocol: {0:?}")]
+    #[error("protocol: {0}")]
     Proto(proto::Error),
     #[error("command {sequence} returned {got} results for {want} operations")]
     ReplyCount { sequence: u16, got: usize, want: usize },
@@ -183,10 +202,15 @@ pub enum Error {
     Status { opcode: u8, addr: u16, status: Status },
     #[error("no result for command {0} within {1:?}")]
     Timeout(u16, Duration),
+    #[error("command {0} was not taken by the board within {1:?} (EP4 OUT)")]
+    NotTaken(u16, Duration),
     #[error("the board measures {got} S/s, the configuration says {want}")]
     Rate { got: f64, want: f64 },
     #[error("no sample clock: the AD9361 is not running (`b210-radio apply CONFIG`)")]
     NoSampleClock,
+    #[error("an rx stream left running (by a process that ended without stopping it) did not end within {0:?} \
+             of its STOP: the FPGA's rx path is not answering; `b210 load` the image again")]
+    LeftRunning(Duration),
     #[error(
         "USB buffering needs {need_bytes} bytes ({need_mb} MiB), more than {file} = {have_mb} MB; \
          raise the limit with `sudo modprobe usbcore usbfs_memory_mb={need_mb}` \
@@ -197,78 +221,169 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The board: control (vendor requests, commands and their results) and
-/// the two data endpoints, separate so that each can run on its own thread.
-pub struct Usb {
-    pub ctrl: Ctrl,
-    pub tx: Endpoint<Bulk, Out>,
-    pub rx: Endpoint<Bulk, In>,
-    /// Transfer buffers planned per direction at open (see
-    /// [`depth_transfers`]).
+fn speed_name(speed: &Option<Speed>) -> &'static str {
+    match speed {
+        Some(Speed::Low) => "USB 1 low speed (1.5 Mb/s)",
+        Some(Speed::Full) => "USB 1 full speed (12 Mb/s)",
+        Some(Speed::High) => "USB 2 high speed (480 Mb/s)",
+        Some(Speed::Super | Speed::SuperPlus) => "SuperSpeed",
+        _ => "a speed the system does not report",
+    }
+}
+
+// -- the transport ------------------------------------------------------------------------
+
+/// One bulk endpoint as the driver uses it: nusb's [`Endpoint`] on the
+/// board, the fake FX3's in tests. nusb's contract holds for both: transfers
+/// complete in the order submitted, `wait_next_complete` with none pending
+/// panics, a cancelled transfer comes back with `TransferError::Cancelled`.
+pub trait Pipe: Send {
+    /// A transfer buffer of `len` bytes (zero-copy where the system can).
+    fn allocate(&mut self, len: usize) -> Buffer;
+    fn submit(&mut self, buf: Buffer);
+    /// The oldest transfer once it completes, or None after `timeout`.
+    fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion>;
+    /// Transfers submitted and not yet returned.
+    fn pending(&self) -> usize;
+    fn cancel_all(&mut self);
+    fn clear_halt(&mut self) -> std::result::Result<(), nusb::Error>;
+    fn max_packet_size(&self) -> usize;
+}
+
+impl<D: EndpointDirection> Pipe for Endpoint<Bulk, D> {
+    fn allocate(&mut self, len: usize) -> Buffer {
+        Endpoint::allocate(self, len)
+    }
+    fn submit(&mut self, buf: Buffer) {
+        Endpoint::submit(self, buf)
+    }
+    fn wait_next_complete(&mut self, timeout: Duration) -> Option<Completion> {
+        Endpoint::wait_next_complete(self, timeout)
+    }
+    fn pending(&self) -> usize {
+        Endpoint::pending(self)
+    }
+    fn cancel_all(&mut self) {
+        Endpoint::cancel_all(self)
+    }
+    fn clear_halt(&mut self) -> std::result::Result<(), nusb::Error> {
+        Endpoint::clear_halt(self).wait()
+    }
+    fn max_packet_size(&self) -> usize {
+        Endpoint::max_packet_size(self)
+    }
+}
+
+/// The board's USB device: its link speed and the FX3 firmware's vendor
+/// requests. The four bulk endpoints are its [`Pipe`]s, held by their
+/// users (`Ctrl` the command and result ones, `board` the data ones).
+pub trait Transport: Send {
+    type In: Pipe;
+    type Out: Pipe;
+    fn speed(&self) -> Option<Speed>;
+    fn vendor_out(&self, request: u8, data: &[u8]) -> std::result::Result<(), TransferError>;
+    fn vendor_in(&self, request: u8, length: u16) -> std::result::Result<Vec<u8>, TransferError>;
+}
+
+/// The board through nusb.
+pub struct Nusb(nusb::Device);
+
+impl Transport for Nusb {
+    type In = Endpoint<Bulk, In>;
+    type Out = Endpoint<Bulk, Out>;
+
+    fn speed(&self) -> Option<Speed> {
+        self.0.speed()
+    }
+
+    fn vendor_out(&self, request: u8, data: &[u8]) -> std::result::Result<(), TransferError> {
+        let c = ControlOut { control_type: ControlType::Vendor, recipient: Recipient::Device, request, value: 0, index: 0, data };
+        self.0.control_out(c, VENDOR_TIMEOUT).wait()
+    }
+
+    fn vendor_in(&self, request: u8, length: u16) -> std::result::Result<Vec<u8>, TransferError> {
+        let c = ControlIn { control_type: ControlType::Vendor, recipient: Recipient::Device, request, value: 0, index: 0, length };
+        self.0.control_in(c, VENDOR_TIMEOUT).wait()
+    }
+}
+
+/// The board's endpoints, opened, and the transfer depth planned for each
+/// data direction (see [`depth_transfers`]): what `board::Board` is made of.
+pub struct Link<T: Transport> {
+    pub transport: T,
+    /// EP2 OUT (tx), EP6 IN (rx), EP4 OUT (commands), EP8 IN (results, events).
+    pub tx: T::Out,
+    pub rx: T::In,
+    pub cmd: T::Out,
+    pub rsp: T::In,
     pub depth: usize,
+    /// What the opening found working but not as planned.
+    pub warnings: Vec<Warning>,
 }
 
-/// The control side: FX3 vendor requests, the command endpoint and the
-/// result/event endpoint.
-pub struct Ctrl {
-    device: nusb::Device,
-    cmd: Endpoint<Bulk, Out>,
-    /// The one command buffer, allocated zero-copy on first use and reused.
-    cmd_buf: Option<Buffer>,
-    /// The sequence number of the next command.
-    sequence: u16,
-    rsp: Endpoint<Bulk, In>,
-    /// EP8 bytes not yet split into packets: the start of an incomplete one.
-    pending: Vec<u8>,
-    /// Event records met on EP8 since the last `drain_events`.
-    events: Vec<Event>,
-}
-
-impl Usb {
-    /// Open the board and queue the EP8 transfers. `depth_ms` is clamped
-    /// to [`DEPTH_MS_MIN`] .. [`DEPTH_MS_MAX`] and converted to a transfer
-    /// count by [`depth_transfers`]; the planned usbfs memory is checked
-    /// before any buffer is allocated.
-    ///
-    /// The board is opened from a thread of its own, real-time where the
-    /// system allows: nusb's event thread starts with the first open,
-    /// inherits its opener's scheduling, and delivers every completion the
-    /// real-time stream threads wait for, so it must not wait behind
-    /// ordinary work itself.
-    pub fn open(depth_ms: f64) -> Result<Usb> {
-        std::thread::spawn(move || {
-            let _ = realtime();
-            Usb::open_here(depth_ms)
-        }).join().expect("the opening thread")
-    }
-
-    fn open_here(depth_ms: f64) -> Result<Usb> {
-        let depth = depth_transfers(depth_ms, proto::BUS_BYTES_PER_SEC);
-        let plan = usbfs_plan(depth);
-
-        let info = nusb::list_devices()
-            .wait()?
-            .find(|d| d.vendor_id() == VID && d.product_id() == PID)
-            .ok_or(Error::NotFound)?;
-        if !firmware_running(&info) {
-            return Err(Error::Bootloader);
+impl<T: Transport> Link<T> {
+    /// Refuse a link below SuperSpeed, or an endpoint whose packets are not
+    /// SuperSpeed's 1024 bytes: there the firmware's buffers are 512 bytes,
+    /// the protocol's transfer sizes do not hold (commands are cut in two,
+    /// results overrun) and nothing works but slowly fails.
+    pub fn check(&self) -> Result<()> {
+        if !matches!(self.transport.speed(), Some(Speed::Super | Speed::SuperPlus)) {
+            return Err(Error::NotSuperSpeed(self.transport.speed()));
         }
-        let device = info.open().wait()?;
-        check_usbfs(plan)?;
-        let ep = |n: u8| device.detach_and_claim_interface(n).wait();
-        let (i1, i2, i3, i4) = (ep(1)?, ep(2)?, ep(3)?, ep(4)?);
-        let ctrl = Ctrl::start(
-            device,
-            i3.endpoint::<Bulk, Out>(0x04)?,
-            i4.endpoint::<Bulk, In>(0x88)?,
-        );
-        Ok(Usb {
-            tx: i1.endpoint::<Bulk, Out>(0x02)?,
-            rx: i2.endpoint::<Bulk, In>(0x86)?,
-            ctrl,
-            depth,
-        })
+        let eps = [(0x02, self.tx.max_packet_size()), (0x86, self.rx.max_packet_size()),
+                   (0x04, self.cmd.max_packet_size()), (0x88, self.rsp.max_packet_size())];
+        match eps.into_iter().find(|&(_, got)| got != MAX_PACKET) {
+            Some((ep, got)) => Err(Error::MaxPacket { ep, got }),
+            None => Ok(()),
+        }
     }
+}
+
+/// Open the board (2500:0020 with the stock firmware running), claim its
+/// four interfaces and plan `depth_ms` of buffering per data direction:
+/// clamped to [`DEPTH_MS_MIN`] .. [`DEPTH_MS_MAX`] and converted to a
+/// transfer count by [`depth_transfers`], the planned usbfs memory checked
+/// before any buffer is allocated. Nothing is sent; `board::Board::open`
+/// checks the link and starts the control side.
+///
+/// The board is opened from a thread of its own, real-time where the
+/// system allows: nusb's event thread starts with the first open, inherits
+/// its opener's scheduling, and delivers every completion the real-time
+/// stream threads wait for, so it must not wait behind ordinary work itself.
+pub fn open(depth_ms: f64) -> Result<Link<Nusb>> {
+    std::thread::spawn(move || {
+        let _ = realtime();
+        open_here(depth_ms)
+    }).join().expect("the opening thread")
+}
+
+fn open_here(depth_ms: f64) -> Result<Link<Nusb>> {
+    let depth = depth_transfers(depth_ms, proto::BUS_BYTES_PER_SEC);
+    let plan = usbfs_plan(depth);
+
+    let info = nusb::list_devices()
+        .wait()?
+        .find(|d| d.vendor_id() == VID && d.product_id() == PID)
+        .ok_or(Error::NotFound)?;
+    if !firmware_running(&info) {
+        return Err(Error::Bootloader);
+    }
+    let device = info.open().wait()?;
+    check_usbfs(plan)?;
+    let ep = |n: u8| device.detach_and_claim_interface(n).wait();
+    let (i1, i2, i3, i4) = (ep(1)?, ep(2)?, ep(3)?, ep(4)?);
+    let cmd = i3.endpoint::<Bulk, Out>(0x04)?;
+    // every buffer is mapped the same way: one tells whether all are
+    let zero_copy = cmd.allocate(proto::CONTROL_BUFFER).is_zero_copy();
+    Ok(Link {
+        tx: i1.endpoint::<Bulk, Out>(0x02)?,
+        rx: i2.endpoint::<Bulk, In>(0x86)?,
+        cmd,
+        rsp: i4.endpoint::<Bulk, In>(0x88)?,
+        transport: Nusb(device),
+        depth,
+        warnings: if zero_copy { Vec::new() } else { vec![Warning::NotZeroCopy] },
+    })
 }
 
 /// Transfers per direction that hold `depth_ms` of data at
@@ -312,30 +427,50 @@ fn check_usbfs(plan: usize) -> Result<()> {
     Err(Error::Usbfs { need_bytes: plan, need_mb, have_mb, file: USBMEM_FILE })
 }
 
-/// A transfer buffer allocated zero-copy (usbfs mmap) where nusb can. A
-/// copying buffer still works, but it makes the kernel copy every transfer
-/// and is not what the usbfs plan describes, so say so once instead of
-/// accepting it silently.
-pub fn zero_copy(buf: Buffer) -> Buffer {
-    if !buf.is_zero_copy() {
-        static WARNED: Once = Once::new();
-        WARNED.call_once(|| {
-            eprintln!(
-                "b210: warning: USB buffer is not zero-copy \
-                 (usbfs mmap failed or is unsupported); transfers will be copied"
-            )
-        });
-    }
-    buf
+/// What opening found that works, but not as planned: for the caller to
+/// say (`board::Board::warnings`); the library prints nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Warning {
+    /// A transfer buffer could not be allocated zero-copy (usbfs mmap). A
+    /// copying buffer still works, but the kernel copies every transfer,
+    /// which is not what the usbfs plan describes.
+    NotZeroCopy,
 }
 
-impl Ctrl {
-    fn start(device: nusb::Device, cmd: Endpoint<Bulk, Out>, mut rsp: Endpoint<Bulk, In>) -> Ctrl {
+impl std::fmt::Display for Warning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Warning::NotZeroCopy => {
+                write!(f, "USB buffer is not zero-copy (usbfs mmap failed or is unsupported); transfers will be copied")
+            }
+        }
+    }
+}
+
+/// The control side: FX3 vendor requests, the command endpoint and the
+/// result/event endpoint.
+pub struct Ctrl<T: Transport = Nusb> {
+    transport: T,
+    cmd: T::Out,
+    /// The one command buffer, allocated zero-copy on first use and reused.
+    cmd_buf: Option<Buffer>,
+    /// The sequence number of the next command.
+    sequence: u16,
+    rsp: T::In,
+    /// EP8 bytes not yet split into packets: the start of an incomplete one.
+    pending: Vec<u8>,
+    /// Event records met on EP8 since the last `drain_events`.
+    events: Vec<Event>,
+}
+
+impl<T: Transport> Ctrl<T> {
+    /// The control side of an opened board: the EP8 transfers queued.
+    pub fn start(transport: T, cmd: T::Out, mut rsp: T::In) -> Ctrl<T> {
         for _ in 0..RESULT_TRANSFERS {
-            let b = zero_copy(rsp.allocate(proto::CONTROL_BUFFER));
+            let b = rsp.allocate(proto::CONTROL_BUFFER);
             rsp.submit(b);
         }
-        Ctrl { device, cmd, cmd_buf: None, sequence: 0, rsp, pending: Vec::new(), events: Vec::new() }
+        Ctrl { transport, cmd, cmd_buf: None, sequence: 0, rsp, pending: Vec::new(), events: Vec::new() }
     }
 
     /// Event records met on EP8 since the last call, after collecting the
@@ -351,19 +486,9 @@ impl Ctrl {
         std::mem::take(&mut self.events)
     }
 
-    fn vendor_out(&self, request: u8, data: &[u8]) -> Result<()> {
-        let c = ControlOut { control_type: ControlType::Vendor, recipient: Recipient::Device, request, value: 0, index: 0, data };
-        Ok(self.device.control_out(c, VENDOR_TIMEOUT).wait()?)
-    }
-
-    fn vendor_in(&self, request: u8, length: u16) -> Result<Vec<u8>> {
-        let c = ControlIn { control_type: ControlType::Vendor, recipient: Recipient::Device, request, value: 0, index: 0, length };
-        Ok(self.device.control_in(c, VENDOR_TIMEOUT).wait()?)
-    }
-
     /// The firmware's state (1 ready for an image, 2 configuring, 4 running).
     pub fn fx3_state(&self) -> Result<u8> {
-        Ok(self.vendor_in(VREQ_GET_STATUS, 1)?.first().copied().unwrap_or(0))
+        Ok(self.transport.vendor_in(VREQ_GET_STATUS, 1)?.first().copied().unwrap_or(0))
     }
 
     /// Poll the firmware state every [`FX3_STATE_POLL`] until it reaches
@@ -383,29 +508,40 @@ impl Ctrl {
     }
 
     /// Load an FPGA image (the .bin the build writes) and start the bus.
+    /// The image answers only once its clocks run: [`Ctrl::sync`] waits for
+    /// that (`board::Board::load_fpga` does both).
     pub fn load_fpga(&mut self, image: &[u8]) -> Result<()> {
-        self.vendor_out(VREQ_FPGA_CONFIG, &[0])?;
+        self.transport.vendor_out(VREQ_FPGA_CONFIG, &[0])?;
         self.wait_state(STATE_FPGA_READY, FX3_READY_WAIT)?;
-        self.vendor_out(VREQ_FPGA_START, &[0])?;
+        self.transport.vendor_out(VREQ_FPGA_START, &[0])?;
         self.wait_state(STATE_CONFIGURING, FX3_CONFIGURE_WAIT)?;
         for chunk in image.chunks(VREQ_CHUNK) {
-            self.vendor_out(VREQ_FPGA_DATA, chunk)?;
+            self.transport.vendor_out(VREQ_FPGA_DATA, chunk)?;
         }
         self.wait_state(STATE_RUNNING, FX3_RUN_WAIT)?;
-        self.gpif_reset()?;
-        for _ in 0..PROBES {
-            match self.run(&[Op::Read { addr: crate::regs::ID }], PROBE_TIMEOUT) {
-                Err(Error::Timeout(..)) => continue,
-                r => return r.map(|_| ()),
-            }
-        }
-        // the last probe sent, which is the one that went unanswered
-        Err(Error::Timeout(self.sequence.wrapping_sub(1), PROBE_TIMEOUT * PROBES))
+        self.gpif_reset()
     }
 
     /// Restart the firmware's GPIF state machine (needed after every load).
     pub fn gpif_reset(&self) -> Result<()> {
-        self.vendor_out(VREQ_GPIF_RESET, &[0; 4])
+        Ok(self.transport.vendor_out(VREQ_GPIF_RESET, &[0; 4])?)
+    }
+
+    /// Wait until the FPGA answers commands: `probe` (one operation), again
+    /// every [`SYNC_TRY`] that brings no answer (EP4 not taking the command
+    /// or no result on EP8), for at most [`SYNC_WAIT`]; its result. Each try
+    /// is a new command with its own sequence, so an earlier try's late
+    /// result is discarded like any other stale result. Other errors end
+    /// it.
+    pub fn sync(&mut self, probe: Op) -> Result<Reply> {
+        let start = Instant::now();
+        loop {
+            match self.run(&[probe], SYNC_TRY) {
+                Ok(r) => return check_reply(r[0]),
+                Err(Error::Timeout(..) | Error::NotTaken(..)) if start.elapsed() < SYNC_WAIT => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Run operations in one command packet; their results, in order, one
@@ -432,10 +568,19 @@ impl Ctrl {
         // The command buffer is one 1024-byte transfer, reused for every
         // command: zero-copy like the streaming buffers, and no mmap per
         // command during an AD9361 bring-up.
-        let mut buf = self.cmd_buf.take().unwrap_or_else(|| zero_copy(self.cmd.allocate(proto::CONTROL_BUFFER)));
+        let mut buf = self.cmd_buf.take().unwrap_or_else(|| self.cmd.allocate(proto::CONTROL_BUFFER));
         buf.clear();
         buf.extend_from_slice(&packet);
-        let c = self.cmd.transfer_blocking(buf, CONTROL_TIMEOUT);
+        self.cmd.submit(buf);
+        let Some(c) = self.cmd.wait_next_complete(CONTROL_TIMEOUT.min(limit)) else {
+            // cancelled, the transfer comes back at once; one that does
+            // not is left to the next command's wait
+            self.cmd.cancel_all();
+            if let Some(c) = self.cmd.wait_next_complete(DRAIN_WAIT) {
+                self.cmd_buf = Some(c.buffer);
+            }
+            return Err(Error::NotTaken(sequence, CONTROL_TIMEOUT.min(limit)));
+        };
         self.cmd_buf = Some(c.buffer);
         c.status?;
         let deadline = Instant::now() + limit;
@@ -457,6 +602,10 @@ impl Ctrl {
     /// discarded. None: no transfer completed; Some(Some(replies)): the
     /// result for `sequence` was in it.
     fn collect(&mut self, wait: Duration, sequence: Option<u16>) -> Result<Option<Option<Vec<Reply>>>> {
+        // every transfer gone (each refilled but after a disconnect)
+        if self.rsp.pending() == 0 {
+            return Err(TransferError::Disconnected.into());
+        }
         let Some(c) = self.rsp.wait_next_complete(wait) else { return Ok(None) };
         let n = c.actual_len;
         // A cancelled or failed transfer can still report the bytes it had;
@@ -470,7 +619,7 @@ impl Ctrl {
                 // Clear a halt and refill; the command fails, the next one
                 // starts afresh (no spinning on a persistent fault).
                 if matches!(e, TransferError::Stall) {
-                    let _ = self.rsp.clear_halt().wait();
+                    let _ = self.rsp.clear_halt();
                 }
                 self.rsp.submit(buf);
                 return Err(e.into());
@@ -504,7 +653,7 @@ impl Ctrl {
     }
 }
 
-impl Drop for Ctrl {
+impl<T: Transport> Drop for Ctrl<T> {
     fn drop(&mut self) {
         // leave no transfer queued on an endpoint about to be dropped
         drain(&mut self.rsp);
@@ -562,7 +711,7 @@ fn check_reply(reply: Reply) -> Result<Reply> {
 /// one that is not, and the first wait that runs out ends the drain (the
 /// endpoint is then dropped or reused with that transfer still pending,
 /// rather than the caller hanging).
-pub fn drain<D: EndpointDirection>(ep: &mut Endpoint<Bulk, D>) {
+pub fn drain(ep: &mut impl Pipe) {
     ep.cancel_all();
     while ep.pending() > 0 {
         if ep.wait_next_complete(DRAIN_WAIT).is_none() {
@@ -588,36 +737,47 @@ fn realtime() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Why a thread stays a normal one: the kernel's refusal and the process's
+/// RLIMIT_RTPRIO (current, maximum) where it could be read.
+#[derive(Debug)]
+pub struct NotRealtime {
+    pub err: std::io::Error,
+    pub limit: Option<(u64, u64)>,
+}
+
+impl std::fmt::Display for NotRealtime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "streaming threads stay normal threads ({})", self.err)?;
+        if let Some((cur, max)) = self.limit {
+            write!(f, "; RLIMIT_RTPRIO is {cur} of {max}, raise it with `ulimit -r {RT_PRIORITY}`")?;
+        }
+        Ok(())
+    }
+}
+
 /// Put the calling thread in SCHED_FIFO at `RT_PRIORITY`: for the threads
 /// that serve the data endpoints while streaming, so that a loaded host does
 /// not starve them of the CPU (the FPGA's rings then overflow or run dry).
 /// Never fatal: without RLIMIT_RTPRIO >= the priority (or root) the kernel
 /// refuses, and a normal thread is still correct, only more likely to lose
-/// a completion to scheduling delay; that is said once per process.
+/// a completion to scheduling delay. The refusal is returned for the
+/// caller to say (once: every thread of a process gets the same answer).
 #[cfg(target_os = "linux")]
-pub fn set_realtime_priority() {
-    let Err(err) = realtime() else { return };
-    static WARNED: Once = Once::new();
-    WARNED.call_once(|| {
-        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-        // SAFETY: getrlimit writes one `rlimit` through the pointer on
-        // success; it is only assumed initialised in that branch.
-        let limit = unsafe {
-            if libc::getrlimit(libc::RLIMIT_RTPRIO, limit.as_mut_ptr()) == 0 { Some(limit.assume_init()) } else { None }
-        };
-        match limit {
-            Some(l) => eprintln!(
-                "b210: warning: streaming threads stay normal threads ({err}); \
-                 RLIMIT_RTPRIO is {} of {}, raise it with `ulimit -r {RT_PRIORITY}`",
-                l.rlim_cur, l.rlim_max
-            ),
-            None => eprintln!("b210: warning: streaming threads stay normal threads ({err})"),
-        }
-    });
+pub fn set_realtime_priority() -> std::result::Result<(), NotRealtime> {
+    let Err(err) = realtime() else { return Ok(()) };
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: getrlimit writes one `rlimit` through the pointer on
+    // success; it is only assumed initialised in that branch.
+    let limit = unsafe {
+        if libc::getrlimit(libc::RLIMIT_RTPRIO, limit.as_mut_ptr()) == 0 { Some(limit.assume_init()) } else { None }
+    };
+    Err(NotRealtime { err, limit: limit.map(|l| (l.rlim_cur, l.rlim_max)) })
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn set_realtime_priority() {}
+pub fn set_realtime_priority() -> std::result::Result<(), NotRealtime> {
+    Ok(())
+}
 
 // -- FX3 boot: the stock firmware from the ROM bootloader -----------------------------------
 //
@@ -658,7 +818,7 @@ pub const FIRMWARE_SHA256: &str = "cc8e4bc968d91d1a67c63871ce5b2c1613c49676fe363
 
 /// What is on the bus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Board {
+pub enum OnBus {
     /// 2500:0020 with the stock firmware running.
     Running,
     /// The FX3 ROM bootloader, waiting for firmware.
@@ -678,14 +838,14 @@ fn in_bootloader(d: &nusb::DeviceInfo) -> bool {
 }
 
 /// The board's state on USB; a running firmware wins over a bootloader.
-pub fn board() -> Result<Board> {
-    let mut found = Board::Absent;
+pub fn on_bus() -> Result<OnBus> {
+    let mut found = OnBus::Absent;
     for d in nusb::list_devices().wait()? {
         if firmware_running(&d) {
-            return Ok(Board::Running);
+            return Ok(OnBus::Running);
         }
         if in_bootloader(&d) {
-            found = Board::Bootloader;
+            found = OnBus::Bootloader;
         }
     }
     Ok(found)

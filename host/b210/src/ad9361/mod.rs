@@ -74,8 +74,14 @@
 //! # Invariants
 //!
 //! - The register shadows (`inputsel`, `rxfilt`, `txfilt`, `vcodivs`,
-//!   `bbpll`, `bbftune_*`, `bist`, `loopback`) hold what the chip's registers
-//!   hold: only this driver writes them.
+//!   `bbpll`, `bbftune_*`) hold what the chip's registers hold: only this
+//!   driver writes them.
+//! - A request is remembered (`Requests`: the LOs, the rate and ADC clock
+//!   that UHD's "nearly equal" skips compare against, the test registers)
+//!   only once the queue that carried it has run with every poll passed,
+//!   that is once the lock bits were read back. Any error forgets every
+//!   request: the chip is then in some state between the two, and the
+//!   next request of any value does the whole change.
 //! - Between public calls the chip is in FDD (state 0x0A) with the chains of
 //!   `set_channels` enabled, and every queued operation has run.
 //! - 2 channels at most 30.72 MS/s: the CMOS dual-port data clock is at most
@@ -405,6 +411,23 @@ fn rate_change(filt: u8) -> u32 {
     stage3 * hb(HB2) * hb(HB1) * fir
 }
 
+/// What the chip was asked for, for the skips of an equal request (UHD
+/// `freq_is_nearly_equal`) and the test registers' writes of a change only.
+/// NaN and None are unknown: equal to no request.
+#[derive(Clone, Copy, Debug)]
+struct Requests {
+    /// The LO requested, per `Dir` (Hz).
+    lo: [f64; 2],
+    rate: f64,
+    adc: f64,
+    bist: Option<u8>,
+    loopback: Option<u8>,
+}
+
+impl Requests {
+    const UNKNOWN: Requests = Requests { lo: [f64::NAN; 2], rate: f64::NAN, adc: f64::NAN, bist: None, loopback: None };
+}
+
 /// The AD9361 of one B210, configured.
 pub struct Ad9361<B: Bus> {
     bus: B,
@@ -416,24 +439,21 @@ pub struct Ad9361<B: Bus> {
     bbpll: u8,
     bbftune_config: u8,
     bbftune_mode: u8,
-    bist: u8,
-    loopback: u8,
-    /// Per `Dir`: the LO, the last requested LO, the LO at the last
-    /// calibration (Hz).
+    /// Per `Dir`: the LO reached and the LO at the last calibration (Hz).
     lo: [f64; 2],
-    req_lo: [f64; 2],
     cal_lo: [f64; 2],
     /// Per `Dir`, per channel: the gain last set (dB).
     gain: [[f64; 2]; 2],
     /// The channels of `set_channels`, rx and tx.
     channels: [Channels; 2],
-    /// The rate (UHD _baseband_bw), the last requested rate, the BBPLL and
-    /// ADC clocks and the last requested ADC clock (Hz).
+    /// The rate (UHD _baseband_bw), the BBPLL and ADC clocks (Hz).
     rate: f64,
-    req_rate: f64,
     bbpll_freq: f64,
     adc_freq: f64,
-    req_adc: f64,
+    /// The requests the chip confirmed, and those of the public call in
+    /// progress (`op`), which become confirmed when it succeeds.
+    req: Requests,
+    staged: Requests,
     /// FIR rate change (2 or 4) of the current rate.
     fir_factor: u32,
     /// rx baseband filter: its bandwidth (one-sided, Hz) and tune divider.
@@ -462,27 +482,38 @@ impl<B: Bus> Ad9361<B> {
             bbpll: 0x02,
             bbftune_config: 0x1E,
             bbftune_mode: 0x1E,
-            bist: 0,
-            loopback: 0,
             lo: INIT_LO,
-            req_lo: [0.0; 2],
             cal_lo: [0.0; 2],
             gain: [[0.0; 2]; 2],
             channels: [Channels::NONE; 2],
             rate: 0.0,
-            req_rate: 0.0,
             bbpll_freq: 0.0,
             adc_freq: 0.0,
-            req_adc: 0.0,
+            req: Requests::UNKNOWN,
+            // the test registers' reset value, which init leaves
+            staged: Requests { bist: Some(0), loopback: Some(0), ..Requests::UNKNOWN },
             fir_factor: 0,
             rx_bb_bw: 0.0,
             rx_tune_div: 0,
             gain_table: 0,
         };
         match d.initialize().and_then(|()| d.bus.flush()) {
-            Ok(()) => Ok(d),
+            Ok(()) => {
+                d.req = d.staged;
+                Ok(d)
+            }
             Err(e) => Err((e, d.bus)),
         }
+    }
+
+    /// Run one public call's operations and the queue: its requests are
+    /// remembered only if every operation and poll passed; any error
+    /// forgets every request (module doc, Invariants).
+    fn op<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.staged = self.req;
+        let r = f(self).and_then(|v| self.bus.flush().map(|()| v));
+        self.req = if r.is_ok() { self.staged } else { Requests::UNKNOWN };
+        r
     }
 
     /// The bus (for its owner: statistics, events, the mock's log).
@@ -506,9 +537,7 @@ impl<B: Bus> Ad9361<B> {
     pub fn set_rate(&mut self, rate: f64) -> Result<f64> {
         let n = self.channels.iter().map(|c| c.count()).max().unwrap_or(1).max(1);
         check("rate", rate, MIN_RATE, MAX_RATE / n as f64)?;
-        let r = self.clock_rate(rate)?;
-        self.bus.flush()?;
-        Ok(r)
+        self.op(|d| d.clock_rate(rate))
     }
 
     /// Enable the channels `rx` and `tx`, and run the TX quadrature
@@ -518,10 +547,9 @@ impl<B: Bus> Ad9361<B> {
         if rx == Channels::BOTH || tx == Channels::BOTH {
             // the rate as requested: the one reached is off by a fraction of a
             // BBPLL step (30.72 MS/s comes out 0.02 Hz high)
-            check("rate for 2 channels", self.req_rate, MIN_RATE, MAX_RATE_2CH)?;
+            check("rate for 2 channels", self.req.rate, MIN_RATE, MAX_RATE_2CH)?;
         }
-        self.chains(rx, tx)?;
-        self.bus.flush()
+        self.op(|d| d.chains(rx, tx))
     }
 
     /// Re-enable the RX IQ tracking that a TX quadrature calibration turns
@@ -531,16 +559,13 @@ impl<B: Bus> Ad9361<B> {
     /// gave image rejection 49.3 dB where on gave 78.9 dB (same station,
     /// 30.72 MS/s, 50 dB gain).
     pub fn enable_rx_iq_tracking(&mut self) -> Result<()> {
-        self.w(0x169, 0xCF)?;
-        self.bus.flush()
+        self.op(|d| d.w(0x169, 0xCF))
     }
 
     /// Tune the rx or tx LO; the frequency reached (UHD tune()).
     pub fn set_lo(&mut self, dir: Dir, lo: f64) -> Result<f64> {
         check(["rx LO", "tx LO"][dir as usize], lo, MIN_LO, MAX_LO)?;
-        let f = self.tune(dir, lo)?;
-        self.bus.flush()?;
-        Ok(f)
+        self.op(|d| d.tune(dir, lo))
     }
 
     /// Set the gain of a channel: rx the gain index (dB, 0 .. 76, fractions
@@ -550,18 +575,14 @@ impl<B: Bus> Ad9361<B> {
         check("channel", channel as f64, 0.0, 1.0)?;
         let max = [MAX_RX_GAIN, MAX_TX_GAIN][dir as usize];
         check(["rx gain", "tx gain"][dir as usize], gain, 0.0, max)?;
-        let g = self.gain(dir, channel, gain)?;
-        self.bus.flush()?;
-        Ok(g)
+        self.op(|d| d.gain(dir, channel, gain))
     }
 
     /// Set the analog filters for an RF bandwidth (UHD set_bw_filter); the
     /// bandwidth taken. Each filter is limited to the rate and its range.
     pub fn set_bandwidth(&mut self, dir: Dir, bandwidth: f64) -> Result<f64> {
         check(["rx bandwidth", "tx bandwidth"][dir as usize], bandwidth, MIN_BANDWIDTH, MAX_BANDWIDTH)?;
-        let b = self.bw_filter(dir, bandwidth)?;
-        self.bus.flush()?;
-        Ok(b)
+        self.op(|d| d.bw_filter(dir, bandwidth))
     }
 
     /// Select a digital test mode; only registers that change are written.
@@ -572,23 +593,23 @@ impl<B: Bus> Ad9361<B> {
             Test::Prbs => (BIST_ENABLE | BIST_AT_RX_PORT, 0),
             Test::Loopback => (0, 1),
         };
-        if bist != self.bist {
-            self.bist = bist;
-            self.w(BIST, bist)?;
-        }
-        if loopback != self.loopback {
-            self.loopback = loopback;
-            self.w(LOOPBACK, loopback)?;
-        }
-        self.bus.flush()
+        self.op(|d| {
+            if d.staged.bist != Some(bist) {
+                d.staged.bist = Some(bist);
+                d.w(BIST, bist)?;
+            }
+            if d.staged.loopback != Some(loopback) {
+                d.staged.loopback = Some(loopback);
+                d.w(LOOPBACK, loopback)?;
+            }
+            Ok(())
+        })
     }
 
     /// Set the data port delays (registers 0x006, 0x007), for an eye scan;
     /// `init` sets the board's (UHD set_interface_delays).
     pub fn set_delays(&mut self, rx: u8, tx: u8) -> Result<()> {
-        self.w(0x006, rx)?;
-        self.w(0x007, tx)?;
-        self.bus.flush()
+        self.op(|d| d.writes(&[(0x006, rx), (0x007, tx)]))
     }
 
     // -- the sequence -------------------------------------------------------------
@@ -717,7 +738,7 @@ impl<B: Bus> Ad9361<B> {
 
     /// UHD set_clock_rate(), past its range check.
     fn clock_rate(&mut self, rate: f64) -> Result<f64> {
-        if nearly_equal(rate, self.req_rate) {
+        if nearly_equal(rate, self.staged.rate) {
             return Ok(self.rate);
         }
         // to SLEEP/WAIT (0x014 = 0) for the BBPLL change
@@ -787,7 +808,7 @@ impl<B: Bus> Ad9361<B> {
     /// UHD tune().
     fn tune(&mut self, dir: Dir, value: f64) -> Result<f64> {
         let d = dir as usize;
-        if nearly_equal(value, self.req_lo[d]) {
+        if nearly_equal(value, self.staged.lo[d]) {
             return Ok(self.lo[d]);
         }
         let last_cal = self.cal_lo[d];
@@ -874,7 +895,7 @@ impl<B: Bus> Ad9361<B> {
     /// UHD _setup_rates(): the filter stages for the rate band, the BBPLL for
     /// f_adc = rate x D_rx, the DAC divider, the FIRs.
     fn setup_rates(&mut self, rate: f64) -> Result<()> {
-        self.req_rate = rate;
+        self.staged.rate = rate;
         let all = CHAIN1 | CHAIN2; // every chain on for the calibrations
         let (rx, tx, fir) = filters(rate);
         (self.rxfilt, self.txfilt, self.fir_factor) = (all | rx, all | tx, fir);
@@ -899,10 +920,10 @@ impl<B: Bus> Ad9361<B> {
 
     /// UHD _tune_bbvco(): the BBPLL for ADC clock `f`; the ADC clock reached.
     fn adc_clock(&mut self, f: f64) -> Result<f64> {
-        if nearly_equal(f, self.req_adc) {
+        if nearly_equal(f, self.staged.adc) {
             return Ok(self.adc_freq);
         }
-        self.req_adc = f;
+        self.staged.adc = f;
         let range = Error::Range { what: "ADC clock", value: f, min: BB_VCO_MIN / 64.0, max: BB_VCO_MAX / 2.0 };
         let k = (1..=6).find(|&k| (BB_VCO_MIN..=BB_VCO_MAX).contains(&(f * (1 << k) as f64))).ok_or(range)?;
         let vco = f * (1 << k) as f64;
@@ -987,7 +1008,7 @@ impl<B: Bus> Ad9361<B> {
         let lo = actual_vco / div;
         // the tx registers are the rx ones + 0x40
         let o = 0x40 * dir as u16;
-        self.req_lo[dir as usize] = value;
+        self.staged.lo[dir as usize] = value;
         match dir {
             Dir::Rx => {
                 // input port (0x004 bits 5:0): C 0x30, B 0x0C, A 0x03, balanced
@@ -1674,5 +1695,63 @@ mod tests {
         // reads that decide: id, 2 x 3 filter values, 4 x 0x0A3, ENSM state
         assert_eq!(m.round_trips, 1 + 2 + 4 + 1 + 1);
         assert_eq!(reads, (1 + 6 + 4 + 1) + polls);
+    }
+
+    /// H1: a request whose lock was never confirmed is not remembered. A
+    /// tune whose PLL does not lock fails; the same request again programs
+    /// the synthesizer and polls the lock again (and fails again while the
+    /// PLL does not lock); once it locks the request is remembered and an
+    /// equal one is skipped.
+    #[test]
+    fn a_failed_lock_is_tuned_again_by_the_same_request() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let unlocked = Rc::new(Cell::new(false));
+        let u = Rc::clone(&unlocked);
+        let mut m = Mock::new(move |reg, regs| if reg == 0x247 && u.get() { 0 } else { mock::settled(reg, regs) });
+        let mut d = Ad9361::init(&mut m).unwrap();
+        let synth = |log: &[Access]| log.iter().filter(|a| matches!(a, Access::Write { reg: 0x231, .. })).count();
+        let lock_polls = |log: &[Access]| log.iter().filter(|a| matches!(a, Access::Read { reg: 0x247, .. })).count();
+        unlocked.set(true);
+        assert!(matches!(d.set_lo(Dir::Rx, 2.4e9), Err(Error::Poll { reg: 0x247, .. })));
+        d.bus().log.clear();
+        let again = d.set_lo(Dir::Rx, 2.4e9);
+        assert!(matches!(again, Err(Error::Poll { reg: 0x247, .. })), "the retry claimed {again:?} without tuning");
+        assert_eq!((synth(&d.bus().log), lock_polls(&d.bus().log)), (1, 1), "programmed and polled again");
+        unlocked.set(false);
+        d.bus().log.clear();
+        let lo = d.set_lo(Dir::Rx, 2.4e9).unwrap();
+        assert!((lo - 2.4e9).abs() < 10.0, "{lo}");
+        assert_eq!((synth(&d.bus().log), lock_polls(&d.bus().log)), (1, 1), "the retry that locks");
+        // negative control: a confirmed request is remembered
+        d.bus().log.clear();
+        d.set_lo(Dir::Rx, 2.4e9).unwrap();
+        assert!(d.bus().log.is_empty(), "{:?}", d.bus().log);
+    }
+
+    /// H1 for the rate: a BBPLL that does not lock leaves the rate (and the
+    /// ADC clock) unconfirmed, so the same rate again runs the change again.
+    #[test]
+    fn a_failed_bbpll_lock_is_set_again_by_the_same_rate() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let unlocked = Rc::new(Cell::new(false));
+        let u = Rc::clone(&unlocked);
+        let mut m = Mock::new(move |reg, regs| if reg == 0x05E && u.get() { 0 } else { mock::settled(reg, regs) });
+        let mut d = Ad9361::init(&mut m).unwrap();
+        let bbpll_polls = |log: &[Access]| log.iter().filter(|a| matches!(a, Access::Read { reg: 0x05E, .. })).count();
+        unlocked.set(true);
+        assert!(matches!(d.set_rate(20e6), Err(Error::Poll { reg: 0x05E, .. })));
+        d.bus().log.clear();
+        let again = d.set_rate(20e6);
+        assert!(matches!(again, Err(Error::Poll { reg: 0x05E, .. })), "the retry claimed {again:?} without the BBPLL");
+        assert_eq!(bbpll_polls(&d.bus().log), 1);
+        unlocked.set(false);
+        d.bus().log.clear();
+        d.set_rate(20e6).unwrap();
+        assert_eq!(bbpll_polls(&d.bus().log), 1, "the retry that locks");
+        d.bus().log.clear();
+        d.set_rate(20e6).unwrap();
+        assert!(d.bus().log.is_empty(), "a confirmed rate is remembered");
     }
 }

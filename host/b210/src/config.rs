@@ -78,7 +78,7 @@
 //!
 //! `Config::changes(old, new)` returns the operations (`Change`) that take
 //! a radio configured as `old` (or in an unknown state: `None`) to `new`;
-//! `device::Device` runs them on the chip. The radio state a configuration
+//! `board::Radio::apply` runs them on the chip. The radio state a configuration
 //! means is `State::of`: every value it sets, a tx chain that is off at
 //! gain 0 dB (maximum attenuation), everything else unknown. The plan
 //! writes a value only where it differs from what the radio already
@@ -163,7 +163,10 @@ pub struct Config {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reference {
-    /// The 40 MHz TCXO, free-running (the ADF4001's charge pump off).
+    /// The 40 MHz TCXO, free-running. The ADF4001 is not programmed; writing it
+    /// UHD's internal-reference words (charge pump three-state) was measured to
+    /// leave the clock error unchanged (+3.35 ppm before and 3 min after, on one
+    /// board): the offset is the TCXO's own.
     #[default]
     Internal,
     /// The TCXO locked by the ADF4001 to 10 MHz at the REF input

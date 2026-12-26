@@ -2,8 +2,20 @@
 
 //! The AD9361 on the board: the driver's [`Bus`] carried by the FPGA's
 //! command operations (docs/PROTOCOL.md section 4), the bring-up from the
-//! RESETB pin, and [`Device::apply`], which takes the chip from the
+//! RESETB pin, and `Device::apply`, which takes the chip from the
 //! configuration it holds to a new one (`config::Config::changes`).
+//! `board::Radio` is its public face.
+//!
+//! # What is recorded, and when
+//!
+//! The device records a state (the configuration the chip holds, the
+//! FPGA's band switches and radio register) only once the hardware has
+//! confirmed it. Any error from the chip leaves it down: the driver and
+//! its memo are dropped, the configuration is unknown, and the next
+//! `apply` starts from the RESETB pulse (reset, id, init) instead of
+//! trusting a state half written. `quiesce` mutes the transmitter (both tx
+//! gains to 0 dB, the maximum attenuation; a chip that is down is held in
+//! reset instead): what `board::Radio` does when dropped.
 //!
 //! # The bus
 //!
@@ -31,8 +43,13 @@
 //! is kept and returned by the next `read` or `flush`, which is where the
 //! driver expects it. Any other non-zero status (unknown opcode: the rest
 //! of the packet was skipped) is a bus error at once.
+//!
+//! A command packet that fails on the transport (no result: the FPGA may
+//! or may not have run it) is never sent again: the queue is taken before
+//! the packet goes out, the values and the kept POLL timeout are dropped
+//! with it, and the error ([`Lost`]) names the operations lost.
 
-use crate::ad9361::{self, Ad9361, Bus, Dir};
+use crate::ad9361::{self, Ad9361, Bus, Dir, Test};
 use crate::config::{self, Change, Config};
 use crate::proto::{self, Op, Reply, Status, SPI_AD9361};
 use crate::regs;
@@ -75,7 +92,7 @@ pub trait Exec {
     fn exec(&mut self, ops: &[Op]) -> usb::Result<Vec<Reply>>;
 }
 
-impl Exec for usb::Ctrl {
+impl<T: usb::Transport> Exec for usb::Ctrl<T> {
     fn exec(&mut self, ops: &[Op]) -> usb::Result<Vec<Reply>> {
         usb::Ctrl::exec(self, ops)
     }
@@ -122,7 +139,7 @@ pub struct Stats {
 
 /// [`Bus`] on the FPGA's command operations (module doc), owning the
 /// transport.
-pub struct Spi<E: Exec = usb::Ctrl> {
+pub struct Spi<E: Exec> {
     ctrl: E,
     queue: Vec<(Op, Tag)>,
     /// The results of `Tag::Read` operations since `read` began.
@@ -140,6 +157,38 @@ fn bus_error(e: impl std::error::Error + Send + Sync + 'static) -> ad9361::Error
 
 fn status_error(r: &Reply) -> usb::Error {
     usb::Error::Status { opcode: r.opcode, addr: r.addr, status: r.status }
+}
+
+/// A command packet whose result never came: it may have run in part, in
+/// whole or not at all, so it is not sent again (a replay would repeat
+/// calibration starts and writes in a state nobody knows). The operations
+/// are named so that the reader knows what the chip may or may not have
+/// done.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}; {} operation(s) lost, not sent again: {}", ops.len(), describe(ops))]
+pub struct Lost {
+    pub ops: Vec<Op>,
+    source: usb::Error,
+}
+
+/// Operations as a reader names them, the first `NAMED`, then how many more.
+fn describe(ops: &[Op]) -> String {
+    const NAMED: usize = 8;
+    let mut names: Vec<String> = ops.iter().take(NAMED).map(|op| match *op {
+        Op::Spi { device: SPI_AD9361, word } if word & 0x80_0000 != 0 => {
+            format!("SPI write {:#05x} = {:#04x}", word >> 8 & 0x3FF, word & 0xFF)
+        }
+        Op::Spi { device: SPI_AD9361, word } => format!("SPI read {:#05x}", word >> 8 & 0x3FF),
+        Op::Spi { device, word } => format!("SPI {word:#08x} to device {device}"),
+        Op::Write { addr, data } => format!("WRITE {addr:#05x} = {data:#x}"),
+        Op::Read { addr } => format!("READ {addr:#05x}"),
+        Op::Wait { us } => format!("WAIT {us} us"),
+        Op::Poll { mask, value, ms } => format!("POLL & {mask:#x} == {value:#x} within {ms} ms"),
+    }).collect();
+    if ops.len() > NAMED {
+        names.push(format!("and {} more", ops.len() - NAMED));
+    }
+    names.join(", ")
 }
 
 impl<E: Exec> Spi<E> {
@@ -166,16 +215,32 @@ impl<E: Exec> Spi<E> {
         Ok(())
     }
 
-    /// Execute the queue as one command packet and sort its results.
+    /// Forget what an unfinished `read` or a poll of an earlier packet left:
+    /// after a bus error nothing of before is reported again.
+    fn forget(&mut self) {
+        self.values.clear();
+        self.failed = None;
+    }
+
+    /// Execute the queue as one command packet and sort its results. The
+    /// packet leaves the queue before it is sent: whatever becomes of it,
+    /// it is never sent again.
     fn run(&mut self) -> ad9361::Result<()> {
         if self.queue.is_empty() {
             return Ok(());
         }
-        let ops: Vec<Op> = self.queue.iter().map(|&(op, _)| op).collect();
-        let replies = self.ctrl.exec(&ops).map_err(bus_error)?;
+        let queue = std::mem::replace(&mut self.queue, Vec::with_capacity(proto::MAX_OPS));
+        let ops: Vec<Op> = queue.iter().map(|&(op, _)| op).collect();
+        let replies = match self.ctrl.exec(&ops) {
+            Ok(r) => r,
+            Err(source) => {
+                self.forget();
+                return Err(bus_error(Lost { ops, source }));
+            }
+        };
         self.stats.packets += 1;
         self.stats.ops += ops.len();
-        for (r, (_, tag)) in replies.iter().zip(self.queue.drain(..)) {
+        for (r, (_, tag)) in replies.iter().zip(queue) {
             match (tag, r.status) {
                 (Tag::PollEnd { reg, mask, want, ms }, s @ (Status::Ok | Status::Timeout)) => {
                     let (value, ok) = (r.data as u8, s == Status::Ok);
@@ -186,7 +251,10 @@ impl<E: Exec> Spi<E> {
                 }
                 (Tag::PollMid, Status::Ok | Status::Timeout) | (Tag::Plain, Status::Ok) => {}
                 (Tag::Read, Status::Ok) => self.values.push(r.data as u8),
-                _ => return Err(bus_error(status_error(r))),
+                _ => {
+                    self.forget();
+                    return Err(bus_error(status_error(r)));
+                }
             }
         }
         Ok(())
@@ -274,15 +342,53 @@ pub enum Error {
     Config(#[from] config::Error),
     #[error("AD9361 product id register {PRODUCT_ID:#05x} = {0:#04x} after reset, expected {PRODUCT_ID_VALUE:#04x}")]
     ProductId(u8),
+    #[error("the AD9361 is not configured after an earlier error or a reset; `apply` a configuration (it brings the chip up again) first")]
+    Down,
 }
 
-/// A failed bring-up: the error, and the transport back.
-pub type BringUpError<E> = (Error, E);
+/// `regs::RADIO` or `regs::BANDS` as not known: no value the FPGA holds,
+/// so the next setting is written.
+const UNKNOWN: u32 = u32::MAX;
 
-/// The configured radio: the chip, and the configuration it holds (None:
-/// unknown, as after bring-up or after a change that failed).
-pub struct Device<E: Exec = usb::Ctrl> {
-    pub ad: Ad9361<Spi<E>>,
+/// The chip: up (the driver, its state known up to `Device::config`), or
+/// down (only the bus: after an error, a reset held, or a failed bring-up),
+/// when the next `apply` brings it up again.
+enum Chip<E: Exec> {
+    Up(Ad9361<Spi<E>>),
+    Down(Spi<E>),
+    /// Only inside `restart` and `poison`, between taking the bus and
+    /// putting it back; nothing between the two can fail or panic.
+    Moving,
+}
+
+/// What `Device::apply_with` shows its observer after each change: the
+/// bus's counts and polls, and the chip's registers by reading them (a
+/// read changes nothing the device remembers).
+pub struct Probe<'a, E: Exec>(&'a mut Spi<E>);
+
+impl<E: Exec> Probe<'_, E> {
+    pub fn stats(&self) -> Stats {
+        self.0.stats
+    }
+
+    /// Every poll's outcome since the last call.
+    pub fn take_polls(&mut self) -> Vec<PollRecord> {
+        std::mem::take(&mut self.0.polls)
+    }
+
+    /// AD9361 registers, read over SPI.
+    pub fn read<const N: usize>(&mut self, regs: [u16; N]) -> ad9361::Result<[u8; N]> {
+        self.0.read(regs)
+    }
+}
+
+/// The configured radio: the chip, the configuration it holds (None:
+/// unknown, as after bring-up or after a change that failed) and the FPGA's
+/// radio settings that follow it. Owned by `board::Radio`, which is the
+/// public face; every state recorded here is recorded after the hardware
+/// confirmed it.
+pub(crate) struct Device<E: Exec> {
+    chip: Chip<E>,
     config: Option<Config>,
     /// What `regs::BANDS` was last set to: the band-select switches for
     /// the LOs the chip runs.
@@ -295,23 +401,97 @@ impl<E: Exec> Device<E> {
     /// Reset the chip, require its product id, run `Ad9361::init` (UHD
     /// initialize(): every calibration, FDD, TX1 on at maximum attenuation).
     /// On an error the transport comes back with it.
-    pub fn bring_up(mut ctrl: E) -> Result<Self, BringUpError<E>> {
-        match reset(&mut ctrl) {
-            Ok(PRODUCT_ID_VALUE) => {}
-            Ok(id) => return Err((Error::ProductId(id), ctrl)),
-            Err(e) => return Err((e.into(), ctrl)),
-        }
-        let ad = match Ad9361::try_init(Spi::new(ctrl)) {
-            Ok(ad) => ad,
-            Err((e, spi)) => return Err((e.into(), spi.into_ctrl())),
-        };
-        // the switches for the LOs init tuned (UHD sets them at open)
-        let mut d = Device { ad, config: None, bands: 0, radio: RUN };
-        let bands = regs::bands::rx(d.ad.lo(Dir::Rx)) | regs::bands::tx(d.ad.lo(Dir::Tx));
-        match d.set_bands(bands) {
+    pub fn bring_up(ctrl: E) -> Result<Self, (Error, E)> {
+        let mut d = Device { chip: Chip::Down(Spi::new(ctrl)), config: None, bands: UNKNOWN, radio: UNKNOWN };
+        match d.restart() {
             Ok(()) => Ok(d),
             Err(e) => Err((e, d.into_ctrl())),
         }
+    }
+
+    /// The chip is down: the next `apply` resets it first.
+    pub fn is_down(&self) -> bool {
+        !matches!(self.chip, Chip::Up(_))
+    }
+
+    /// Bring the chip up from whatever state: the reset, the id, init, the
+    /// band switches for init's LOs (UHD sets them at open). Down on an
+    /// error.
+    pub fn restart(&mut self) -> Result<(), Error> {
+        self.config = None;
+        let mut spi = match std::mem::replace(&mut self.chip, Chip::Moving) {
+            Chip::Up(ad) => ad.into_bus(),
+            Chip::Down(spi) => spi,
+            Chip::Moving => unreachable!("Chip::Moving outside restart and poison"),
+        };
+        // the reset writes RADIO twice; known again once it has answered
+        self.radio = UNKNOWN;
+        self.bands = UNKNOWN;
+        let id = match reset(spi.ctrl()) {
+            Ok(id) => id,
+            Err(e) => {
+                self.chip = Chip::Down(spi);
+                return Err(e.into());
+            }
+        };
+        self.radio = RUN;
+        if id != PRODUCT_ID_VALUE {
+            self.chip = Chip::Down(spi);
+            return Err(Error::ProductId(id));
+        }
+        match Ad9361::try_init(spi) {
+            Ok(ad) => self.chip = Chip::Up(ad),
+            Err((e, spi)) => {
+                self.chip = Chip::Down(spi);
+                return Err(e.into());
+            }
+        }
+        let Chip::Up(ad) = &self.chip else { unreachable!("just set") };
+        let bands = regs::bands::rx(ad.lo(Dir::Rx)) | regs::bands::tx(ad.lo(Dir::Tx));
+        self.set_bands(bands).inspect_err(|_| self.poison())
+    }
+
+    /// After an error: the configuration and the driver's state are no
+    /// longer known; the next `apply` brings the chip up again.
+    fn poison(&mut self) {
+        self.config = None;
+        if let Chip::Up(_) = self.chip {
+            let Chip::Up(ad) = std::mem::replace(&mut self.chip, Chip::Moving) else { unreachable!("matched above") };
+            self.chip = Chip::Down(ad.into_bus());
+        }
+    }
+
+    /// The chip's bus, up or down.
+    fn spi(&mut self) -> &mut Spi<E> {
+        match &mut self.chip {
+            Chip::Up(ad) => ad.bus(),
+            Chip::Down(spi) => spi,
+            Chip::Moving => unreachable!("Chip::Moving outside restart and poison"),
+        }
+    }
+
+    /// The driver, or `Error::Down`.
+    fn ad(&mut self) -> Result<&mut Ad9361<Spi<E>>, Error> {
+        match &mut self.chip {
+            Chip::Up(ad) => Ok(ad),
+            _ => Err(Error::Down),
+        }
+    }
+
+    /// Run `f` on the driver; any error leaves the chip down.
+    fn on_chip<T>(&mut self, f: impl FnOnce(&mut Ad9361<Spi<E>>) -> ad9361::Result<T>) -> Result<T, Error> {
+        let r = f(self.ad()?);
+        r.map_err(|e| {
+            self.poison();
+            e.into()
+        })
+    }
+
+    /// The transport, for FPGA register access outside the chip (streams,
+    /// counters). Nothing is queued between public calls, so the order is
+    /// kept.
+    pub fn ctrl(&mut self) -> &mut E {
+        self.spi().ctrl()
     }
 
     /// The data port's mode from the channels a direction carries: two
@@ -330,7 +510,7 @@ impl<E: Exec> Device<E> {
         if radio == self.radio {
             return Ok(());
         }
-        let spi = self.ad.bus();
+        let spi = self.spi();
         spi.flush()?;
         check_all(&spi.ctrl().exec(&[Op::Write { addr: regs::RADIO, data: radio }])?)?;
         self.radio = radio;
@@ -339,7 +519,7 @@ impl<E: Exec> Device<E> {
 
     /// Write the band-select switches (`regs::BANDS`), after the queue.
     fn set_bands(&mut self, bands: u32) -> Result<(), Error> {
-        let spi = self.ad.bus();
+        let spi = self.spi();
         spi.flush()?;
         check_all(&spi.ctrl().exec(&[Op::Write { addr: regs::BANDS, data: bands }])?)?;
         self.bands = bands;
@@ -347,8 +527,12 @@ impl<E: Exec> Device<E> {
     }
 
     /// The transport back (every public call leaves nothing queued).
-    pub fn into_ctrl(self) -> E {
-        self.ad.into_bus().into_ctrl()
+    pub fn into_ctrl(mut self) -> E {
+        match std::mem::replace(&mut self.chip, Chip::Moving) {
+            Chip::Up(ad) => ad.into_bus().into_ctrl(),
+            Chip::Down(spi) => spi.into_ctrl(),
+            Chip::Moving => unreachable!("Chip::Moving outside restart and poison"),
+        }
     }
 
     /// The configuration the chip holds, if known.
@@ -356,29 +540,40 @@ impl<E: Exec> Device<E> {
         self.config.as_ref()
     }
 
-    /// Take the chip from the configuration it holds to `new`.
+    /// Take the chip from the configuration it holds to `new`; after an
+    /// earlier error (the chip down) through a bring-up first. Any error
+    /// leaves the chip down.
+    #[cfg(test)]
     pub fn apply(&mut self, new: &Config) -> Result<(), Error> {
+        // `board::Radio::apply` goes through `apply_with` (it stops a
+        // stream left running before a reset)
         self.apply_with(new, |_, _, _| {})
     }
 
-    /// `apply`, calling `after` with each change, its duration and the
-    /// driver once it has run.
-    pub fn apply_with(&mut self, new: &Config, mut after: impl FnMut(&Change, Duration, &mut Ad9361<Spi<E>>)) -> Result<(), Error> {
+    /// `apply`, calling `after` with each change, its duration and a probe
+    /// of the chip once it has run.
+    pub fn apply_with(&mut self, new: &Config, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, E>)) -> Result<(), Error> {
         new.validate()?;
+        if let Chip::Down(_) = self.chip {
+            self.restart()?;
+        }
         let plan = Config::changes(self.config.as_ref(), new);
         // a change that fails leaves the chip between the two
         self.config = None;
         for c in &plan {
             let t = Instant::now();
-            self.change(c)?;
-            after(c, t.elapsed(), &mut self.ad);
+            if let Err(e) = self.change(c) {
+                self.poison();
+                return Err(e);
+            }
+            after(c, t.elapsed(), &mut Probe(self.spi()));
         }
         self.config = Some(new.clone());
         Ok(())
     }
 
     fn change(&mut self, c: &Change) -> Result<(), Error> {
-        let ad = &mut self.ad;
+        let ad = self.ad()?;
         Ok(match *c {
             // ref_sel and the ADF4001 are not driven by this FPGA image: the
             // TCXO runs free. The code that drives them reads the reference
@@ -419,12 +614,63 @@ impl<E: Exec> Device<E> {
         }?)
     }
 
-    /// Hold the chip in reset (regs::RADIO = 0); the configuration is lost.
+    /// Select a digital test mode at the chip's data port (`Ad9361::set_test`);
+    /// it stays until the chip is reset. Not a configuration value: the
+    /// configuration is unchanged.
+    pub fn set_test(&mut self, test: Test) -> Result<(), Error> {
+        self.on_chip(|ad| ad.set_test(test))
+    }
+
+    /// Set the chip's data port delays (`Ad9361::set_delays`).
+    pub fn set_delays(&mut self, rx: u8, tx: u8) -> Result<(), Error> {
+        self.on_chip(|ad| ad.set_delays(rx, tx))
+    }
+
+    /// AD9361 registers, read over SPI, up or down (a read changes nothing
+    /// the device remembers): for diagnosis.
+    pub fn read<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N], Error> {
+        Ok(self.spi().read(regs)?)
+    }
+
+    /// The bus's counts.
+    pub fn stats(&mut self) -> Stats {
+        self.spi().stats
+    }
+
+    /// Every poll's outcome since the last call.
+    pub fn take_polls(&mut self) -> Vec<PollRecord> {
+        std::mem::take(&mut self.spi().polls)
+    }
+
+    /// Mute the transmitter: both tx gains to 0 dB, the maximum attenuation
+    /// (89.75 dB), the chip's state after bring-up; the configuration
+    /// remembered says so. A chip that is down (its state unknown) is held
+    /// in reset instead: then nothing of it runs.
+    pub fn quiesce(&mut self) -> Result<(), Error> {
+        if let Chip::Down(_) = self.chip {
+            return self.hold_reset();
+        }
+        for channel in 0..2 {
+            self.on_chip(|ad| ad.set_gain(Dir::Tx, channel, 0.0))?;
+        }
+        if let Some(tx) = self.config.as_mut().and_then(|c| c.tx.as_mut()) {
+            for ch in [&mut tx.ch0, &mut tx.ch1].into_iter().flatten() {
+                ch.gain_db = 0.0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hold the chip in reset (regs::RADIO = 0): down, the configuration
+    /// lost; the next `apply` brings it up.
     pub fn hold_reset(&mut self) -> Result<(), Error> {
-        self.config = None;
-        let spi = self.ad.bus();
+        self.poison();
+        self.radio = UNKNOWN;
+        let spi = self.spi();
         spi.flush()?;
-        Ok(hold_reset(spi.ctrl())?)
+        hold_reset(spi.ctrl())?;
+        self.radio = 0;
+        Ok(())
     }
 }
 
@@ -639,7 +885,7 @@ mod tests {
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
         assert!(d.config().is_none());
-        assert!(d.ad.bus().polls.iter().all(|p| p.ok));
+        assert!(d.spi().polls.iter().all(|p| p.ok));
         d.hold_reset().unwrap();
         drop(d);
         assert_eq!(f.packets[0], [
@@ -701,10 +947,10 @@ mod tests {
         // one value: one change, no other write
         let mut new = example.clone();
         new.rx.as_mut().unwrap().ch1.as_mut().unwrap().gain_db = 20.0;
-        let before = d.ad.bus().stats.ops;
+        let before = d.spi().stats.ops;
         d.apply(&new).unwrap();
-        assert_eq!(d.ad.bus().stats.ops - before, 1);
-        assert!(d.ad.bus().polls.iter().all(|p| p.ok));
+        assert_eq!(d.spi().stats.ops - before, 1);
+        assert!(d.spi().polls.iter().all(|p| p.ok));
         drop(d);
         let ops = f.ops();
         // rx gain index 60, then the one-value change to 20; tx attenuation
@@ -794,9 +1040,71 @@ mod tests {
         // a change failing on the chip
         let mut other = example.clone();
         other.rx.as_mut().unwrap().lo_hz = 915e6;
-        d.ad.bus().ctrl().rule = |reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) };
+        d.spi().ctrl().rule = |reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) };
         assert!(matches!(d.apply(&other), Err(Error::Ad9361(ad9361::Error::Poll { reg: 0x247, .. }))));
         assert!(d.config().is_none());
+        // the chip is down: what it was asked for is refused until an apply
+        assert!(matches!(d.set_test(ad9361::Test::Prbs), Err(Error::Down)));
+    }
+
+    /// Any AD9361 error leaves the chip down, and the next apply brings it
+    /// up again (RESETB pulse, init) before its plan, which is then the
+    /// plan from an unknown state: nothing remembered from before the error
+    /// is trusted.
+    #[test]
+    fn the_apply_after_an_error_starts_from_reset() {
+        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let mut f = Fpga::new(mock::settled);
+        let mut d = Device::bring_up(&mut f).unwrap();
+        d.apply(&example).unwrap();
+        let mut other = example.clone();
+        other.rx.as_mut().unwrap().lo_hz = 915e6;
+        d.spi().ctrl().rule = |reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) };
+        assert!(d.apply(&other).is_err());
+        // the PLL locks again; the same configuration once more
+        d.spi().ctrl().rule = mock::settled;
+        let before = d.spi().ctrl().packets.len();
+        let mut steps = Vec::new();
+        d.apply_with(&other, |c, _, _| steps.push(*c)).unwrap();
+        assert_eq!(d.config(), Some(&other));
+        let reset = [Op::Write { addr: regs::RADIO, data: 0 }, Op::Wait { us: RESET_LOW_US }];
+        assert_eq!(d.spi().ctrl().packets[before][..2], reset, "the retry begins with the reset");
+        assert_eq!(steps, Config::changes(None, &other), "the whole plan, from an unknown state");
+        // negative control: without an error, the same configuration is no change
+        let before = d.spi().ctrl().packets.len();
+        d.apply(&other).unwrap();
+        assert_eq!(d.spi().ctrl().packets.len(), before);
+    }
+
+    /// M7: muting sets both tx attenuations to the maximum and says so in
+    /// the configuration remembered; a chip that is down is held in reset.
+    #[test]
+    fn quiesce_mutes_the_transmitter() {
+        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let mut f = Fpga::new(mock::settled);
+        let mut d = Device::bring_up(&mut f).unwrap();
+        d.apply(&example).unwrap();
+        d.quiesce().unwrap();
+        let tx = d.config().unwrap().tx.as_ref().unwrap();
+        assert_eq!((tx.ch0.unwrap().gain_db, tx.ch1.unwrap().gain_db), (0.0, 0.0));
+        // the next apply sets the gains again, and only them
+        let mut steps = Vec::new();
+        d.apply_with(&example, |c, _, _| steps.push(*c)).unwrap();
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert!(steps.iter().all(|c| matches!(c, Change::Gain { direction: Dir::Tx, .. })));
+        d.quiesce().unwrap();
+        d.spi().ctrl().rule = |reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) };
+        let mut other = example.clone();
+        other.rx.as_mut().unwrap().lo_hz = 915e6;
+        assert!(d.apply(&other).is_err());
+        d.quiesce().unwrap();
+        drop(d);
+        // attenuation 359 = 0x167 on both channels, then the reset held
+        let ops = f.ops();
+        assert_eq!((spi_writes(&ops, 0x073).last(), spi_writes(&ops, 0x074).last()), (Some(&0x67), Some(&0x01)));
+        assert_eq!((spi_writes(&ops, 0x075).last(), spi_writes(&ops, 0x076).last()), (Some(&0x67), Some(&0x01)));
+        assert_eq!(f.packets.last().unwrap(), &[Op::Write { addr: regs::RADIO, data: 0 }]);
+        assert_eq!(f.radio, 0);
     }
 
     #[test]
@@ -817,5 +1125,39 @@ mod tests {
         assert_eq!((f.regs[0x002] & 0xC0, f.regs[0x003] & 0xC0), (0x40, 0x40));
         // attenuation 4 x (89.75 - 10) = 319 = 0x13F: 0x073 low byte, 0x074 bit 8
         assert_eq!((f.regs[0x109], f.regs[0x073], f.regs[0x074], f.regs[0x014]), (30, 0x3F, 0x01, 0x21));
+    }
+
+    /// H3: a command packet whose result never came may or may not have run;
+    /// it is never sent again, and nothing it left behind (a poll timeout
+    /// of the packet before it, read values) is reported by a later call.
+    #[test]
+    fn a_killed_command_is_not_resent() {
+        struct Killed { fpga: Fpga, kill_next: bool, killed: Vec<Vec<Op>> }
+        impl Exec for Killed {
+            fn exec(&mut self, ops: &[Op]) -> usb::Result<Vec<Reply>> {
+                if std::mem::take(&mut self.kill_next) {
+                    self.killed.push(ops.to_vec());
+                    return Err(usb::Error::Timeout(7, std::time::Duration::from_secs(1)));
+                }
+                self.fpga.exec(ops)
+            }
+        }
+        let fpga = Fpga::new(|reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) });
+        let mut b = Spi::new(Killed { fpga, kill_next: false, killed: Vec::new() });
+        // a full packet whose lock poll times out, run when the next write is queued
+        b.poll(0x247, 0x02, 0x02, 0).unwrap();
+        for _ in 0..124 {
+            b.write(0x3F4, 1).unwrap();
+        }
+        b.write(0x3F5, 2).unwrap();
+        b.ctrl().kill_next = true;
+        let e = b.flush().unwrap_err();
+        assert!(e.to_string().contains("0x3f5"), "the error names the lost operation: {e}");
+        // the next call runs only its own operations and reports only them
+        assert_eq!(b.read([0x3F4]).unwrap(), [1]);
+        let k = b.into_ctrl();
+        assert_eq!(k.killed, [vec![Op::Spi { device: 0, word: ad9361::spi_write(0x3F5, 2) }]]);
+        assert_eq!(k.fpga.packets.len(), 2);
+        assert_eq!(k.fpga.packets[1], [Op::Spi { device: 0, word: ad9361::spi_read(0x3F4) }], "nothing resent");
     }
 }

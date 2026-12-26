@@ -13,18 +13,33 @@
 //                         [3] sample path out of reset: streams and bursts
 //                         can run (b210.v, x_rst low)
 //   0x005 sample_rate r   sample strobes in the last 1 ms of the bus clock,
-//                         i.e. the sample rate in kS/s (a time set makes the
-//                         next window wrong; it is right again 1 ms later)
+//                         i.e. the sample rate in kS/s, counted from a
+//                         strobe counter that is never reset or set (a
+//                         time set or a sample-path reset does not disturb
+//                         it)
 //   0x010 time_lo     r   time now [31:0]; reading it latches time_hi
 //   0x011 time_hi     r   time [63:32] as of the last time_lo read
 //   0x012 time_set_lo rw  \ the time to set
 //   0x013 time_set_hi rw  /
 //   0x014 time_ctrl   w   1: set the time now     r: [0] a set is pending
+//                         A set is taken only while none is pending and the
+//                         sample path is out of reset (sample_ready); it
+//                         copies 0x012/0x013 into time_set, the value that
+//                         crosses, and toggles time_req, in one edge. So
+//                         time_set changes only together with a time_req
+//                         toggle: it is stable while time_req != time_ack,
+//                         whatever the host writes to 0x012/0x013 meanwhile.
+//                         A sample-path reset cancels a pending set (the
+//                         sample side's reset acknowledges it without
+//                         applying it); pending reads 0 while the sample
+//                         path is in reset.
 //   0x020 rx_ctrl     rw  w: [0] start, [1] stop (strobes); [3] timed start,
 //                         [7:4] format (1 sc16, 2 sc12), [9:8] channels
 //                         r: [9:8], [7:4] and [3] as written, [0] = a stream
-//                         runs. An invalid format (not 1 or 2) or channel
-//                         mask 0 makes start do nothing.
+//                         runs, [2] = the last start was refused. An invalid
+//                         format (not 1 or 2), channel mask 0, or sc16 with
+//                         two channels in 1R1T (over the framer's word rate)
+//                         makes start do nothing but set [2].
 //   0x021 rx_count    rw  sample times in the stream, 0 = until stopped
 //   0x022 rx_at_lo    rw  \ start time (with rx_ctrl[3])
 //   0x023 rx_at_hi    rw  /
@@ -70,7 +85,7 @@ module regs #(
   input  wire         locked, sample_running, delay_ready, sample_ready,
   // time
   input  wire [63:0]  now,
-  output reg  [63:0]  time_set = 0,
+  output reg  [63:0]  time_set = 0,      // changes only with a time_req toggle
   output reg          time_req = 0,      // toggles: set the time
   input  wire         time_ack,          // equals time_req when done
   // rx stream
@@ -83,6 +98,7 @@ module regs #(
   output reg  [63:0]  rx_at = 0,
   output reg  [12:0]  rx_spp = 4096,
   input  wire         rx_running,
+  input  wire         rx_refused,
   // counters
   input  wire [191:0] counts,            // event code k in bits 32 k - 1 : 32 (k - 1)
   input  wire [31:0]  rx_cdc_lost, cmd_dropped,
@@ -99,6 +115,9 @@ module regs #(
 );
   localparam [15:0] PROTOCOL_VERSION = 1;
   reg [31:0] scratch = 0, time_hi = 0;
+  reg [63:0] time_set_w = 0;             // 0x012 / 0x013, the host's copy
+  // the set handshake: idle (time_req == time_ack) and a sample path to set
+  wire       set_idle = time_req == time_ack && sample_ready;
   reg [17:0] rx_hwm = 0;
   reg [16:0] tx_hwm = 0;
 
@@ -109,16 +128,16 @@ module regs #(
       // every writable register starts at its safe value: no stream, no
       // time set, radio in reset
       rx_timed <= 0; rx_format <= 1; rx_channels <= 1; rx_count <= 0; rx_at <= 0;
-      rx_spp <= 4096; rx_source <= 0; resetb <= 0; two <= 0; bands <= 0; time_set <= 0;
+      rx_spp <= 4096; rx_source <= 0; resetb <= 0; two <= 0; bands <= 0; time_set_w <= 0; time_set <= 0;
       time_req <= 0; rx_hwm <= 0; tx_hwm <= 0;
     end else begin
       if (rx_used > rx_hwm) rx_hwm <= rx_used;
       if (tx_used > tx_hwm) tx_hwm <= tx_used;
       if (reg_we) case (reg_addr)
         16'h003: scratch <= reg_wdata;
-        16'h012: time_set[31:0] <= reg_wdata;
-        16'h013: time_set[63:32] <= reg_wdata;
-        16'h014: if (reg_wdata[0] && time_req == time_ack) time_req <= !time_req;
+        16'h012: time_set_w[31:0] <= reg_wdata;
+        16'h013: time_set_w[63:32] <= reg_wdata;
+        16'h014: if (reg_wdata[0] && set_idle) begin time_set <= time_set_w; time_req <= !time_req; end
         16'h020: begin
           rx_start <= reg_wdata[0]; rx_stop <= reg_wdata[1]; rx_timed <= reg_wdata[3];
           rx_format <= reg_wdata[7:4]; rx_channels <= reg_wdata[9:8];
@@ -144,10 +163,10 @@ module regs #(
         16'h005: reg_rdata <= {15'd0, sample_ksps};
         16'h010: begin reg_rdata <= now[31:0]; time_hi <= now[63:32]; end
         16'h011: reg_rdata <= time_hi;
-        16'h012: reg_rdata <= time_set[31:0];
-        16'h013: reg_rdata <= time_set[63:32];
-        16'h014: reg_rdata <= {31'd0, time_req != time_ack};
-        16'h020: reg_rdata <= {22'd0, rx_channels, rx_format, rx_timed, 2'd0, rx_running};
+        16'h012: reg_rdata <= time_set_w[31:0];
+        16'h013: reg_rdata <= time_set_w[63:32];
+        16'h014: reg_rdata <= {31'd0, time_req != time_ack && sample_ready};
+        16'h020: reg_rdata <= {22'd0, rx_channels, rx_format, rx_timed, rx_refused, 1'b0, rx_running};
         16'h021: reg_rdata <= rx_count;
         16'h022: reg_rdata <= rx_at[31:0];
         16'h023: reg_rdata <= rx_at[63:32];

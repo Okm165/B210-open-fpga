@@ -427,21 +427,42 @@ pub fn clipping_refuses(l: &Level) -> bool {
     l.clipped_fraction >= CLIP_REFUSE
 }
 
-/// What the clipping means, in two grades: material (refused when the values
-/// are an ADC's; the advice is the peak over the rails plus 3 dB of headroom)
-/// and isolated (reported, kept). Both state the longest run: one sample is a
-/// transient, a run is the edge of a burst.
-///
-/// The note never says the ADC saturated: it describes the codes, and only an
-/// ADC input can be lowered by a gain (a digital test source - the pattern,
-/// the host tone - reaches the rails by construction, so the advice reads as
-/// the rule it is, not as a diagnosis).
-pub fn clipping_note(l: &Level) -> Option<String> {
+/// Where a capture's values come from, which decides what advice applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The AD9361's ADC: a gain moves the level.
+    Adc,
+    /// A digital source (the FPGA's pattern, the host's tone looped back):
+    /// its codes are what they were made to be, the rails included, and no
+    /// gain applies to them.
+    Digital,
+}
+
+impl Origin {
+    /// The origin of a capture by its sidecar's source name: "radio" is the
+    /// ADC, "pattern" and "loopback" are digital.
+    pub fn of_source(source: &str) -> Origin {
+        if source == "radio" { Origin::Adc } else { Origin::Digital }
+    }
+}
+
+/// What the clipping means. For an ADC's values, two grades: material
+/// (refused; the advice is the peak over the rails plus 3 dB of headroom)
+/// and isolated (reported, kept), both with the longest run: one sample is
+/// a transient, a run is the edge of a burst. A digital source reaches the
+/// rails by construction (the pattern spans every code): the note says so,
+/// with no gain advice.
+pub fn clipping_note(l: &Level, origin: Origin) -> Option<String> {
     let run = if l.longest_clip == 1 { "1 sample time".to_string() } else { format!("{} sample times", l.longest_clip) };
+    if origin == Origin::Digital {
+        return (l.clipped_fraction > 0.0).then(|| format!("AT THE RAILS: {:.4}% of I/Q values sit at the code \
+            limits, as a digital source's do by construction (longest run {run}); no gain applies to them, and \
+            the spectral numbers include them.", 100.0 * l.clipped_fraction));
+    }
     if l.clipped_fraction >= CLIP_REFUSE {
         Some(format!("CLIPPING: {:.4}% of I/Q values sit at the code limits, so every spectral number is \
             distorted; the longest clipped run is {run}. Lower the rx gain by at least {:.0} dB (crest factor \
-            + 3 dB headroom) when the values are an ADC's.",
+            + 3 dB headroom).",
             100.0 * l.clipped_fraction, (l.peak_dbfs + l.crest_db + 3.0).max(3.0)))
     } else if l.clipped_fraction > 0.0 {
         Some(format!("CLIPPING, isolated: {:.1e} of I/Q values sit at the code limits, below the {:.0e} at which \
@@ -452,13 +473,14 @@ pub fn clipping_note(l: &Level) -> Option<String> {
     }
 }
 
-/// What the numbers say, most serious first, each with its cause and fix.
-pub fn findings(r: &Report) -> Vec<String> {
+/// What the numbers say, most serious first, each with its cause and fix;
+/// gain advice only for an ADC's values (`origin`).
+pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
     let mut out = Vec::new();
     let l = &r.level;
-    if let Some(note) = clipping_note(l) {
+    if let Some(note) = clipping_note(l, origin) {
         out.push(note);
-    } else if l.peak_dbfs < -40.0 {
+    } else if origin == Origin::Adc && l.peak_dbfs < -40.0 {
         out.push(format!("LOW LEVEL: the peak is {:.1} dBFS, {:.0} dB of the converter's range unused; \
             raise the rx gain (aim for a peak near {:.0} dBFS).", l.peak_dbfs, -l.peak_dbfs, -l.crest_db.max(3.0) - 3.0));
     }
@@ -599,10 +621,10 @@ mod tests {
         assert!((r.level.dc_i - 30.0).abs() < 0.2 && (r.level.dc_q + 40.0).abs() < 0.2);
         // |dc| = 50 codes: 20 log10(50 / 2048) = -32.2 dBFS
         assert!((r.level.dc_dbfs + 32.25).abs() < 0.1, "{}", r.level.dc_dbfs);
-        assert!(findings(&r).iter().any(|f| f.starts_with("DC OFFSET")));
+        assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("DC OFFSET")));
         // negative control: no offset, no finding
         let r0 = analyze(&signal(1 << 16, 0.05, 800.0, 1.0, 0.0, (0.0, 0.0), 2.0), 1e6, 4096).unwrap();
-        assert!(!findings(&r0).iter().any(|f| f.starts_with("DC OFFSET")));
+        assert!(!findings(&r0, Origin::Adc).iter().any(|f| f.starts_with("DC OFFSET")));
     }
 
     #[test]
@@ -621,7 +643,7 @@ mod tests {
         let m = t.mirror_dbc.expect("the tone is far from DC: a measurable mirror");
         assert!((m + want).abs() < 0.5, "mirror {m} dBc, want {}", -want);
         assert!(r.spurs.first().is_some_and(|s| s.kind == SpurKind::Mirror));
-        assert!(findings(&r).iter().any(|f| f.starts_with("I/Q IMBALANCE")));
+        assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("I/Q IMBALANCE")));
     }
 
     fn raw_file(name: &str, s: &[i16]) -> std::path::PathBuf {
@@ -662,14 +684,14 @@ mod tests {
         assert!(!clipping_refuses(&level(0.0)));
         assert!(!clipping_refuses(&level(limit / 2.0)));
         assert!(clipping_refuses(&level(limit)));
-        assert!(clipping_note(&level(0.0)).is_none());
+        assert!(clipping_note(&level(0.0), Origin::Adc).is_none());
         // isolated: reported, kept, and with no gain advice that a single
         // rail code cannot support
-        let sparse = clipping_note(&level(limit / 10.0)).unwrap();
+        let sparse = clipping_note(&level(limit / 10.0), Origin::Adc).unwrap();
         assert!(sparse.contains("isolated") && !sparse.contains("Lower the rx gain"), "{sparse}");
         assert!(sparse.contains("longest run 1 sample time"), "{sparse}");
         // material: the saturated-capture text, with the headroom advice
-        assert!(clipping_note(&level(0.01)).unwrap().contains("Lower the rx gain"));
+        assert!(clipping_note(&level(0.01), Origin::Adc).unwrap().contains("Lower the rx gain"));
     }
 
     #[test]
@@ -678,18 +700,18 @@ mod tests {
         for k in 10..15 { s[2 * k] = 2047; } // five consecutive
         let r = analyze(&s, 1e6, 64).unwrap();
         assert_eq!(r.level.longest_clip, 5);
-        assert!(clipping_note(&r.level).unwrap().contains("longest clipped run is 5 sample times"));
+        assert!(clipping_note(&r.level, Origin::Adc).unwrap().contains("longest clipped run is 5 sample times"));
         // one value at the other rail: a run of one sample time
         s[2 * 10..2 * 15].fill(0);
         s[2 * 50] = -2048;
         let r = analyze(&s, 1e6, 64).unwrap();
         assert_eq!(r.level.longest_clip, 1);
-        assert!(clipping_note(&r.level).unwrap().contains("longest clipped run is 1 sample time"));
+        assert!(clipping_note(&r.level, Origin::Adc).unwrap().contains("longest clipped run is 1 sample time"));
         // negative control: nothing at a rail, no note
         s[2 * 50] = 0;
         let r = analyze(&s, 1e6, 64).unwrap();
         assert_eq!(r.level.longest_clip, 0);
-        assert!(clipping_note(&r.level).is_none());
+        assert!(clipping_note(&r.level, Origin::Adc).is_none());
     }
 
     #[test]
@@ -698,7 +720,7 @@ mod tests {
         let s = signal(1 << 15, 0.03, 512.0, 1.0, 0.0, (0.0, 0.0), 0.032);
         let r = analyze(&s, 1e6, 4096).unwrap();
         assert_eq!(r.level.clipped_fraction, 0.0);
-        assert!(clipping_note(&r.level).is_none());
+        assert!(clipping_note(&r.level, Origin::Adc).is_none());
     }
 
     #[test]
@@ -707,10 +729,10 @@ mod tests {
         let s = signal(1 << 16, 0.03, 4096.0, 1.0, 0.0, (0.0, 0.0), 0.0);
         let r = analyze(&s, 1e6, 4096).unwrap();
         assert!(r.level.clipped_fraction > 0.1);
-        let f = findings(&r);
+        let f = findings(&r, Origin::Adc);
         assert!(f[0].starts_with("CLIPPING"), "{f:?}");
         // capture refuses a clipped stream through the same note
-        let note = clipping_note(&r.level).expect("clipped: a note");
+        let note = clipping_note(&r.level, Origin::Adc).expect("clipped: a note");
         assert_eq!(note, f[0]);
         assert!(note.contains(&format!("{:.4}%", 100.0 * r.level.clipped_fraction)), "{note}");
         assert!(r.tone.as_ref().unwrap().sfdr_dbc < 40.0);
@@ -725,7 +747,7 @@ mod tests {
         }).collect();
         let r = analyze(&s, 30.72e6, 4096).unwrap();
         assert!(!r.balance.circular && r.balance.rho < -0.99);
-        let f = findings(&r);
+        let f = findings(&r, Origin::Adc);
         assert!(f.iter().any(|x| x.starts_with("REAL-VALUED")) && !f.iter().any(|x| x.starts_with("I/Q IMBALANCE")));
     }
 
@@ -735,12 +757,12 @@ mod tests {
         let mut s = signal(1 << 16, 0.03, 0.0, 1.0, 0.0, (0.0, 0.0), 100.0);
         let r = analyze(&s, 1e6, 4096).unwrap();
         assert!(r.level.crest_db < 20.0, "noise crest {}", r.level.crest_db);
-        assert!(!findings(&r).iter().any(|f| f.starts_with("IMPULSIVE")));
+        assert!(!findings(&r, Origin::Adc).iter().any(|f| f.starts_with("IMPULSIVE")));
         // four samples at +2000 codes raise the peak, not the rms
         for k in 0..4 { s[2 * (1000 + k)] = 2000; }
         let r = analyze(&s, 1e6, 4096).unwrap();
         assert!(r.level.crest_db > 20.0, "burst crest {}", r.level.crest_db);
-        assert!(findings(&r).iter().any(|f| f.starts_with("IMPULSIVE")), "{:?}", findings(&r));
+        assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("IMPULSIVE")), "{:?}", findings(&r, Origin::Adc));
     }
 
     #[test]
@@ -772,7 +794,7 @@ mod tests {
         let r = analyze(&s, 1e6, n).unwrap();
         let t = r.tone.as_ref().unwrap();
         assert!(t.mirror_dbc.is_none(), "mirror {:?} from DC leakage", t.mirror_dbc);
-        let f = findings(&r);
+        let f = findings(&r, Origin::Adc);
         assert!(!f.iter().any(|x| x.starts_with("MIRROR")), "{f:#?}");
         assert!(!r.spurs.iter().any(|s| s.kind == SpurKind::Mirror), "{:?}", r.spurs);
         // just outside the reach: 2 x LOBE = 16 bins from DC, the mirror is
@@ -801,7 +823,7 @@ mod tests {
         let t = r.tone.as_ref().unwrap();
         assert!(t.share < 0.9, "share {}", t.share);
         assert!(t.enob.is_finite() && t.enob < 13.0, "enob {}", t.enob);
-        assert!(findings(&r).iter().any(|f| f.starts_with("SEVERAL COMPONENTS")));
+        assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("SEVERAL COMPONENTS")));
         // negative control: a clean tone is one component
         let r1 = analyze(&signal(1 << 16, 0.1, 1500.0, 1.0, 0.0, (0.0, 0.0), 1.0), 1e6, 4096).unwrap();
         assert!(r1.tone.unwrap().share > 0.99);
@@ -816,5 +838,22 @@ mod tests {
         let want = dsp::dbfs(2e4 / 1e6);
         assert!((r.floor_dbfs_hz - want).abs() < 0.5, "floor {} want {want}", r.floor_dbfs_hz);
         assert!((r.level.crest_db - 12.0).abs() < 3.0, "gaussian crest {}", r.level.crest_db);
+    }
+
+    /// A digital source (the FPGA pattern: I0 = t spans every code, the
+    /// rails included) reaches the code limits by construction: no gain
+    /// advice for it.
+    #[test]
+    fn a_digital_source_gets_no_gain_advice() {
+        let x: Vec<i16> = (0..65_536u64).flat_map(|t| [0, 1].map(|k| crate::regs::rx_source::pattern(t, k))).collect();
+        let r = analyze(&x, 30.72e6, 4096).unwrap();
+        assert!(r.level.clipped_fraction > 0.0);
+        let f = findings(&r, Origin::Digital);
+        assert!(f.iter().all(|n| !n.contains("rx gain")), "{f:?}");
+        assert!(f[0].starts_with("AT THE RAILS"), "{f:?}");
+        // negative control: the same values as an ADC's get the advice
+        assert!(findings(&r, Origin::Adc)[0].contains("Lower the rx gain"));
+        assert_eq!((Origin::of_source("radio"), Origin::of_source("pattern"), Origin::of_source("loopback")),
+                   (Origin::Adc, Origin::Digital, Origin::Digital));
     }
 }

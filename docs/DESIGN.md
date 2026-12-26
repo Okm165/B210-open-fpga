@@ -45,9 +45,16 @@ way in.
   packet) per visit, round robin over the four threads.
 - **rx_framer**: sample times into rx packets, both channels
   sample-interleaved; drops a packet that does not fit the ring, counts it,
-  flags the next; stream start (now or timed), count, stop.
+  flags the next; stream start (now or timed), count, stop. Refuses a
+  start it could not keep up with (sc16, two channels, 1R1T: 122.9 M
+  words/s against one word per bus cycle). When the sample path is lost
+  it abandons the packet in progress (the ring's write pointer goes back)
+  and closes the stream with an OVERFLOW END_OF_BURST: no sample time the
+  radio did not deliver reaches the host.
 - **tx_deframer**: tx packets into sample times (the inverse of
-  rx_framer); checks every header, the sequence within a burst.
+  rx_framer); checks every header, the sequence within a burst. A
+  sample-path reset ends its burst too, so nothing of a burst plays after
+  the clock comes back.
 - **sample_domain**: everything on the sample clock: the 64-bit time
   counter, the rx source (radio, pattern, tx loopback), tx bursts played at
   their time or at once; 0 to the DAC when idle and in an underflow gap.
@@ -76,8 +83,26 @@ DS182 >= 52 ns). The sample clock is the AD9361's own DATA_CLK (61.44 MHz
 in both modes: 2 x 30.72 or 1 x 61.44 MS/s), taken through one BUFG; the
 sample domain runs on it, one sample every period (1R1T) or every other
 period (2R2T, the strobe). The bus clock counts DATA_CLK edges to see it
-alive and measures the rate; the sample domain is held in reset until
-DATA_CLK runs.
+alive; the rate register differences a strobe counter that nothing resets
+or sets (not the time, which jumps at a set). The sample domain is held in
+reset until DATA_CLK runs. A time set is a handshake: 0x014 copies the
+value at the write it accepts, accepts none while one is pending or the
+sample path is in reset, and a sample-path reset cancels a pending one.
+
+Clock-domain crossings are checked on the synthesised netlist, not by
+reading the RTL: `scripts/cdc_lint.py` (run by `scripts/build.sh` after
+synthesis) follows every flop whose clock differs from its source's and
+accepts it only as an entry of `fpga/crossings.txt`: a two-flop
+synchroniser fed by one register (nothing combinational, no SRL), a reset
+pin, or a bundle whose sources are all named (held stable by a
+handshake). An unlisted crossing or a stale entry fails the build.
+
+Formal proofs (`scripts/formal.sh`, SymbiYosys; fpga/formal): gray_sync's
+latency for every input, cdc_fifo's order, bound and data under every
+clock ratio (multiclock), packet_fifo's "no word lost, none withdrawn" for
+any writer that keeps its contract, at four depth/MAX ratios. They need
+`sby` and a solver, which the synthesis image does not carry (the script's
+header says how to add them).
 
 Sources:
 
@@ -111,12 +136,14 @@ fpga/
 ```text
 src/
   lib.rs          the crate
+  board.rs        the board's life as types: Board (the link checked), Radio (the AD9361 up), Rx and Tx, each closing what it opened
   proto.rs        PROTOCOL.md: headers, S(L) and the packet splitter, sc12/sc16 packing, operations, results, events, the bus limit
-  usb.rs          the FX3's boot and vendor requests (firmware, FPGA load, GPIF reset), the four endpoints, commands one at a time (result and events from EP8), drain, real-time priority
+  usb.rs          the FX3's boot and vendor requests (firmware, FPGA load, GPIF reset), the transport (nusb, or the tests' fake), the link check (SuperSpeed), the four endpoints, commands one at a time (result and events from EP8), drain, real-time priority
   regs.rs         register addresses and fields (PROTOCOL.md 6), typed reads (time, counters, health)
-  stream.rs       the rx loop, the checker of every packet, tx bursts
+  stream.rs       the rx stream from START to END_OF_BURST, the checker of every packet, tx bursts closed on any error, SIGINT
   config.rs       the TOML schema, its limits, and the ordered operations from one state to another
-  device.rs       the AD9361 on the board: its Bus over the FPGA's operations, the RESETB bring-up, a configuration applied
+  device.rs       the AD9361 on the board: its Bus over the FPGA's operations (a failed command never resent), the RESETB bring-up, a configuration applied, down after any error, the transmitter muted
+  fake.rs         tests only: the FX3 and the FPGA as a model (registers, rx_ctrl, the AD9361's registers and PLL locks) with faults injected
   ad9361/         the AD9361 driver over a Bus of SPI, WAIT, POLL, and the chip's limits (mod.rs), UHD's tables (tables.rs), a recording Bus for tests (mock.rs)
   dsp.rs          spectra: window, scaling, Welch averaging, dBFS; the coherent test tone
   capture.rs      one channel of I/Q on disk (i16 interleaved), per-channel files, the sidecar
@@ -132,6 +159,55 @@ examples/rf_tone.rs      the duplex client: a tone through the RF TX port, measu
 examples/amateur/        receive windows: the 2 m band, the ISS on 2 m and 70 cm
 examples/cellular/       receive windows: mobile-network downlinks band by band, and their decoding
 ```
+
+### Lifecycle
+
+The board's states are values (`board.rs`); each exists only once the
+hardware has confirmed it, and each closes what it opened when dropped,
+on the way out of an error or a panic as on success.
+
+```text
+  Board::open        USB 3 checked: SuperSpeed and 1024-byte packets, else
+                     refused before anything is sent (a USB 2 port gives
+                     512-byte packets, and the protocol's sizes do not hold)
+    .bring_up()  ->  Radio: RESETB, product id, init (every calibration)
+      .apply(cfg)    only the differences; recorded once the chip answered
+      drop           the transmitter muted (tx attenuation at maximum)
+    .rx()            Rx, from a Board (the CLI: b210-radio configured the
+                     chip in another process) or from a Radio
+      .stream()  ->  RxStream: one command sets source, packet size, count,
+                     reads the counters and the time, writes START
+        .run()       confirmed by the first packet (START_OF_BURST, sequence
+                     0, not before the START's time); STOP when the consumer
+                     or SIGINT asks; read to the END_OF_BURST
+        drop         STOP if not sent, the endpoint read out (bounded),
+                     every transfer collected: the next stream starts idle
+    .split()         Rx and Tx; Tx::send closes a broken or cut-short burst
+                     with a header-only END_OF_BURST
+```
+
+- What the driver remembers (the requested LO, rate, ADC clock: the skips
+  that avoid rewriting the same value) is recorded only after the chip
+  confirmed it; any error forgets it. A PLL that did not lock is tuned
+  again by the next request for the same frequency, never reported as set.
+- Any AD9361 error leaves the radio down: the next `apply` starts from the
+  RESETB pulse, not from a state half written.
+- A command packet with no result may or may not have run: it is never
+  sent again, and the error names the operations lost.
+- A stream left running by a process that died is stopped and read to its
+  END_OF_BURST before the next START and before any AD9361 reset; its
+  packets, and a stopped stream's leftovers, are counted as stale, not as
+  data. Before a reset this is not optional: a reset ends the stream, but
+  a stream whose ring nobody read has no room for its END_OF_BURST (the
+  ring keeps one whole packet's room), and the FPGA holds the sample path
+  in reset until the stream has closed: the rate reads 0 and nothing
+  streams.
+- Ctrl-C (SIGINT) sets one flag that the stream checks between packets: it
+  ends the stream through the same STOP as its time running out, and the
+  capture's files are closed whole. The handler stays installed: one
+  Ctrl-C can arrive twice (`timeout -s INT` signals the process and its
+  group; a user presses twice), and only the third ends the process at
+  once.
 
 ## Code standard (Rust and Verilog alike)
 
@@ -177,7 +253,7 @@ Each entry is a property the code relies on and the measurement behind it.
   neither running nor runnable: the host's, and no queue depth bounds them
  .
 - nusb's event thread, which delivers every completion, inherits its
-  opener's scheduling, so `Usb::open` opens from a real-time thread. In
+  opener's scheduling, so `usb::open` opens from a real-time thread. In
   captures it made no measurable difference (26 of 30 whole without, 23
   of 30 with); it stays because the stream's real-time threads wait on it.
 
@@ -249,7 +325,7 @@ Each entry is a property the code relies on and the measurement behind it.
   into the sidecar and exits 1; `b210-plot` marks such a file SPLICE.
 - A capture is `seconds x rate` sample times counted from its first
   packet, not a stretch of wall time: the stream's start (the endpoint
-  flush alone waits up to 100 ms) otherwise shortens the record. 0.1 s at
+  flush alone waited up to 100 ms) otherwise shortens the record. 0.1 s at
   61.44 MS/s kept 16,368 of 6,144,000 sample times by the clock, and
   keeps exactly 6,144,000 now.
 - The rate in the sidecar is the median of 7 one-millisecond windows

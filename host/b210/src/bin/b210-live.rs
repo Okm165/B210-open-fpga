@@ -9,7 +9,7 @@
 //!
 //! The configuration file is the radio's whole state; the flags and keys are
 //! the view. The keys also change the LO, the rx gain, the filter and the rate,
-//! through the same `Device::apply` (only the difference is written); leaving
+//! through the same `Radio::apply` (only the difference is written); leaving
 //! prints the configuration they made. A `[tx]` section is ignored: a viewer never transmits.
 //!
 //! Every sample time is analysed. The rx thread only checks packets and cuts
@@ -34,12 +34,12 @@
 use anyhow::{Context, Result, bail};
 use b210::ad9361::{MAX_LO, MAX_RX_BANDWIDTH, MAX_RX_GAIN, MIN_LO, MIN_RX_BANDWIDTH};
 use b210::config::{Config, RxChannel};
-use b210::device::Device;
+use b210::board::Board;
 use b210::dsp;
 use b210::proto::Format;
 use b210::regs::{self, rx_source};
 use b210::stream::{self, Check, Shape};
-use b210::usb::{self, Ctrl, Usb};
+use b210::usb;
 use clap::Parser;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -280,7 +280,10 @@ fn main() -> Result<()> {
         bail!("not a terminal: give --seconds, and one picture of the whole run is printed");
     }
 
-    let mut usb = Usb::open(cli.depth_ms)?;
+    let board = Board::open(cli.depth_ms)?;
+    for w in board.warnings() {
+        eprintln!("b210: warning: {w}");
+    }
     let start = cfg.clone();
     let center = cli.center_hz.unwrap_or(start.rx.as_ref().map_or(0.0, |r| r.lo_hz));
     let mut first = View { id: 1, cfg, channel: cli.channel, center, span, finer: 0, fft: 0 };
@@ -306,7 +309,7 @@ fn main() -> Result<()> {
         }
         drop(receive);
         let ui = tty.then(|| scope.spawn(|| show(&cli, &view, &shared)));
-        let done = radio(&cli, &mut usb, &view, &shared, send, spare);
+        let done = radio(&cli, board, &view, &shared, send, spare);
         shared.quit.store(true, Relaxed);
         if let Some(ui) = ui {
             ui.join().expect("the screen thread")?;
@@ -355,33 +358,40 @@ struct Done {
 
 /// Stream until `quit` or the time is up, stopping only to apply a changed
 /// configuration.
-fn radio(cli: &Cli, usb: &mut Usb, view: &Mutex<View>, shared: &Shared, send: SyncSender<Block>, spare: Receiver<Vec<i16>>) -> Result<Done> {
-    let Usb { ctrl, rx, depth, .. } = usb;
-    let mut dev = Device::bring_up(ctrl).map_err(|(e, _)| e)?;
-    usb::set_realtime_priority();
+fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: SyncSender<Block>, spare: Receiver<Vec<i16>>) -> Result<Done> {
+    let mut radio = board.bring_up().map_err(|(e, _)| e)?;
+    if let Err(e) = usb::set_realtime_priority() {
+        eprintln!("b210: warning: {e}");
+    }
+    // Ctrl-C without a terminal (on one it is the key `q`'s byte): the same
+    // end as the time running out
+    let interrupted = stream::sigint();
     let (mut moved, mut seconds, mut bad_headers) = ([0u32; regs::COUNTER_NAMES.len()], 0.0, 0);
-    // one clock for the whole run: rx_stream's own seconds leave out its flush
+    // one clock for the whole run: a stream's own seconds leave out its start and end
     let begin = Instant::now();
-    let ended = || shared.quit.load(Relaxed) || cli.seconds > 0.0 && begin.elapsed().as_secs_f64() >= cli.seconds;
+    let ended = || shared.quit.load(Relaxed) || interrupted.load(Relaxed)
+        || cli.seconds > 0.0 && begin.elapsed().as_secs_f64() >= cli.seconds;
     while !ended() {
         shared.retune.store(false, Relaxed);
         let cfg = view.lock().expect("the view").cfg.clone();
-        dev.apply(&cfg)?;
-        let ctrl: &mut Ctrl = dev.ad.bus().ctrl();
-        regs::settled_rate(ctrl, cfg.rate_hz)?;
+        radio.apply(&cfg)?;
+        let mut rx = radio.rx();
+        regs::settled_rate(&mut rx, cfg.rate_hz)?;
         // a valid config's rx channels (checked above: there is an [rx])
-        let shape = Shape { format: Format::Sc12, channels: cfg.chains().rx };
+        let shape = Shape::new(Format::Sc12, cfg.chains().rx).expect("checked above: there is an [rx]");
         let channels = shape.count();
         shape.check_bus(cfg.rate_hz)?;
-        // around each stream, never across an apply: while the AD9361 relocks,
-        // its clock moves rx_cdc_lost with no stream running (measured)
-        let before = regs::setup(ctrl, rx_source::RADIO)?;
+        // the counters around each stream (read as it starts), never across
+        // an apply: while the AD9361 relocks, its clock moves rx_cdc_lost
+        // with no stream running (measured)
+        let run = rx.stream(shape, rx_source::RADIO)?.stop_on(interrupted);
+        let before = run.before();
 
         let mut check = Check::default();
         check.check_values = false; // the radio has no closed form to compare against
         let (streamed, lost) = (shared.streamed.load(Relaxed), shared.lost.load(Relaxed));
         let mut block: Option<Block> = None;
-        let run = stream::rx_stream(rx, ctrl, shape, *depth, &mut check, &|_| [0; 4], |packet, c| {
+        let run = run.run(&mut check, &|_| [0; 4], |packet, c| {
             if lost + c.lost != shared.lost.load(Relaxed) || packet.is_none() {
                 block = None; // the samples before a gap do not join those after
             }
@@ -414,7 +424,7 @@ fn radio(cli: &Cli, usb: &mut Usb, view: &Mutex<View>, shared: &Shared, send: Sy
         });
         seconds += run?;
         bad_headers += check.bad_headers;
-        let after = regs::counters(ctrl)?;
+        let after = regs::counters(&mut rx)?;
         for (k, m) in moved.iter_mut().enumerate() { *m += after[k].wrapping_sub(before[k]); }
     }
     let mut counters = String::new();

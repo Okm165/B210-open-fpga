@@ -219,6 +219,9 @@ fn main() -> Result<()> {
         println!("{note}");
     }
     let g = Geometry { width: a.width, height: a.height, lo, hi, top: a.top_db, bottom: a.top_db - a.range_db };
+    // the advice the findings give follows the values' source (an ADC's, or
+    // a digital one's); a file without a sidecar is taken as the radio's
+    let origin = meta.as_ref().map_or(quality::Origin::Adc, |m| quality::Origin::of_source(&m.source));
     // the report alone needs no samples in memory: it streams the interval
     if let [View::Report] = a.views.as_slice()
         && a.png.is_none()
@@ -226,14 +229,14 @@ fn main() -> Result<()> {
         println!();
         let r = quality::analyze_file_range(&cli.file, rate, n, i0, i1 - i0)?
             .context("too short to analyse")?;
-        return report_of(&r);
+        return report_of(&r, origin);
     }
     // every other view needs its interval; read only that, not the channel
     let x = capture::read_range(&cli.file, i0, i1 - i0).with_context(|| cli.file.display().to_string())?;
     for v in &a.views {
         println!();
         match v {
-            View::Report => report(&x, rate, n)?,
+            View::Report => report(&x, rate, n, origin)?,
             View::Spectrum => spectrum(&x, rate, n, &g)?,
             View::Waterfall => waterfall(&x, rate, n, &g),
             View::Time => time(&x[..2 * ((a.span * rate) as usize).clamp(16, i1 - i0)], rate, &g),
@@ -271,9 +274,9 @@ fn mhz(f: f64) -> String { format!("{:+.4} MHz", f / 1e6) }
 
 // -- report --------------------------------------------------------------------------------
 
-fn report(x: &[i16], rate: f64, n: usize) -> Result<()> {
+fn report(x: &[i16], rate: f64, n: usize, origin: quality::Origin) -> Result<()> {
     let r = quality::analyze(x, rate, n).context("too short to analyse")?;
-    report_of(&r)
+    report_of(&r, origin)
 }
 
 /// The clipped fraction as a percentage that never rounds a real value to
@@ -285,7 +288,7 @@ fn clipped_pct(fraction: f64) -> String {
 }
 
 /// Print a `Report`; the report view and the streamed file path share it.
-fn report_of(r: &quality::Report) -> Result<()> {
+fn report_of(r: &quality::Report, origin: quality::Origin) -> Result<()> {
     let l = &r.level;
     let b = &r.balance;
     println!("REPORT  ({} sample times, {}-point spectrum)", r.frames, r.fft);
@@ -318,7 +321,7 @@ fn report_of(r: &quality::Report) -> Result<()> {
         println!("  spur      none above the floor + {:.0} dB", quality::SPUR_DB);
     }
     println!("FINDINGS");
-    for (k, f) in quality::findings(r).iter().enumerate() {
+    for (k, f) in quality::findings(r, origin).iter().enumerate() {
         println!("  {}. {f}", k + 1);
     }
     Ok(())

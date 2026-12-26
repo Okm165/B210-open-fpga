@@ -5,11 +5,15 @@
 //! and the stream's audit. It makes the same calls as the `b210` binary,
 //! in the order the hardware requires:
 //!
-//!   Usb::open            one handle for the interface
-//!   Device::bring_up     RESETB pulse, product id, every AD9361 calibration
-//!   Device::apply        only the differences from the chip's state
-//!   regs::setup          rx source = the radio, counters cleared
-//!   stream::rx_stream    transfers, packet checks, the callback
+//!   Board::open          the interface, its link checked (USB 3)
+//!   Board::bring_up      RESETB pulse, product id, every AD9361 calibration
+//!   Radio::apply         only the differences from the chip's state
+//!   Rx::stream           rx source = the radio, transfers queued, START
+//!   RxStream::run        packet checks, the callback; STOP at the end
+//!
+//! Every value closes what it opened when dropped, on every path: the
+//! stream stops the FPGA's rx and reads its endpoint empty, the radio
+//! mutes its transmitter. Ctrl-C ends the stream as its time does.
 //!
 //! Run it from `host/` (the first argument is a config, the second the
 //! seconds to stream):
@@ -22,12 +26,12 @@
 //! overflow flags; `clean()` is the gate.
 
 use anyhow::{bail, Context, Result};
+use b210::board::Board;
 use b210::config::Config;
-use b210::device::Device;
 use b210::proto::Format;
 use b210::regs::{self, rx_source};
 use b210::stream::{self, Check, Shape};
-use b210::usb::{Usb, DEPTH_MS_DEFAULT};
+use b210::usb::DEPTH_MS_DEFAULT;
 use std::time::Instant;
 
 fn main() -> Result<()> {
@@ -40,19 +44,22 @@ fn main() -> Result<()> {
     let text = std::fs::read_to_string(&config).with_context(|| config.clone())?;
     let cfg = Config::parse(&text).with_context(|| config)?;
 
-    let mut usb = Usb::open(DEPTH_MS_DEFAULT)?;
-    let mut dev = Device::bring_up(&mut usb.ctrl).map_err(|(e, _)| e)?;
-    dev.apply(&cfg)?;
-
     // the stream's shape: sc12, the channels the applied direction enables
-    // (one channel is channel 0), then the same checks every command makes
-    let s = Shape { format: Format::Sc12, channels: cfg.chains().rx };
-    if s.channels.is_empty() {
+    // (one channel is channel 0); none is no stream
+    let Some(s) = Shape::new(Format::Sc12, cfg.chains().rx) else {
         bail!("the configuration has no [rx] section");
+    };
+    let board = Board::open(DEPTH_MS_DEFAULT)?;
+    for w in board.warnings() {
+        eprintln!("b210: warning: {w}");
     }
-    let rate = regs::settled_rate(&mut usb.ctrl, cfg.rate_hz)?;
+    let mut radio = board.bring_up().map_err(|(e, _)| e)?;
+    radio.apply(&cfg)?;
+
+    // the same checks every command makes
+    let mut rx = radio.rx();
+    let rate = regs::settled_rate(&mut rx, cfg.rate_hz)?;
     s.check_bus(rate)?;
-    regs::setup(&mut usb.ctrl, rx_source::RADIO)?;
     println!("{:.3} MS/s, {} channel(s), {seconds} s", rate / 1e6, s.count());
 
     let nv = 2 * s.count();
@@ -63,8 +70,8 @@ fn main() -> Result<()> {
     check.check_values = false; // the radio has no closed form to compare against
     let begin = Instant::now();
     let expect = |_t: u64| [0i16; 4];
-    let streamed = stream::rx_stream(
-        &mut usb.rx, &mut usb.ctrl, s, usb.depth, &mut check, &expect,
+    let streamed = rx.stream(s, rx_source::RADIO)?.stop_on(stream::sigint()).run(
+        &mut check, &expect,
         |packet, _| {
             if let Some((_, v)) = packet {
                 for frame in v.chunks(nv) {

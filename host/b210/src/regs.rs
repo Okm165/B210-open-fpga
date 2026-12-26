@@ -118,20 +118,44 @@ pub mod rx_source {
 
 // -- typed reads ------------------------------------------------------------------
 
-use crate::usb::{Ctrl, Error, Result};
+use crate::usb::{Ctrl, Error, Result, Transport};
+
+/// Register reads in one command packet each call: what the typed reads
+/// below need. `usb::Ctrl` has them, and `board::Rx`, the stream side of a
+/// board, which may read the FPGA's registers but writes only its own.
+pub trait Registers {
+    /// Registers in one command packet, so they describe the same moment.
+    fn read_all(&mut self, addrs: &[u16]) -> Result<Vec<u32>>;
+
+    fn read(&mut self, addr: u16) -> Result<u32> {
+        Ok(self.read_all(&[addr])?[0])
+    }
+}
+
+impl<T: Transport> Registers for Ctrl<T> {
+    fn read_all(&mut self, addrs: &[u16]) -> Result<Vec<u32>> {
+        Ctrl::read_all(self, addrs)
+    }
+
+    fn read(&mut self, addr: u16) -> Result<u32> {
+        Ctrl::read(self, addr)
+    }
+}
 
 /// The event counters by code 1 .. 6 (index code - 1), then rx_cdc_lost.
 pub type Counters = [u32; 7];
+/// The counters' addresses, in `Counters` order.
+pub const COUNTER_ADDRS: [u16; 7] = [EVENTS, EVENTS + 1, EVENTS + 2, EVENTS + 3, EVENTS + 4, EVENTS + 5, RX_CDC_LOST];
 pub const COUNTER_NAMES: [&str; 7] = ["OVERFLOW", "UNDERFLOW", "LATE", "SEQ_ERROR", "BURST_ACK", "BAD_PACKET", "rx_cdc_lost"];
 
 /// The time now (reading time_lo latches time_hi: both in one command).
-pub fn now(ctrl: &mut Ctrl) -> Result<u64> {
+pub fn now(ctrl: &mut impl Registers) -> Result<u64> {
     let r = ctrl.read_all(&[TIME_LO, TIME_HI])?;
     Ok(r[0] as u64 | (r[1] as u64) << 32)
 }
 
-pub fn counters(ctrl: &mut Ctrl) -> Result<Counters> {
-    let r = ctrl.read_all(&[EVENTS, EVENTS + 1, EVENTS + 2, EVENTS + 3, EVENTS + 4, EVENTS + 5, RX_CDC_LOST])?;
+pub fn counters(ctrl: &mut impl Registers) -> Result<Counters> {
+    let r = ctrl.read_all(&COUNTER_ADDRS)?;
     Ok(std::array::from_fn(|i| r[i]))
 }
 
@@ -145,7 +169,7 @@ const RATE_WINDOWS: usize = 7;
 /// a capture's sidecar) and far off while the AD9361 relocks
 /// (`settled_rate`); the median is exact for a rate of whole kS/s. A stopped
 /// sample clock is an error: the AD9361 must be running before any stream.
-pub fn sample_rate(ctrl: &mut Ctrl) -> Result<f64> {
+pub fn sample_rate(ctrl: &mut impl Registers) -> Result<f64> {
     let mut ksps = [0u32; RATE_WINDOWS];
     for (i, k) in ksps.iter_mut().enumerate() {
         if i > 0 {
@@ -167,26 +191,26 @@ fn median<const N: usize>(mut v: [u32; N]) -> u32 {
 /// `sample_rate` once it agrees with the configured `want`, Hz: for a stream
 /// right after an apply. The register counts one 1 ms window, and one that the
 /// AD9361's relocking falls into reads wrong (measured: 114.689 and 49.152
-/// MS/s just after a 61.44 MS/s apply). Agreement is within 2 counts (1 kS/s
-/// each) and 100 ppm for the two crystals; 100 readings, 2 ms apart, bound it.
-pub fn settled_rate(ctrl: &mut Ctrl, want: f64) -> Result<f64> {
+/// MS/s just after a 61.44 MS/s apply), or 0 while the sample path restarts.
+/// Agreement is within 2 counts (1 kS/s each) and 100 ppm for the two
+/// crystals; 100 readings, 2 ms apart, bound it. A clock that reads 0 for
+/// the whole bound is no clock (`Error::NoSampleClock`); any other rate, a
+/// wrong one (`Error::Rate`).
+pub fn settled_rate(ctrl: &mut impl Registers, want: f64) -> Result<f64> {
     let mut got = 0.0;
     for _ in 0..100 {
-        got = sample_rate(ctrl)?;
+        got = match sample_rate(ctrl) {
+            Ok(rate) => rate,
+            // not yet running: unsettled, like a wrong window
+            Err(Error::NoSampleClock) => 0.0,
+            Err(e) => return Err(e),
+        };
         if (got - want).abs() <= 2e3 + 1e-4 * want {
             return Ok(got);
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    Err(Error::Rate { got, want })
-}
-
-/// Prepare a test stream: rx stopped, `source` (an `rx_source` value) on
-/// it; the counters before it.
-pub fn setup(ctrl: &mut Ctrl, source: u32) -> Result<Counters> {
-    ctrl.write(RX_CTRL, rx::STOP)?;
-    ctrl.write(RX_SOURCE, source)?;
-    counters(ctrl)
+    Err(if got == 0.0 { Error::NoSampleClock } else { Error::Rate { got, want } })
 }
 
 /// One reading of the board's health, every register in one command
@@ -205,7 +229,7 @@ pub struct Health {
     pub time: u64,
 }
 
-pub fn health(ctrl: &mut Ctrl) -> Result<Health> {
+pub fn health(ctrl: &mut impl Registers) -> Result<Health> {
     let r = ctrl.read_all(&[
         STATUS, RX_CTRL, SAMPLE_RATE, EVENTS, EVENTS + 1, EVENTS + 2, EVENTS + 3, EVENTS + 4, EVENTS + 5, RX_CDC_LOST,
         CMD_DROPPED, RX_USED, RX_HWM, TX_USED, TX_HWM, TIME_LO, TIME_HI,

@@ -6,15 +6,17 @@
 
 use anyhow::{Context, Result, bail};
 use b210::ad9361::{self, Bus, Test};
+use b210::board::{Board, Radio};
 use b210::config::Config;
-use b210::device::{self, Device, Exec, PollRecord, Spi};
-use b210::usb::{Usb, DEPTH_MS_DEFAULT};
-use b210::stream::{self, Check};
+use b210::device::{self, PollRecord, Spi};
+use b210::usb::DEPTH_MS_DEFAULT;
+use b210::stream::{self, Check, Shape};
 use b210::prbs::Checker;
 use b210::proto::Format;
-use b210::regs;
+use b210::regs::{self, rx_source};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -65,66 +67,72 @@ fn main() -> Result<()> {
     let args = Args::parse();
     // one handle: only the scan needs the data endpoints, and a second
     // open of the interface is refused by the kernel (EBUSY)
-    let mut usb = Usb::open(DEPTH_MS_DEFAULT)?;
-    let version = usb.ctrl.read(regs::VERSION)?;
+    let mut board = Board::open(DEPTH_MS_DEFAULT)?;
+    for w in board.warnings() {
+        eprintln!("b210: warning: {w}");
+    }
+    let version = board.ctrl().read(regs::VERSION)?;
     println!("FPGA protocol {} build {}", version >> 16, version & 0xFFFF);
     match args.cmd {
         Cmd::Id => {
             let t = Instant::now();
-            let id = device::reset(&mut usb.ctrl)?;
+            let id = device::reset(board.ctrl())?;
             println!("reset + read: {:.3} ms", ms(t));
             println!("AD9361 product id {PRODUCT:#05x} = {id:#04x} (product {:#04x}, revision {})", id & 0xF8, id & 7,
                      PRODUCT = device::PRODUCT_ID);
-            println!("radio register {:#05x} = {:#x}", regs::RADIO, usb.ctrl.read(regs::RADIO)?);
+            println!("radio register {:#05x} = {:#x}", regs::RADIO, board.ctrl().read(regs::RADIO)?);
             if id != device::PRODUCT_ID_VALUE {
                 bail!("expected {:#04x}", device::PRODUCT_ID_VALUE);
             }
         }
         Cmd::Peek { regs } => {
-            let mut spi = Spi::new(&mut usb.ctrl);
+            let mut spi = Spi::new(board.ctrl());
             for r in regs {
                 let reg = u16::from_str_radix(r.trim_start_matches("0x"), 16).with_context(|| format!("register {r}"))?;
                 println!("{reg:#05x} = {:#04x}", spi.read([reg])?[0]);
             }
         }
         Cmd::Reset => {
-            device::hold_reset(&mut usb.ctrl)?;
-            println!("radio register {:#05x} = {:#x}: AD9361 held in reset", regs::RADIO, usb.ctrl.read(regs::RADIO)?);
+            device::hold_reset(board.ctrl())?;
+            println!("radio register {:#05x} = {:#x}: AD9361 held in reset", regs::RADIO, board.ctrl().read(regs::RADIO)?);
         }
         Cmd::Apply { config, from } => {
             let new = load(&config)?;
             let old = from.as_deref().map(load).transpose()?;
-            apply(&mut usb.ctrl, old.as_ref(), &new)?;
+            apply(board, old.as_ref(), &new)?;
         }
         Cmd::Scan { config, seconds } => {
             let cfg = load(&config)?;
-            let depth = usb.depth;
-            let mut dev = apply(&mut usb.ctrl, None, &cfg)?;
-            dev.ad.set_test(Test::Prbs)?;
             // the port's mode follows the configuration's rx channels
             // a valid config has one channel (ch0) or two
-            let channels = cfg.chains().rx;
-            if channels.is_empty() {
+            let Some(s) = Shape::new(Format::Sc16, cfg.chains().rx) else {
                 bail!("scan needs a [rx] section with channels");
-            }
-            let s = stream::Shape { format: Format::Sc16, channels };
+            };
+            let mut radio = apply(board, None, &cfg)?;
+            radio.set_test(Test::Prbs)?;
+            // Ctrl-C ends the point being streamed and the scan
+            let interrupted = stream::sigint();
             let expect = |_t: u64| [0i16; 4];
             // one PRBS bit per 16-bit word per data line: I and Q of every
             // channel, so 2 x count words per sample time
             let bits = (seconds * cfg.rate_hz * (2 * s.count()) as f64).round() as u64;
             println!("scanning rx clock 0..15 x data 0..15, {seconds:.3} s each ({bits} PRBS bits a point); o = 0 errors");
             let mut pass = [[false; 16]; 16];
-            for clock in 0..16u8 {
+            'scan: for clock in 0..16u8 {
                 for data in 0..16u8 {
-                    dev.ad.set_delays(clock << 4 | data, ad9361::TX_DELAYS)?;
+                    radio.set_delays(clock << 4 | data, ad9361::TX_DELAYS)?;
                     let mut check = Check::default();
                     check.check_values = false;
                     check.prbs = Some(Checker::default());
                     let begin = Instant::now();
-                    let ctrl = &mut **dev.ad.bus().ctrl();
-                    stream::rx_stream(&mut usb.rx, ctrl, s, depth, &mut check, &expect,
-                                      |_, _| Ok(begin.elapsed().as_secs_f64() >= seconds))
+                    radio.rx().stream(s, rx_source::RADIO)
+                        .and_then(|run| run.stop_on(interrupted)
+                            .run(&mut check, &expect, |_, _| Ok(begin.elapsed().as_secs_f64() >= seconds)))
                         .with_context(|| format!("clock {clock}, data {data}"))?;
+                    if interrupted.load(Relaxed) {
+                        println!("interrupted (Ctrl-C) at clock {clock}, data {data}");
+                        break 'scan;
+                    }
                     pass[clock as usize][data as usize] =
                         check.prbs.as_ref().is_some_and(|p| p.ok());
                 }
@@ -133,8 +141,8 @@ fn main() -> Result<()> {
                 println!();
             }
             println!("     0123456789abcdef");
-            dev.ad.set_delays(ad9361::RX_DELAYS, ad9361::TX_DELAYS)?;
-            dev.ad.set_test(Test::None)?;
+            radio.set_delays(ad9361::RX_DELAYS, ad9361::TX_DELAYS)?;
+            radio.set_test(Test::None)?;
             let ok = pass.iter().flatten().filter(|p| **p).count();
             println!("{ok} of 256 points pass ({bits} bits each; a point at the window edge can pass or fail \
                       between runs); the chip's delays restored to {:#04x}", ad9361::RX_DELAYS);
@@ -147,8 +155,8 @@ fn main() -> Result<()> {
                 "prbs" => Test::Prbs,
                 _ => Test::Loopback,
             };
-            let mut dev = apply(&mut usb.ctrl, None, &load(&config)?)?;
-            dev.ad.set_test(test)?;
+            let mut radio = apply(board, None, &load(&config)?)?;
+            radio.set_test(test)?;
             println!("digital test mode {mode}: the AD9361 now drives its data port with it");
             println!("capture it with: b210 capture --source radio ...; any `apply` clears it");
         }
@@ -169,9 +177,10 @@ fn ms(t: Instant) -> f64 {
 /// ENSM state (0x017 bits 3:0), calibrations running (0x016).
 const STATUS_REGS: [u16; 5] = [0x05E, 0x247, 0x287, 0x017, 0x016];
 
-/// The chip as it is after an error, for diagnosis.
-fn print_status_after_error<E: Exec>(spi: &mut Spi<E>) {
-    if let Ok(v) = spi.read(STATUS_REGS) {
+/// The chip as it is after an error (its registers as read), for
+/// diagnosis.
+fn print_status_after_error<E>(read: std::result::Result<[u8; 5], E>) {
+    if let Ok(v) = read {
         println!("after the error: {}", status_line(v));
     }
 }
@@ -207,8 +216,8 @@ fn poll_name(p: &PollRecord) -> String {
     }
 }
 
-fn print_polls(polls: &mut Vec<PollRecord>) {
-    for p in polls.drain(..) {
+fn print_polls(polls: Vec<PollRecord>) {
+    for p in polls {
         println!(
             "    poll {:<20} {:#05x} & {:#04x} == {:#04x} within {:>5} ms: {} (read {:#04x})",
             poll_name(&p), p.reg, p.mask, p.want, p.ms, if p.ok { "ok" } else { "TIMEOUT" }, p.value
@@ -216,7 +225,9 @@ fn print_polls(polls: &mut Vec<PollRecord>) {
     }
 }
 
-fn apply<E: Exec>(ctrl: E, old: Option<&Config>, new: &Config) -> Result<Device<E>> {
+/// Bring the chip up and apply `old` (if given), then `new`, every step
+/// printed; the radio. Dropping it mutes the transmitter.
+fn apply(board: Board, old: Option<&Config>, new: &Config) -> Result<Radio> {
     let mut configs = Vec::new();
     if let Some(old) = old {
         configs.push(("from", old));
@@ -233,48 +244,47 @@ fn apply<E: Exec>(ctrl: E, old: Option<&Config>, new: &Config) -> Result<Device<
 
     println!("bring-up (RESETB pulse, product id, Ad9361::init):");
     let t = Instant::now();
-    let mut dev = match Device::bring_up(ctrl) {
-        Ok(dev) => dev,
-        Err((e, ctrl)) => {
-            print_status_after_error(&mut Spi::new(ctrl));
+    let mut radio = match board.bring_up() {
+        Ok(radio) => radio,
+        Err((e, mut board)) => {
+            print_status_after_error(Spi::new(board.ctrl()).read(STATUS_REGS));
             return Err(e.into());
         }
     };
     let elapsed = ms(t);
-    let stats = dev.ad.bus().stats;
-    print_polls(&mut dev.ad.bus().polls);
-    let status = dev.ad.bus().read(STATUS_REGS)?;
+    let stats = radio.stats();
+    print_polls(radio.take_polls());
+    let status = radio.read(STATUS_REGS)?;
     println!("  {elapsed:.1} ms, {} packets, {} operations; {}", stats.packets, stats.ops, status_line(status));
 
     for (name, c) in configs {
         println!("apply {name}:");
         let mut k = 0;
-        let mut last = dev.ad.bus().stats;
+        let mut last = radio.stats();
         let mut failed = None;
-        let r = dev.apply_with(c, |change, took, ad| {
+        let r = radio.apply_with(c, |change, took, probe| {
             k += 1;
-            let bus = ad.bus();
-            let s = bus.stats;
+            let s = probe.stats();
             println!("  {k:>2}. {change:?}: {:.1} ms, {} packets, {} operations", took.as_secs_f64() * 1e3,
                      s.packets - last.packets, s.ops - last.ops);
-            print_polls(&mut bus.polls);
-            match bus.read(STATUS_REGS) {
+            print_polls(probe.take_polls());
+            match probe.read(STATUS_REGS) {
                 Ok(v) => println!("      {}", status_line(v)),
                 Err(e) => failed = Some(e),
             }
-            last = bus.stats;
+            last = probe.stats();
         });
         if let Err(e) = r {
             println!("  {:>2}. failed: {e}", k + 1);
-            print_polls(&mut dev.ad.bus().polls);
-            print_status_after_error(dev.ad.bus());
+            print_polls(radio.take_polls());
+            print_status_after_error(radio.read(STATUS_REGS));
             return Err(e.into());
         }
         if let Some(e) = failed {
             return Err(e.into());
         }
     }
-    let polls_ok = dev.ad.bus().polls.iter().all(|p| p.ok);
+    let polls_ok = radio.take_polls().iter().all(|p| p.ok);
     println!("done: every poll {}", if polls_ok { "succeeded" } else { "did not succeed" });
-    Ok(dev)
+    Ok(radio)
 }

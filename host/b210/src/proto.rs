@@ -125,11 +125,10 @@ pub mod field {
             (w & self.mask()) >> self.lo
         }
 
-        /// `v` in the field's bits; `v` must fit its width (the header's
-        /// types guarantee it: nothing is truncated).
+        /// `v` in the field's bits; bits of `v` above the field's width are
+        /// not kept (the header's types never have any).
         pub const fn put(self, v: u32) -> u32 {
-            debug_assert!(v >> self.width == 0);
-            v << self.lo
+            (v << self.lo) & self.mask()
         }
     }
 
@@ -302,24 +301,50 @@ pub struct Header {
     pub time: u64,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// What was wrong with a packet, and what PROTOCOL.md expects instead.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// Fewer than `HEADER` bytes: how many.
+    #[error("{0} bytes, shorter than the {HEADER}-byte header")]
     Short(usize),
     /// Word 0 [31:28] is not `VERSION`.
+    #[error("header version {0} (word 0 bits 31:28), expected {VERSION}")]
     Version(u8),
     /// Word 0 [19:16] is no type code.
+    #[error("header type {0} (word 0 bits 19:16), expected 0 rx, 1 tx, 2 command, 3 result or 4 event")]
     Kind(u8),
     /// Word 0 [23:20] is no format code.
+    #[error("header format {0} (word 0 bits 23:20), expected 0 none, 1 sc16 or 2 sc12")]
     Format(u8),
     /// Word 0 [15:0] is outside `HEADER ..= DATA_BUFFER`, or (`packets`)
     /// its transfer does not fit the endpoint's buffer.
+    #[error("header length {0} (word 0 bits 15:0), expected {HEADER} ..= {DATA_BUFFER} bytes whose transfer fits the endpoint's buffer")]
     Length(u16),
     /// Word 0 [27:26], reserved, is not zero: its value.
+    #[error("reserved word 0 bits 27:26 = {0}, expected 0")]
     Reserved0(u8),
     /// Word 1 [31:20], reserved, is not zero: its value.
+    #[error("reserved word 1 bits 31:20 = {0:#x}, expected 0")]
     Reserved1(u16),
+    /// A command of more operations than one packet carries.
+    #[error("{0} operations in one command, expected at most {MAX_OPS}")]
     TooManyOps(usize),
+    /// Bytes that are not whole groups of the format (3 bytes per value
+    /// pair in sc12, 2 per value in sc16).
+    #[error("{bytes} bytes of {format} are not whole values, expected a multiple of {group}")]
+    PartialValues { bytes: usize, format: Format, group: usize },
+    /// A data packet's header without a format.
+    #[error("a data packet's header has no format, expected sc12 or sc16")]
+    NoFormat,
+    /// A data packet's header without a channel.
+    #[error("a data packet's header has no channel, expected one or two")]
+    NoChannels,
+    /// Values that are not whole sample times.
+    #[error("{values} values are not whole sample times of {per_time} values (I/Q per channel)")]
+    PartialTime { values: usize, per_time: usize },
+    /// Values that do not fit one data buffer.
+    #[error("a packet of {bytes} bytes, expected at most {DATA_BUFFER} (one data buffer)")]
+    TooLong { bytes: usize },
 }
 
 impl Header {
@@ -436,9 +461,9 @@ pub fn sext12(x: u16) -> i16 {
 }
 
 /// sc12: value v occupies bits [12 v, 12 v + 12) of the little-endian
-/// byte stream, low bit first; two values make three bytes.
-pub fn pack_sc12(values: &[i16], out: &mut [u8]) {
-    assert!(values.len().is_multiple_of(2) && out.len() >= values.len() / 2 * 3);
+/// byte stream, low bit first; two values make three bytes. Whole pairs
+/// while both sides last (`tx_packet` sizes them).
+fn pack_sc12(values: &[i16], out: &mut [u8]) {
     for (pair, b) in values.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<3>().0) {
         let (a, c) = (pair[0] as u16 & 0xFFF, pair[1] as u16 & 0xFFF);
         b[0] = a as u8;
@@ -447,9 +472,9 @@ pub fn pack_sc12(values: &[i16], out: &mut [u8]) {
     }
 }
 
-/// Inverse of `pack_sc12`; each 12-bit field is sign-extended.
-pub fn unpack_sc12(bytes: &[u8], out: &mut [i16]) {
-    assert!(bytes.len().is_multiple_of(3) && out.len() >= bytes.len() / 3 * 2);
+/// Inverse of `pack_sc12`; each 12-bit field is sign-extended. Whole
+/// groups while both sides last (`unpack` sizes them).
+fn unpack_sc12(bytes: &[u8], out: &mut [i16]) {
     for (b, pair) in bytes.as_chunks::<3>().0.iter().zip(out.as_chunks_mut::<2>().0) {
         pair[0] = sext12(b[0] as u16 | (b[1] as u16 & 0xF) << 8);
         pair[1] = sext12((b[1] as u16) >> 4 | (b[2] as u16) << 4);
@@ -457,40 +482,56 @@ pub fn unpack_sc12(bytes: &[u8], out: &mut [i16]) {
 }
 
 /// sc16: each value the 16-bit word c << 4 (full scale 32768).
-pub fn pack_sc16(values: &[i16], out: &mut [u8]) {
-    assert!(out.len() >= 2 * values.len());
+fn pack_sc16(values: &[i16], out: &mut [u8]) {
     for (v, b) in values.iter().zip(out.as_chunks_mut::<2>().0) {
         b.copy_from_slice(&(v << 4).to_le_bytes());
     }
 }
 
 /// Inverse of `pack_sc16`: c = word >> 4 (arithmetic shift).
-pub fn unpack_sc16(bytes: &[u8], out: &mut [i16]) {
-    assert!(bytes.len().is_multiple_of(2) && out.len() >= bytes.len() / 2);
+fn unpack_sc16(bytes: &[u8], out: &mut [i16]) {
     for (b, v) in bytes.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
         *v = i16::from_le_bytes(*b) >> 4;
     }
 }
 
-/// Unpack `bytes` of `format` into `out` (`unpack_sc16` or `unpack_sc12`).
-pub fn unpack(format: Format, bytes: &[u8], out: &mut [i16]) {
+/// The values in `bytes` of `format` (sc16 or sc12, sign-extended codes),
+/// in `out`, which takes their number. Bytes that are not whole values are
+/// an error, and `out` is then left empty.
+pub fn unpack(format: Format, bytes: &[u8], out: &mut Vec<i16>) -> Result<(), Error> {
+    out.clear();
+    let group = match format {
+        Format::Sc16 => 2,
+        Format::Sc12 => 3,
+    };
+    if !bytes.len().is_multiple_of(group) {
+        return Err(Error::PartialValues { bytes: bytes.len(), format, group });
+    }
+    // sc16: one value per 2 bytes; sc12: two per 3
+    out.resize(bytes.len() / group * (group - 1), 0);
     match format {
         Format::Sc16 => unpack_sc16(bytes, out),
         Format::Sc12 => unpack_sc12(bytes, out),
     }
+    Ok(())
 }
 
 /// A data packet in `out`: the header `h` (its length and kind are set
-/// here: kind Tx; its format must be set, its channels not empty) and the
-/// values of whole sample times (I0 Q0, or I0 Q0 I1 Q1 per time), packed
-/// in `h.format`, zero-padded to the transfer size, which is returned.
-pub fn tx_packet(mut h: Header, values: &[i16], out: &mut [u8]) -> usize {
-    let format = h.format.expect("a data packet has a format");
+/// here: kind Tx) and the values of whole sample times (I0 Q0, or I0 Q0 I1
+/// Q1 per time), packed in `h.format`, zero-padded to the transfer size,
+/// which is returned. A header without a format or a channel, values that
+/// are not whole sample times or do not fit one buffer are errors.
+pub fn tx_packet(mut h: Header, values: &[i16], out: &mut [u8; DATA_BUFFER]) -> Result<usize, Error> {
+    let format = h.format.ok_or(Error::NoFormat)?;
     let per_time = 2 * h.channels.count();
-    assert!(per_time > 0 && values.len().is_multiple_of(per_time));
+    if per_time == 0 {
+        return Err(Error::NoChannels);
+    }
+    if !values.len().is_multiple_of(per_time) {
+        return Err(Error::PartialTime { values: values.len(), per_time });
+    }
     let length = HEADER + values.len() / 2 * format.bytes_per_time(1);
-    h.length = Length::new(length).expect("a tx packet fits one data buffer");
-    assert!(out.len() >= DATA_BUFFER);
+    h.length = Length::new(length).ok_or(Error::TooLong { bytes: length })?;
     h.kind = Kind::Tx;
     out[..HEADER].copy_from_slice(&h.encode());
     match format {
@@ -499,7 +540,7 @@ pub fn tx_packet(mut h: Header, values: &[i16], out: &mut [u8]) -> usize {
     }
     let size = transfer_size(length, DATA_BUFFER);
     out[length..size].fill(0);
-    size
+    Ok(size)
 }
 
 // -- commands, results, events --------------------------------------------------
@@ -548,7 +589,7 @@ pub fn command(sequence: u16, ops: &[Op]) -> Result<Vec<u8>, Error> {
     }
     let length = HEADER + 8 * ops.len();
     let header = Header {
-        length: Length::new(length).expect("MAX_OPS operations fit a control buffer"),
+        length: Length::new(length).ok_or(Error::TooManyOps(ops.len()))?,
         kind: Kind::Command,
         format: None,
         channels: Channels::NONE,
@@ -1033,20 +1074,20 @@ mod tests {
 
     #[test]
     fn tx_packet_full_and_short() {
-        let mut out = vec![0xAA; DATA_BUFFER];
+        let mut out = [0xAA; DATA_BUFFER];
         for (format, ch, times) in [(Format::Sc12, Channels::BOTH, 2728), (Format::Sc16, Channels::CH0, 4092),
                                     (Format::Sc16, Channels::BOTH, 128)] {
             let nv = 2 * ch.count() * times;
             let values: Vec<i16> = (0..nv).map(|i| ((i * 2654435761) >> 7) as i16 >> 4).collect();
             let h = Header { length: Length::MIN, kind: Kind::Rx, format: Some(format), channels: ch, sequence: 9,
                              flags: Flags::START_OF_BURST | Flags::HAS_TIME, time: 77 };
-            let size = tx_packet(h, &values, &mut out);
+            let size = tx_packet(h, &values, &mut out).unwrap();
             let d = Header::decode(&out).unwrap();
             assert_eq!((d.kind, d.format, d.channels, d.sequence, d.time), (Kind::Tx, Some(format), ch, 9, 77));
             assert_eq!(size, transfer_size(d.length.get(), DATA_BUFFER));
-            let mut back = vec![0; nv];
+            let mut back = Vec::new();
             let body = &out[HEADER..d.length.get()];
-            unpack(format, body, &mut back);
+            unpack(format, body, &mut back).unwrap();
             assert_eq!(back, values);
             assert!(out[d.length.get()..size].iter().all(|&b| b == 0));
         }
@@ -1165,5 +1206,30 @@ mod tests {
     fn lost_samples_from_time_gap() {
         assert_eq!(lost(1000, 2728, 3728), 0);
         assert_eq!(lost(1000, 2728, 3728 + 2728 * 3), 8184);
+    }
+
+    /// Caller input that cannot make a packet or values is an error that
+    /// says what was wrong, never a panic.
+    #[test]
+    fn bad_input_is_an_error_not_a_panic() {
+        let mut out = [0; DATA_BUFFER];
+        let h = Header { length: Length::MIN, kind: Kind::Tx, format: Some(Format::Sc12), channels: Channels::BOTH,
+                         sequence: 0, flags: Flags::empty(), time: 0 };
+        assert_eq!(tx_packet(Header { format: None, ..h }, &[0; 4], &mut out), Err(Error::NoFormat));
+        assert_eq!(tx_packet(Header { channels: Channels::NONE, ..h }, &[0; 4], &mut out), Err(Error::NoChannels));
+        assert_eq!(tx_packet(h, &[0; 6], &mut out), Err(Error::PartialTime { values: 6, per_time: 4 }));
+        let e = tx_packet(h, &[0; 4 * 2729], &mut out).unwrap_err();
+        assert_eq!(e, Error::TooLong { bytes: HEADER + 2729 * 6 });
+        assert!(e.to_string().contains("expected at most 16384"), "{e}");
+        let mut v = vec![1, 2, 3];
+        let e = unpack(Format::Sc12, &[0; 4], &mut v).unwrap_err();
+        assert_eq!(e.to_string(), "4 bytes of sc12 are not whole values, expected a multiple of 3");
+        assert!(v.is_empty());
+        assert!(unpack(Format::Sc16, &[0; 3], &mut v).is_err());
+        assert!(command(0, &[Op::Read { addr: 0 }; MAX_OPS + 1]).is_err());
+        // negative control: whole input packs and unpacks
+        assert!(tx_packet(h, &[0; 8], &mut out).is_ok());
+        unpack(Format::Sc12, &[0; 6], &mut v).unwrap();
+        assert_eq!(v, [0; 4]);
     }
 }

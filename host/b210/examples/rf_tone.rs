@@ -21,14 +21,14 @@
 //! the example config's 60 dB is 29.75 dB of attenuation, about -25 dBm.
 
 use anyhow::{bail, Context, Result};
+use b210::board::Board;
 use b210::config::Config;
-use b210::device::Device;
 use b210::dsp::TestTone;
 use b210::proto::{Channels, Format};
 use b210::quality;
 use b210::regs::{self, rx_source};
 use b210::stream::{self, Check, Shape};
-use b210::usb::{self, Usb, DEPTH_MS_DEFAULT};
+use b210::usb::{self, DEPTH_MS_DEFAULT};
 use std::time::{Duration, Instant};
 
 /// The complex amplitude of a tone at `f` in interleaved I/Q samples, in
@@ -89,44 +89,50 @@ fn main() -> Result<()> {
         _ => bail!("the config needs exactly one rx channel (ch0) and one tx channel (ch0)"),
     }
 
-    let mut usb = Usb::open(DEPTH_MS_DEFAULT)?;
-    let s = Shape { format: Format::Sc12, channels: Channels::CH0 };
+    let board = Board::open(DEPTH_MS_DEFAULT)?;
+    for w in board.warnings() {
+        eprintln!("b210: warning: {w}");
+    }
+    let mut radio = board.bring_up().map_err(|(e, _)| e)?;
+    let s = Shape::new(Format::Sc12, Channels::CH0).expect("one channel");
     println!("{:>6}  {:>10}  {:>9}  {:>7}   {:>9}  {:>9}", "rx dB", "+1MHz dBFS", "rms dBFS",
              "clipped", "peak dBFS", "peak MHz");
     let mut tone_db: Vec<(f64, f64)> = Vec::new();
-    for g in gains {
+    for (k, g) in gains.into_iter().enumerate() {
         let mut cfg = base.clone();
         if let Some(ch) = cfg.rx.as_mut().and_then(|r| r.ch0.as_mut()) { ch.gain_db = g; }
-        {
-            let mut dev = Device::bring_up(&mut usb.ctrl).map_err(|(e, _)| e)?;
-            dev.apply(&cfg)?;
+        // every gain from a fresh bring-up, as the first
+        if k > 0 {
+            radio.restart()?;
         }
-        let rate = regs::settled_rate(&mut usb.ctrl, cfg.rate_hz)?;
+        radio.apply(&cfg)?;
+        let (mut rx, mut tx) = radio.split();
+        let rate = regs::settled_rate(&mut rx, cfg.rate_hz)?;
         s.check_bus_full_duplex(rate)?;
-        regs::setup(&mut usb.ctrl, rx_source::RADIO)?;
-        let at = regs::now(&mut usb.ctrl)? + (LEAD * rate) as u64;
+        let at = regs::now(&mut rx)? + (LEAD * rate) as u64;
         let n = (BURST_S * rate) as u64;
-        let before = regs::counters(&mut usb.ctrl)?;
+        // before the burst: its counters (tx bursts, ends) are part of the run
+        let before = regs::counters(&mut rx)?;
         let tone = TestTone::new(TONE_HZ, rate, TONE_DBFS);
-        let Usb { ctrl, tx, rx, depth } = &mut usb;
-        let depth = *depth;
         let mut check = Check::default();
         check.check_values = false;
         let mut iq = Vec::with_capacity((CAPTURE_S * rate * 2.0) as usize);
         let begin = Instant::now();
         let (rx_result, tx_result) = std::thread::scope(|scope| {
             let sender = scope.spawn(move || {
-                usb::set_realtime_priority();
-                stream::send(tx, stream::burst(s, at, n, |i, k| tone.value(i, k)), depth,
-                             Duration::from_secs_f64(LEAD))
+                // said once, for the first gain: every thread gets the same answer
+                if let (Err(e), 0) = (usb::set_realtime_priority(), k) {
+                    eprintln!("b210: warning: {e}");
+                }
+                tx.send(stream::burst(s, at, n, |i, k| tone.value(i, k)), Duration::from_secs_f64(LEAD))
             });
             // the burst is scheduled LEAD ahead: wait until it is flowing, so
             // the whole capture holds the tone
             std::thread::sleep(Duration::from_secs_f64(LEAD + 0.15));
-            let r = stream::rx_stream(rx, ctrl, s, depth, &mut check, &|_t| [0i16; 4], |packet, _| {
+            let r = rx.stream(s, rx_source::RADIO).and_then(|run| run.run(&mut check, &|_t| [0i16; 4], |packet, _| {
                 if let Some((_, v)) = packet { iq.extend_from_slice(v.as_slice()); }
                 Ok(begin.elapsed().as_secs_f64() >= CAPTURE_S)
-            });
+            }));
             (r, sender.join().expect("tx thread"))
         });
         rx_result?;
@@ -138,7 +144,7 @@ fn main() -> Result<()> {
             b210::capture::write_meta(&path, &b210::capture::Meta { rate_hz: rate, channel: 0,
                 source: "radio".to_string(), lost: check.lost, start_unix_s: None })?;
         }
-        let after = regs::counters(ctrl)?;
+        let after = regs::counters(&mut rx)?;
         let moved: Vec<String> = b210::regs::COUNTER_NAMES.iter().zip(before.iter().zip(after.iter()))
             .filter(|(_, (a, b))| a != b).map(|(n, (a, b))| format!("{n} +{}", b.wrapping_sub(*a))).collect();
         if !moved.is_empty() { println!("  counters moved: {}", moved.join(", ")); }
