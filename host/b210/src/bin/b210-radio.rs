@@ -362,6 +362,10 @@ fn apply(board: Board, old: Option<&Config>, new: &Config, verbose: bool) -> Res
         if let Some(e) = failed {
             return Err(e.into());
         }
+        // never silent: the apply needed its one retry (Radio::apply_with)
+        if let Some(retry) = radio.tx_quadrature_retry() {
+            println!("note: {retry}");
+        }
     }
     polls_ok &= radio.take_polls().iter().all(|p| p.ok);
     // U66: reported, not fatal (a transmitting configuration's own

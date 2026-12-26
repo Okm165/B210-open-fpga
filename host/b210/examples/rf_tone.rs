@@ -125,6 +125,9 @@ fn main() -> Result<()> {
             radio.restart()?;
         }
         radio.apply(&cfg)?;
+        if let Some(retry) = radio.tx_quadrature_retry() {
+            println!("note: {retry}");
+        }
         // the rate reached, from the chip's registers (the FPGA's count is
         // whole kS/s): what the metadata records; the count checks the clock
         let rate = radio.configured_rate()?;

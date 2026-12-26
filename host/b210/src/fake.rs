@@ -209,6 +209,11 @@ pub(crate) struct Faults {
     /// lock (0x05E), a charge pump calibration that does not finish (0x244,
     /// 0x284).
     pub stuck: Vec<u16>,
+    /// Chip resets n (1-based: each RESETB low, `Model::resets`) after
+    /// which the TX quadrature calibration does not converge (0x0A7 and
+    /// 0x0A8 read 0) until the next: the board's occasional miss, which
+    /// the next fresh bring-up does not repeat.
+    pub quad_missed: Vec<usize>,
 }
 
 impl Default for Faults {
@@ -227,6 +232,7 @@ impl Default for Faults {
             id: map::ID_VALUE,
             version: (crate::regs::PROTOCOL_VERSION as u32) << 16 | 9,
             stuck: Vec::new(),
+            quad_missed: Vec::new(),
             ring: usize::MAX,
             first_packet_late: false,
             zero_rate_reads: 0,
@@ -262,6 +268,9 @@ pub(crate) struct Model {
     pub adf4001: Vec<u32>,
     /// RF synthesizer tunes so far (`Faults::locks`).
     pub tunes: usize,
+    /// Chip resets so far: writes of RADIO with RESETB low
+    /// (`Faults::quad_missed`).
+    pub resets: usize,
     /// rx packets made, and rx transfers completed (for the faults).
     pub rx_made: usize,
     pub rx_transfers: usize,
@@ -338,6 +347,7 @@ impl Model {
             tx: Vec::new(),
             adf4001: Vec::new(),
             tunes: 0,
+            resets: 0,
             rx_made: 0,
             rx_transfers: 0,
             tx_transfers: 0,
@@ -471,6 +481,7 @@ impl Model {
                     // RESETB held: the chip's registers to their reset values,
                     // the sample path lost: the stream told to stop
                     self.ad = AD_RESET;
+                    self.resets += 1;
                     self.unlocked = [false; 2];
                     self.x_rst = true;
                     // sample_domain srst: what has played is counted, the
@@ -640,7 +651,7 @@ impl Model {
             // a calibration's bit clears when it is done
             ad::CAL_CTRL => if stuck { written } else { 0 },
             ad::BBPLL | ad::RX_CP | ad::TX_CP => if stuck { 0 } else { 0x80 },
-            ad::TX1_QUAD | ad::TX2_QUAD => if stuck { 0 } else { 0x03 },
+            ad::TX1_QUAD | ad::TX2_QUAD => if stuck || self.faults.quad_missed.contains(&self.resets) { 0 } else { 0x03 },
             ad::RX_LOCK | ad::TX_LOCK => {
                 if stuck || self.unlocked[(reg == ad::TX_LOCK) as usize] { 0 } else { 0x02 }
             }

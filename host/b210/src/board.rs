@@ -212,7 +212,7 @@ impl<T: Transport> Board<T> {
         }
         let Board { ctrl, rx, tx, depth, warnings, .. } = self;
         match Device::bring_up(ctrl) {
-            Ok(dev) => Ok(Radio { dev, rx, tx, depth, closed: false }),
+            Ok(dev) => Ok(Radio { dev, rx, tx, depth, closed: false, tx_quad_retry: None }),
             Err((e, ctrl)) => Err((e, Box::new(Board { image: None, ctrl, rx, tx, depth, warnings }))),
         }
     }
@@ -228,6 +228,25 @@ pub struct Radio<T: Transport = Nusb> {
     depth: usize,
     /// `close` ran: Drop does not quiesce again.
     closed: bool,
+    /// The last apply's retry, if it needed one (`tx_quadrature_retry`).
+    tx_quad_retry: Option<TxQuadRetry>,
+}
+
+/// An apply whose TX quadrature calibration of the port in use missed at
+/// every RX NCO phase (`ad9361::Error::TxQuadCal`), and converged once the
+/// chip was reset and the configuration applied again: the port and the
+/// status of the miss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxQuadRetry {
+    pub port: char,
+    pub status: [u8; 2],
+}
+
+impl std::fmt::Display for TxQuadRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the TX quadrature calibration of TX port {} missed at every phase (0x0A7 = {:#04x}, 0x0A8 = {:#04x}; \
+                   bits 1:0 LO leakage, sideband); recalibrated after a reset: converged", self.port, self.status[0], self.status[1])
+    }
 }
 
 impl<T: Transport> Radio<T> {
@@ -240,12 +259,30 @@ impl<T: Transport> Radio<T> {
 
     /// `apply`, calling `after` with each change, its duration and a probe
     /// of the chip (its bus counts, polls and registers).
-    pub fn apply_with(&mut self, cfg: &Config, after: impl FnMut(&Change, Duration, &mut Probe<'_, Ctrl<T>>)) -> Result<(), device::Error> {
+    ///
+    /// A TX quadrature calibration of the port in use that misses at every
+    /// RX NCO phase (`ad9361::Error::TxQuadCal`) is retried once: the chip
+    /// reset through `restart` and the whole configuration applied again,
+    /// the retry recorded (`tx_quadrature_retry`) for the caller to report.
+    /// On the board such a miss came about 1 apply in 30, on the old host
+    /// too, and the next fresh bring-up converged; a second miss is the
+    /// error. `after` sees the second plan's changes after the first's.
+    pub fn apply_with(&mut self, cfg: &Config, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, Ctrl<T>>))
+        -> Result<(), device::Error> {
+        self.tx_quad_retry = None;
         if self.dev.is_down() {
             // the apply begins with the reset
             stream::stop_left_running(self.dev.ctrl(), &mut self.rx)?;
         }
-        self.dev.apply_with(cfg, after)
+        match self.dev.apply_with(cfg, &mut after) {
+            Err(device::Error::Ad9361(crate::ad9361::Error::TxQuadCal { port, status })) => {
+                self.restart()?;
+                self.dev.apply_with(cfg, &mut after)?;
+                self.tx_quad_retry = Some(TxQuadRetry { port, status });
+                Ok(())
+            }
+            r => r,
+        }
     }
 
     /// The configuration the chip holds, if known.
@@ -305,6 +342,12 @@ impl<T: Transport> Radio<T> {
     /// transmitting, to report (`ad9361::Ad9361::tx_quadrature_miss`).
     pub fn tx_quadrature_miss(&mut self) -> Option<crate::ad9361::TxQuadMiss> {
         self.dev.tx_quadrature_miss()
+    }
+
+    /// The last apply's TX quadrature calibration of the port in use, if
+    /// it missed and converged after a reset (`apply_with`), to report.
+    pub fn tx_quadrature_retry(&self) -> Option<TxQuadRetry> {
+        self.tx_quad_retry
     }
 
     /// The rx sample rate the AD9361 runs at, read back (`Board::configured_rate`).
@@ -1045,6 +1088,45 @@ mod tests {
         assert!(r.apply(&example).is_err());
         drop(r);
         assert_eq!(m(&h).radio, 0);
+    }
+
+    /// The TX quadrature calibration of the port in use missed at every
+    /// phase about 1 apply in 30 of config.toml on the board (the old host
+    /// too, unchecked, 2 in 30), and the next fresh bring-up converged.
+    /// Decided: one bounded retry, a reset through the one reset path
+    /// (`restart`) and the configuration applied again, recorded for the
+    /// apply's report; a second miss is the error.
+    #[test]
+    fn a_tx_calibration_miss_is_retried_once_after_a_reset() {
+        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        // the bring-up's reset is the first: its calibrations miss, the
+        // next reset's converge
+        let (mut r, h) = radio(Faults { quad_missed: vec![1], ..Faults::default() });
+        let n = m(&h).commands.len();
+        r.apply(&example).expect("converged after the reset");
+        assert_eq!(m(&h).resets, 2, "one reset more");
+        assert!(m(&h).commands[n..].iter().any(|c| c[0] == Op::Read { addr: regs::RX_CTRL }),
+                "the reset path first looks for a stream left running");
+        assert_eq!(r.config(), Some(&example));
+        let retry = r.tx_quadrature_retry().expect("the retry recorded");
+        assert_eq!((retry.port, retry.status), ('B', [0, 0]), "port B in use at 2.45 GHz");
+        assert!(retry.to_string().contains("missed at every phase") && retry.to_string().ends_with("recalibrated after a reset: converged"),
+                "{retry}");
+        // the next apply says only what happened in it
+        let mut other = example.clone();
+        other.rx.as_mut().unwrap().ch0.as_mut().unwrap().gain_db = 50.0;
+        r.apply(&other).unwrap();
+        assert_eq!(r.tx_quadrature_retry(), None);
+        // a second miss is the error, after one retry only
+        let (mut r, h) = radio(Faults { quad_missed: vec![1, 2, 3], ..Faults::default() });
+        let e = r.apply(&example).unwrap_err();
+        assert!(matches!(e, device::Error::Ad9361(crate::ad9361::Error::TxQuadCal { port: 'B', .. })), "{e}");
+        assert_eq!(m(&h).resets, 2, "one retry");
+        assert_eq!((r.config(), r.tx_quadrature_retry()), (None, None));
+        // negative control: a calibration that converges, no reset
+        let (mut r, h) = radio(Faults::default());
+        r.apply(&example).unwrap();
+        assert_eq!((m(&h).resets, r.tx_quadrature_retry()), (1, None));
     }
 
     /// U16: rf_tone sends one burst per gain, from a restart and an apply
