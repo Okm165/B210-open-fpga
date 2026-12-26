@@ -195,7 +195,7 @@ struct CaptureArgs {
     /// file name prefix: PREFIX_ch0.raw, PREFIX_ch1.raw (+ .toml sidecars)
     #[arg(long, default_value = "capture.raw")]
     out: std::path::PathBuf,
-    /// where the sample_times come from: radio (the AD9361, values not
+    /// where the sample times come from: radio (the AD9361, values not
     /// checked), loopback (the FPGA's tx path fed a host tone and returned on
     /// rx, every value checked) or pattern (the FPGA's f(t), every value
     /// checked)
@@ -203,7 +203,7 @@ struct CaptureArgs {
     source: Source,
     /// radio only: check every word's bit 0 against the AD9361's BIST
     /// pseudo-random sequence (`b210-radio test CONFIG prbs` first) instead
-    /// of keeping the sample_times unchecked
+    /// of keeping the sample times unchecked
     #[arg(long)]
     prbs: bool,
     /// tone frequency, Hz (channel 0 at +f, channel 1 at -f)
@@ -514,7 +514,7 @@ fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let packets = tx_result?;
     report_interrupted();
     report_rx(&check, seconds);
-    println!("tx: {n} sample_times in {packets} packets, burst at tick {at}");
+    println!("tx: {n} sample times in {packets} packets, burst at tick {at}");
     let covered = check.first.is_some_and(|f| f <= at) && check.next.is_some_and(|(t, _)| t >= end);
     if !covered {
         println!("  rx did not cover the whole burst");
@@ -526,7 +526,7 @@ fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     if !(counters_ok & check.clean() & covered) {
         bail!("loop-test FAILED");
     }
-    println!("loop-test PASSED: all {n} tx sample_times back on rx at exactly their ticks, zeros around them");
+    println!("loop-test PASSED: all {n} tx sample times back on rx at exactly their ticks, zeros around them");
     Ok(())
 }
 
@@ -536,7 +536,7 @@ fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
 /// sample clock running), the measured sample rate, both rings' fill now
 /// and at most since the last line (the marks are cleared after each read),
 /// and how much every counter rose. Every counter rising except BURST_ACK
-/// is trouble: OVERFLOW = rx sample_times dropped, UNDERFLOW = tx ran dry in a
+/// is trouble: OVERFLOW = rx sample times dropped, UNDERFLOW = tx ran dry in a
 /// burst, LATE = a burst came after its time, SEQ_ERR / BAD_PKT = broken tx
 /// packets, cdc_lost = a design error, cmd_drop = malformed commands.
 fn monitor(board: &mut Board, interval_ms: u64) -> Result<()> {
@@ -834,13 +834,13 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     // construction, so its rails are a fact to report, not a saturation to
     // refuse.
     let refused = reports.iter().filter(|(_, r)| origin == quality::Origin::Adc && quality::clipping_refuses(&r.level)).count();
-    if refused > 0 { bail!("capture: the ADC saturated on {refused} channel(s) - the sample_times are not the input (see above)"); }
+    if refused > 0 { bail!("capture: the ADC saturated on {refused} channel(s) - the sample times are not the input (see above)"); }
     println!("{}; analyse with: b210-plot {}", if check.prbs.is_some() {
         "every header and the BIST pseudo-random sequence checked"
     } else if check.check_values {
         "every sample time checked against what the source must carry"
     } else {
-        "every header and the timing checked; the sample_times are the radio's"
+        "every header and the timing checked; the sample times are the radio's"
     }, paths[0].display());
     Ok(())
 }
