@@ -30,7 +30,9 @@
 //   spectrum   two-sided power spectrum, -rate/2 .. +rate/2, dBFS per bin,
 //              peak hold per column so a narrow tone is never lost
 //   waterfall  the spectrum against time, one row per slice of the interval
-//   time       I and Q against time over --span seconds, per-column min..max
+//   time       I and Q against time over --span seconds (default: a cycle of
+//              the signal's highest frequency over 8 dot columns; a span
+//              too long for 2 says ALIASED), per-column min..max
 //   hist       distribution of the I and Q codes: clipping, DC, missing codes
 //   iq         I against Q (constellation): circle, ellipse, line or blob
 //
@@ -107,7 +109,8 @@ struct Settings {
     /// end of the analysed interval, s [default: end of file]
     #[arg(long)]
     t1: Option<f64>,
-    /// window of the time view, s, from --t0 [default: 100e-6]
+    /// window of the time view, s, from --t0 [default: a cycle of the
+    /// signal's highest frequency over 8 dot columns; 100e-6 for none]
     #[arg(long)]
     span: Option<f64>,
     /// plot width in character cells [default: 100]
@@ -153,7 +156,7 @@ struct Plot {
     range_db: f64,
     t0: f64,
     t1: Option<f64>,
-    span: f64,
+    span: Option<f64>,
     width: usize,
     height: usize,
     png: Option<PathBuf>,
@@ -170,13 +173,13 @@ impl Plot {
         let p = Plot {
             views, rate, fft: s.fft, lo: s.lo, hi: s.hi,
             top_db: s.top_db.unwrap_or(0.0), range_db: s.range_db.unwrap_or(110.0),
-            t0: s.t0.unwrap_or(0.0), t1: s.t1, span: s.span.unwrap_or(100e-6),
+            t0: s.t0.unwrap_or(0.0), t1: s.t1, span: s.span,
             width: s.width.unwrap_or(100), height: s.height.unwrap_or(14), png: s.png, sheet: s.sheet,
         };
         if p.sheet && p.png.is_none() { bail!("--sheet composes the image views: give --png PREFIX as well"); }
         // written positively, so a NaN anywhere fails the check
         let ok = p.rate.is_finite() && p.rate > 0.0 && p.width >= 20 && p.height >= 4 && p.range_db > 0.0
-            && p.t0 >= 0.0 && p.span > 0.0;
+            && p.t0 >= 0.0 && p.span.is_none_or(|s| s > 0.0);
         if !ok {
             bail!("rate > 0, width >= 20, height >= 4, range_db > 0, t0 >= 0, span > 0");
         }
@@ -234,13 +237,16 @@ fn main() -> Result<()> {
     }
     // every other view needs its interval; read only that, not the channel
     let x = capture::read_range(&cli.file, i0, i1 - i0).with_context(|| cli.file.display().to_string())?;
+    let top_hz = content_hz(&x, rate);
+    let shown = &x[..2 * ((time_span(a.span, top_hz, rate, 2 * a.width) * rate) as usize).clamp(16, i1 - i0)];
+    let note = time_note(shown.len() as f64 / 2.0 / rate, top_hz, rate, 2 * a.width);
     for v in &a.views {
         println!();
         match v {
             View::Report => report(&x, rate, n, origin)?,
             View::Spectrum => spectrum(&x, rate, n, &g)?,
             View::Waterfall => waterfall(&x, rate, n, &g),
-            View::Time => time(&x[..2 * ((a.span * rate) as usize).clamp(16, i1 - i0)], rate, &g),
+            View::Time => time(shown, rate, &g, note.as_deref()),
             View::Hist => hist(&x, &g),
             View::Iq => constellation(&x, &g),
             View::All => unreachable!("expanded in Plot::from"),
@@ -250,7 +256,7 @@ fn main() -> Result<()> {
         let views: Vec<View> = a.views.iter().filter(|v| **v != View::Report).copied().collect();
         anyhow::ensure!(!views.is_empty(), "--png writes the spectrum, waterfall, time, hist and iq views; --view report alone has no image");
         println!();
-        png_views(&x, rate, n, &g, &views, prefix, a.sheet)?;
+        png_views(&x, shown, rate, n, &g, &views, prefix, a.sheet)?;
     }
     Ok(())
 }
@@ -411,10 +417,55 @@ fn code_scale(x: &[i16]) -> f64 {
         .unwrap_or(FS)
 }
 
-fn time(x: &[i16], rate: f64, g: &Geometry) {
+/// The highest frequency holding the signal, |f| in Hz: 99% of the power
+/// outside the LO's own DC (the window's main lobe around bin 0) lies
+/// below it. None when there is no power there.
+fn content_hz(x: &[i16], rate: f64) -> Option<f64> {
+    let sp = dsp::welch(x, 4096, rate, 64)?;
+    let n = sp.n();
+    let mut bins: Vec<usize> = (0..n).filter(|k| k.abs_diff(n / 2) > dsp::LOBE).collect();
+    let total: f64 = bins.iter().map(|k| sp.power[*k]).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    bins.sort_by_key(|k| k.abs_diff(n / 2));
+    let mut sum = 0.0;
+    bins.into_iter().find(|k| { sum += sp.power[*k]; sum >= 0.99 * total }).map(|k| sp.freq(k).abs())
+}
+
+/// Dot columns a cycle of the content's highest frequency spans in the
+/// time view by default: a waveform, not its envelope.
+const DOTS_PER_CYCLE: f64 = 8.0;
+
+/// The time view's span, s: --span, else from the content, so a cycle of
+/// its highest frequency `top_hz` spans `DOTS_PER_CYCLE` of the `dot_cols`
+/// (at least 16 sample times); 100 us when there is no content.
+fn time_span(given: Option<f64>, top_hz: Option<f64>, rate: f64, dot_cols: usize) -> f64 {
+    given.unwrap_or_else(|| match top_hz {
+        Some(f) if f > 0.0 => (dot_cols as f64 / (DOTS_PER_CYCLE * f)).max(16.0 / rate),
+        _ => 100e-6,
+    })
+}
+
+/// The time view's note when `span` s over `dot_cols` gives a cycle of the
+/// content's highest frequency fewer than 2 dot columns: the per-column
+/// min..max then fills with the envelope (a solid block for a tone).
+fn time_note(span: f64, top_hz: Option<f64>, rate: f64, dot_cols: usize) -> Option<String> {
+    let f = top_hz.filter(|f| *f > 0.0)?;
+    let dots = dot_cols as f64 / (f * span);
+    (dots < 2.0).then(|| format!(
+        "ALIASED: the signal reaches {:.4} MHz, {:.1} cycles in each dot column: the trace is its envelope, not \
+         its waveform; --span {:.3e} draws a cycle over {DOTS_PER_CYCLE:.0} dot columns",
+        f / 1e6, 1.0 / dots, time_span(None, top_hz, rate, dot_cols)))
+}
+
+fn time(x: &[i16], rate: f64, g: &Geometry, note: Option<&str>) {
     let frames = x.len() / 2;
     let full = code_scale(x);
     println!("TIME  {:.3} us = {frames} sample times, scale +-{full:.0} codes (full scale +-2048)", frames as f64 / rate * 1e6);
+    if let Some(note) = note {
+        println!("  {note}");
+    }
     for (name, q) in [("I", 0usize), ("Q", 1)] {
         let mut cv = Canvas::new(g.width, g.height / 2 + 2);
         let cols = cv.dot_cols();
@@ -498,7 +549,8 @@ fn bin_range(sp: &dsp::Spectrum, lo: f64, hi: f64, c: u32, w: u32) -> (usize, us
 /// The image views as PNG files, PREFIX_view.png. Grayscale, 8-bit:
 /// brighter is more power (spectrum, waterfall) or more density (hist, iq);
 /// the time view draws I bright over Q dimmer.
-fn png_views(x: &[i16], rate: f64, n: usize, g: &Geometry, views: &[View], prefix: &std::path::Path,
+#[allow(clippy::too_many_arguments)]
+fn png_views(x: &[i16], shown: &[i16], rate: f64, n: usize, g: &Geometry, views: &[View], prefix: &std::path::Path,
              sheet: bool) -> Result<()> {
     let (w, h) = (g.width as u32 * 2 * PNG_SCALE, g.height as u32 * 4 * PNG_SCALE);
     let frames = x.len() / 2;
@@ -543,6 +595,8 @@ fn png_views(x: &[i16], rate: f64, n: usize, g: &Geometry, views: &[View], prefi
                 ("waterfall", im)
             }
             View::Time => {
+                // the time view's span, as the terminal's
+                let (x, frames) = (shown, shown.len() / 2);
                 let full = code_scale(x);
                 let mut im = png::Gray::new(w, h);
                 for c in 0..w {
@@ -760,6 +814,35 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U13: the time view over 100 us of a 1.92 MHz tone drew 192 cycles in
+    /// 200 dot columns, a solid block. Its span follows the content (a
+    /// cycle of the highest frequency over several dot columns); a span
+    /// given too long for that says the trace is aliased.
+    #[test]
+    fn the_time_view_draws_the_waveform_or_says_it_is_aliased() {
+        let rate = 30.72e6;
+        let dot_cols = 200;
+        let t = dsp::TestTone::new(1.92e6, rate, -6.0);
+        let x: Vec<i16> = (0..1u64 << 16).flat_map(|i| [t.value(i, 0), t.value(i, 1)]).collect();
+        let top = content_hz(&x, rate);
+        assert!(top.is_some_and(|f| (f - t.freq(rate).abs()).abs() < 2.0 * rate / 4096.0), "{top:?}");
+        let span = time_span(None, top, rate, dot_cols);
+        let cycles = t.freq(rate).abs() * span;
+        assert!(cycles >= 4.0 && cycles <= dot_cols as f64 / 4.0, "{cycles:.1} cycles in {dot_cols} dot columns");
+        assert!(time_note(span, top, rate, dot_cols).is_none());
+        let note = time_note(100e-6, top, rate, dot_cols);
+        assert!(note.as_deref().is_some_and(|n| n.contains("ALIASED")), "{note:?}");
+        // given, the span is kept
+        assert_eq!(time_span(Some(100e-6), top, rate, dot_cols), 100e-6);
+        // a slow tone: several cycles still, the span longer
+        let slow = dsp::TestTone::new(10e3, 1e6, -6.0);
+        let x: Vec<i16> = (0..1u64 << 16).flat_map(|i| [slow.value(i, 0), slow.value(i, 1)]).collect();
+        let cycles = slow.freq(1e6).abs() * time_span(None, content_hz(&x, 1e6), 1e6, dot_cols);
+        assert!(cycles >= 4.0 && cycles <= dot_cols as f64 / 4.0, "{cycles:.1}");
+        // nothing but zeros: no content, the old default
+        assert_eq!(content_hz(&vec![0; 1 << 14], rate), None);
+    }
 
     #[test]
     fn a_sheet_lays_the_views_out_two_per_row_in_order() {
