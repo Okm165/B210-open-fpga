@@ -323,11 +323,7 @@ fn main() -> Result<()> {
     if !tty {
         let mut picture = Picture::new(&cli);
         picture.add(&shared.sum.lock().expect("the sum"), &view, columns(size().0));
-        // the spectrum down to its axis: one mean has no waterfall
-        let text = picture.draw(&view, &shared, size(), false);
-        for line in text.lines().take(text.lines().position(|l| l.starts_with("  MHz")).map_or(0, |k| k + 1)) {
-            println!("{}", line.trim_end());
-        }
+        print!("{}", text_picture(&picture, &view, &shared, size().0));
     }
     let Done { seconds, counters } = done;
     let [streamed, lost, skipped] = [&shared.streamed, &shared.lost, &shared.skipped].map(|a| a.load(Relaxed));
@@ -603,7 +599,7 @@ fn show(cli: &Cli, view: &Mutex<View>, shared: &Shared) -> Result<()> {
         };
         let sum = std::mem::take(&mut *shared.sum.lock().expect("the sum"));
         picture.add(&sum, &now, columns);
-        let text = picture.draw(&now, shared, size, color);
+        let text = picture.draw(&now, shared, size, color, true);
         // ?2026: the terminal shows the frame whole; \x1b[K clears each line's rest
         let mut out = io::stdout().lock();
         write!(out, "\x1b[?2026h\x1b[H{}\x1b[J\x1b[?2026l", text.trim_end().replace('\n', "\x1b[K\r\n"))?;
@@ -685,13 +681,16 @@ impl Picture {
     }
 
     /// Header, spectrum, frequency axis, waterfall (newest on top), keys.
-    fn draw(&self, v: &View, shared: &Shared, (width, height): (usize, usize), color: bool) -> String {
+    /// `cut`: a terminal's, whose text lines are cut at its width (a wrapped
+    /// line would push the frame down); without one they are whole.
+    fn draw(&self, v: &View, shared: &Shared, (width, height): (usize, usize), color: bool, cut: bool) -> String {
+        let keep = if cut { width } else { usize::MAX };
         let columns = columns(width);
         let rx = v.cfg.rx.as_ref();
         let gain = v.clone().gain().map_or(0.0, |g| g.gain_db);
         let [streamed, lost, skipped] = [&shared.streamed, &shared.lost, &shared.skipped].map(|a| a.load(Relaxed));
         let mut s = String::new();
-        let mut line = |text: &str| { s.extend(text.chars().take(width)); s.push('\n'); };
+        let mut line = |text: &str| { s.extend(text.chars().take(keep)); s.push('\n'); };
         line(&format!(
             "{:.4} MHz   span {}   ch{} {gain:.0} dB   lost {lost}   {:.0}% analysed   {:.2} MS/s x{} 12 bit   filter {}",
             v.center / 1e6, hz(v.span), v.channel, 100.0 * (1.0 - skipped as f64 / streamed.max(1) as f64),
@@ -748,10 +747,22 @@ impl Picture {
             s.push_str(if color { "\x1b[0m\n" } else { "\n" });
         }
         let keys = if v.cfg.chains().rx_count() == 2 { "c channel  q quit" } else { "q quit" };
-        s.extend("←→ tune  ↑↓ gain  +- zoom  p peak  fF fft  [] filter  <> rate  ".chars().chain(keys.chars()).take(width));
+        s.extend("←→ tune  ↑↓ gain  +- zoom  p peak  fF fft  [] filter  <> rate  ".chars().chain(keys.chars()).take(keep));
         s.push('\n');
         s
     }
+}
+
+/// The picture without a terminal: the spectrum down to its axis (one mean
+/// has no waterfall), `width` wide.
+fn text_picture(p: &Picture, v: &View, shared: &Shared, width: usize) -> String {
+    let text = p.draw(v, shared, (width, 30), false, false);
+    let mut out = String::new();
+    for line in text.lines().take(text.lines().position(|l| l.starts_with("  MHz")).map_or(0, |k| k + 1)) {
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
 }
 
 /// `f` in the unit that keeps it short.
@@ -933,7 +944,18 @@ mod tests {
         for _ in 0..20 { p.add(&quiet, &v, 100); }
         assert!((p.hold[at] - (burst - HOLD)).abs() < 1e-6, "{} after {burst}", p.hold[at]);
         assert!(p.rows[0][at] < burst - 50.0);
-        assert!(p.draw(&v, &Shared::default(), (106, 30), false).contains('─'));
+        assert!(p.draw(&v, &Shared::default(), (106, 30), false, true).contains('─'));
+    }
+
+    /// U4: without a terminal nothing wraps a line, so the header is printed
+    /// whole (it was cut at the 100 columns assumed for the plot: "filter 5").
+    #[test]
+    fn without_a_terminal_the_header_is_whole() {
+        let v = view(TWO);
+        let text = text_picture(&picture(&v, columns(100)), &v, &Shared::default(), 100);
+        let header = text.lines().next().unwrap();
+        assert!(header.ends_with("filter 20.00 MHz"), "{header}");
+        assert!(text.lines().any(|l| l.starts_with("  MHz")), "the axis ends it");
     }
 
     #[test]
@@ -942,7 +964,7 @@ mod tests {
             let mut v = view(TWO);
             for zoom in [1.0, 8.0, 1024.0] {
                 v.span = v.cfg.rate_hz / zoom;
-                let text = picture(&v, columns(w)).draw(&v, &Shared::default(), (w, h), false);
+                let text = picture(&v, columns(w)).draw(&v, &Shared::default(), (w, h), false, true);
                 assert_eq!(text.lines().count(), h);
                 assert!(text.lines().all(|l| l.chars().count() <= w), "{text}");
             }
