@@ -542,6 +542,7 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     // feeds the burst. Writing 2 x 123 MB/s on the thread that serves the USB
     // completions stalls it long enough to overflow the FPGA's rx ring.
     let paths_w = &paths;
+    let mut arrived: Option<(u64, std::time::SystemTime)> = None;
     let kept = std::thread::scope(|scope| -> Result<u64> {
         let (queue, packets) = std::sync::mpsc::sync_channel::<(u64, Vec<i16>)>(queued);
         let writer = scope.spawn(move || -> std::io::Result<u64> {
@@ -573,6 +574,10 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         }));
         let streamed = stream::rx_stream(rx, ctrl, s, depth, &mut check, &expect, |data, c| {
             if let Some((h, v)) = data {
+                // the packet's last sample time had arrived by now: the
+                // anchor of the record's UTC (read here, not in the writer,
+                // which lags by up to the whole queue)
+                arrived.get_or_insert_with(|| (h.time + (v.len() / nv) as u64, std::time::SystemTime::now()));
                 // the packet's own buffer goes to the writer, a written one
                 // takes its place: no copy on the thread that must keep up
                 let buffer = std::mem::replace(v, spare.try_recv().unwrap_or_default());
@@ -610,9 +615,12 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     }
     // The sidecar is written before the verdict so a file that fails below can
     // still be read (and marked) by b210-plot.
+    // the first kept sample time: the burst's, else the first packet's (first_n)
+    let start = burst.map(|(from, _)| from).or(check.first.map(|f| first_n(f, n).0));
+    let start_unix_s = start.zip(arrived).and_then(|(at, (seen, wall))| capture::unix_time_of(at, seen, wall, rate));
     for (ch, path) in paths.iter().enumerate() {
         capture::write_meta(path, &capture::Meta { rate_hz: rate, channel: ch, source: c.source.name().to_string(),
-                                                   lost: check.lost })?;
+                                                   lost: check.lost, start_unix_s })?;
     }
     if !check.clean() {
         bail!("capture: the stream was not clean - the files are a splice, not a continuous record; \

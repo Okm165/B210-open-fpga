@@ -36,6 +36,20 @@ pub struct Meta {
     /// its spectrum is a diagnostic, not a measurement.
     #[serde(default)]
     pub lost: u64,
+    /// When the file's first sample time was received: UTC, POSIX seconds,
+    /// by the host clock. Taken from the first packet's arrival and the
+    /// rate, so it is late by the transfer latency (the FPGA's ring and one
+    /// USB transfer: milliseconds) and off by the host clock's own error.
+    /// None: the writer did not know (a file from elsewhere).
+    #[serde(default)]
+    pub start_unix_s: Option<f64>,
+}
+
+/// The UTC of sample time `at`, from one observation: sample time `seen`
+/// had arrived by host time `wall`, at `rate` sample times per second.
+pub fn unix_time_of(at: u64, seen: u64, wall: std::time::SystemTime, rate: f64) -> Option<f64> {
+    let wall = wall.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+    Some(wall - (seen as f64 - at as f64) / rate)
 }
 
 /// The sidecar of a capture file: same path, extension `.toml`.
@@ -122,14 +136,19 @@ mod tests {
         assert_eq!(read_range(&p, 0, 2).unwrap(), vec![1, -2, 300, -4000]);
         std::fs::write(&p, [0u8; 6]).unwrap();
         assert!(read_range(&p, 0, 1).is_err(), "6 bytes is not whole I/Q pairs");
-        let m = Meta { rate_hz: 30.72e6, channel: 1, source: "pattern".into(), lost: 0 };
+        let m = Meta { rate_hz: 30.72e6, channel: 1, source: "pattern".into(), lost: 0,
+                       start_unix_s: Some(1_766_745_600.123_456) };
         write_meta(&p, &m).unwrap();
         assert_eq!(read_meta(&p).unwrap(), Some(m));
+        // 1 s of samples before the one seen at wall time 100 s began at 99 s
+        let wall = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        assert_eq!(unix_time_of(1000, 1000 + 30_720_000, wall, 30.72e6), Some(99.0));
+        assert_eq!(unix_time_of(5, 5, wall, 1.0), Some(100.0));
         // a sidecar from before `lost` existed is still a continuous record
         std::fs::write(meta_path(&p), "rate_hz = 1.0\nchannel = 0\nsource = \"radio\"\n").unwrap();
         assert_eq!(read_meta(&p).unwrap().map(|m| m.lost), Some(0));
         // a splice has to be written and read back
-        let m = Meta { rate_hz: 30.72e6, channel: 0, source: "radio".into(), lost: 602_888 };
+        let m = Meta { rate_hz: 30.72e6, channel: 0, source: "radio".into(), lost: 602_888, start_unix_s: None };
         write_meta(&p, &m).unwrap();
         assert_eq!(read_meta(&p).unwrap(), Some(m));
         assert_eq!(read_meta(&dir.join("none.raw")).unwrap(), None);

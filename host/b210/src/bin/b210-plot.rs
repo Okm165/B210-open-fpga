@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn a_spliced_file_says_so_and_a_continuous_one_says_nothing() {
-        let meta = |lost| capture::Meta { rate_hz: 30.72e6, channel: 0, source: "radio".into(), lost };
+        let meta = |lost| capture::Meta { rate_hz: 30.72e6, channel: 0, source: "radio".into(), lost, start_unix_s: None };
         assert!(splice_note(None).is_none(), "a file from elsewhere has no sidecar");
         assert!(splice_note(Some(&meta(0))).is_none(), "a continuous record");
         let note = splice_note(Some(&meta(602_888))).expect("a splice is marked");
