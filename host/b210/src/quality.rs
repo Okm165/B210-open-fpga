@@ -210,6 +210,8 @@ pub struct Report {
     /// What the values hold to measure against: all zero, no noise floor,
     /// or a floor. The one classification every report and finding reads.
     pub floor: Floor,
+    /// The band against that floor, when there is one.
+    pub band: Option<Band>,
     pub fft: usize,
 }
 
@@ -259,6 +261,134 @@ pub const SPUR_DB: f64 = 10.0;
 
 /// A tone must stand this far above the median bin to be analysed as one.
 const TONE_DB: f64 = 30.0;
+
+/// A band against its own floor (U51): whether it holds anything but
+/// stationary noise at the floor - the receiver's own, when nothing above
+/// it is received. Of a Welch spectrum of `n` bins, the mean of K
+/// windowed segments, the part outside DC's main lobe (the receiver's own
+/// offset and LO leakage) is compared with the floor (the median bin, made
+/// the mean as `report` does) three ways:
+///   excess  the bins' mean over the floor: 0 dB when nothing but the
+///           floor's noise is there; a signal narrower than the band adds
+///           its power (a 10 MHz block 10 dB up in 61.44 MHz: +3.9 dB)
+///   peak    the largest bin over the floor: a narrow signal adds little
+///           power but stands out
+///   swing   the largest segment's power over the smallest's: noise is
+///           steady, a burst (a TDD downlink) is not. A carrier filling the
+///           whole band is as flat as noise in frequency (n78 at gain 76:
+///           excess -0.05 dB) and is told apart only here, by its bursts;
+///           one that is continuous too cannot be told from noise at all
+/// Noise alone stays within limits that follow from the estimators'
+/// spread at this n and K, each set at a false alarm of about 1e-3 or
+/// below. Bins are correlated over the window's noise bandwidth
+/// B = 2.6 bins (`dsp::peak_bin_db`), so of N bins M = N / B are
+/// independent, each a Gamma(K) draw of relative spread 1/sqrt(K):
+///   excess  the median of M draws has relative spread sqrt(pi/(2 M K))
+///           (1/(2 sqrt(M) f(median)), f a normal's density for K >> 1),
+///           the mean sqrt(1/(M K)); their ratio at most the sum in
+///           quadrature, sigma = sqrt((1 + pi/2) / (M K)); the limit is 4
+///           sigma: 0.09 dB at 4096 x 64, 0.66 dB at 4096 x 1
+///   peak    the largest of M draws exceeds the Gamma(K) quantile at
+///           1 - p/M with probability p (Wilson-Hilferty): +2.4 dB at 4096
+///           x 64, +12.0 dB at 4096 x 1
+///   swing   a segment's power is a sum of n samples' powers weighted by
+///           the window's squares, (sum w^2)^2 / sum w^4 = 0.27 n degrees
+///           of freedom, relative spread s = 1/sqrt(0.27 n); the K
+///           segments lie within 1 +- z s, z the normal quantile at
+///           1 - p/(2K), the largest over the smallest below
+///           (1 + z s)/(1 - z s): 1.1 dB at 4096 x 64
+/// The receiver's filters shape its noise; four n78 captures (61.44 and
+/// 30.72 MS/s), whose band a carrier fills through the same filters, put
+/// that shape's excess at -0.05 .. -0.08 dB: inside the excess limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Band {
+    pub excess_db: f64,
+    pub peak_db: f64,
+    pub swing_db: f64,
+    pub excess_limit_db: f64,
+    pub peak_limit_db: f64,
+    pub swing_limit_db: f64,
+}
+
+/// What receiver noise alone is called, in every report, capture line and
+/// b210-live's header.
+pub const RECEIVER_NOISE: &str = "receiver noise only: nothing above the floor; raise the gain (CLIPPING is the limit)";
+
+/// Whether a capture holds the receiver's noise alone: an ADC's values
+/// (a gain moves them), unclipped, with no tone, whose band is the floor's
+/// noise and nothing else ([`Band::noise_only`]). The one rule.
+pub fn receiver_noise_only(r: &Report, origin: Origin) -> bool {
+    origin == Origin::Adc && r.level.clipped_fraction == 0.0 && r.tone.is_none()
+        && r.band.is_some_and(|b| b.noise_only())
+}
+
+/// A false alarm's probability for each limit, per band.
+const NOISE_FALSE_ALARM: f64 = 1e-3;
+
+impl Band {
+    /// Of `sp` (bin n/2 = DC); None without a floor (all zero, too few
+    /// bins or segments).
+    pub fn of(sp: &Spectrum) -> Option<Band> {
+        let n = sp.n();
+        let dc = n / 2;
+        let bins: Vec<f64> = (0..n).filter(|k| apart(*k, dc, n) > LOBE).map(|k| sp.power[k]).collect();
+        let segments = &sp.segment_power;
+        if bins.len() < 16 || segments.is_empty() { return None; }
+        let k = segments.len() as f64;
+        let mut sorted = bins.clone();
+        let mid = sorted.len() / 2;
+        let median = *sorted.select_nth_unstable_by(mid, f64::total_cmp).1;
+        let floor = median / (1.0 - 1.0 / (9.0 * k)).powi(3);
+        let (lowest, highest) = segments.iter().fold((f64::MAX, 0f64), |(l, h), p| (l.min(*p), h.max(*p)));
+        if floor <= 0.0 || lowest <= 0.0 { return None; }
+        let mean = bins.iter().sum::<f64>() / bins.len() as f64;
+        let peak = bins.iter().copied().fold(0.0, f64::max);
+        let m = bins.len() as f64 / 10f64.powf(-dsp::peak_bin_db() / 10.0);
+        let sigma = ((1.0 + std::f64::consts::FRAC_PI_2) / (m * k)).sqrt();
+        let z = normal_quantile(1.0 - NOISE_FALSE_ALARM / m);
+        let quantile = (1.0 - 1.0 / (9.0 * k) + z / (9.0 * k).sqrt()).powi(3);
+        let w = dsp::window(n);
+        let (w2, w4) = w.iter().fold((0.0, 0.0), |(a, b), v| (a + (*v as f64).powi(2), b + (*v as f64).powi(4)));
+        let s = (w4 / (w2 * w2)).sqrt();
+        let zs = normal_quantile(1.0 - NOISE_FALSE_ALARM / (2.0 * k)) * s;
+        Some(Band {
+            excess_db: 10.0 * (mean / floor).log10(),
+            peak_db: 10.0 * (peak / floor).log10(),
+            swing_db: 10.0 * (highest / lowest).log10(),
+            excess_limit_db: 10.0 * (1.0 + 4.0 * sigma).log10(),
+            peak_limit_db: 10.0 * quantile.log10(),
+            swing_limit_db: 10.0 * ((1.0 + zs) / (1.0 - zs).max(1e-3)).log10(),
+        })
+    }
+
+    /// Nothing above the floor: the band's power is the floor's, no bin
+    /// stands out, and the power holds still, each to its limit.
+    pub fn noise_only(&self) -> bool {
+        self.excess_db.abs() <= self.excess_limit_db && self.peak_db <= self.peak_limit_db
+            && self.swing_db <= self.swing_limit_db
+    }
+}
+
+/// The standard normal's quantile at `p` (0 < p < 1): bisection on the
+/// complementary error function (Numerical Recipes' erfc, relative error
+/// below 1.2e-7), enough for a limit in dB.
+fn normal_quantile(p: f64) -> f64 {
+    let erfc = |x: f64| {
+        let z = x.abs();
+        let t = 1.0 / (1.0 + 0.5 * z);
+        let r = t * (-z * z - 1.265_512_23 + t * (1.000_023_68 + t * (0.374_091_96 + t * (0.096_784_18
+            + t * (-0.186_288_06 + t * (0.278_868_07 + t * (-1.135_203_98 + t * (1.488_515_87
+            + t * (-0.822_152_23 + t * 0.170_872_77))))))))).exp();
+        if x >= 0.0 { r } else { 2.0 - r }
+    };
+    let upper = |z: f64| 0.5 * erfc(z / std::f64::consts::SQRT_2);
+    let (mut lo, mut hi) = (-40.0, 40.0);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if upper(mid) > 1.0 - p { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
 
 /// The sums one streaming pass over a capture can carry: n sample times, I,
 /// Q, their squares and product, and the values at a code limit. Everything
@@ -420,9 +550,10 @@ fn report(sp: Spectrum, frames: usize, rate: f64, level: Level, balance: Balance
         dbfs: dsp::dbfs(sp.band(peak, LOBE)),
         over_floor_db: matches!(floor, Floor::Measured { .. }).then(|| 10.0 * (sp.power[peak] / floor_bin).log10()),
     };
+    let band = matches!(floor, Floor::Measured { .. }).then(|| Band::of(&sp)).flatten();
     Some(Report {
         frames, rate, level, balance, tone, strongest, spurs,
-        floor,
+        floor, band,
         fft: n,
     })
 }
@@ -681,6 +812,12 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
             out.push(format!("SPUR at {:.3} kHz, {:.1} dBc, not a harmonic or the image: an interferer, a clock \
                 product, or a second signal in the band.", s.freq / 1e3, s.db));
         }
+    } else if receiver_noise_only(r, origin) {
+        let b = r.band.expect("receiver_noise_only has a band");
+        out.push(format!("RECEIVER NOISE ONLY: nothing above the floor ({:.1} dBFS/Hz): the band's power is the floor's \
+            ({:+.2} dB), no bin stands out ({:+.1} dB) and the power holds still ({:.2} dB from segment to segment), as \
+            the receiver's own noise does; raise the gain (CLIPPING is the limit).",
+            r.floor.dbfs_hz().unwrap_or(f64::NAN), b.excess_db, b.peak_db, b.swing_db));
     } else {
         out.push(match r.floor.dbfs_hz() {
             Some(hz) => format!("NO TONE: no bin stands {TONE_DB:.0} dB above the floor ({hz:.1} dBFS/Hz); a noise-like \
@@ -740,7 +877,7 @@ mod tests {
         // each bin is the mean of `segments` exponential draws: the gamma
         // distribution the analyser's floor estimate assumes
         let power: Vec<f64> = (0..n).map(|_| (0..64).map(|_| -u().ln()).sum::<f64>() / 64.0).collect();
-        let mut sp = dsp::Spectrum { power, rate: 1e6, segments: 64 };
+        let mut sp = dsp::Spectrum { power, rate: 1e6, segments: 64, segment_power: Vec::new() };
         let mut sorted = sp.power.clone();
         sorted.sort_by(f64::total_cmp);
         let median = sorted[n / 2];
@@ -1133,5 +1270,98 @@ mod tests {
         assert!(findings(&r, Origin::Adc)[0].contains("Lower the rx gain"));
         assert_eq!((Origin::of("radio", None), Origin::of("pattern", None), Origin::of("loopback", None)),
                    (Origin::Adc, Origin::Digital, Origin::Digital));
+    }
+
+    /// Complex Gaussian noise of `sigma` codes per component, `frames`
+    /// sample times, from `seed`; as f64 so a signal can be added.
+    fn gaussian(frames: usize, sigma: f64, seed: u64) -> Vec<f64> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut u = || { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                         ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64 };
+        (0..frames).flat_map(|_| {
+            let (r, a) = ((-2.0 * u().ln()).sqrt() * sigma, 2.0 * std::f64::consts::PI * u());
+            [r * a.cos(), r * a.sin()]
+        }).collect()
+    }
+
+    fn codes(x: &[f64]) -> Vec<i16> {
+        x.iter().map(|v| v.round().clamp(-2048.0, 2047.0) as i16).collect()
+    }
+
+    /// An OFDM-like block: 4096-point symbols at `rate`, random QPSK on the
+    /// subcarriers within `width` Hz around `center`, `power` codes^2 per
+    /// sample time.
+    fn ofdm(frames: usize, rate: f64, center: f64, width: f64, power: f64) -> Vec<f64> {
+        let n = 4096;
+        let df = rate / n as f64;
+        let used: Vec<usize> = (0..n).filter(|k| {
+            let f = if *k < n / 2 { *k as f64 } else { *k as f64 - n as f64 } * df;
+            (f - center).abs() <= width / 2.0 && *k != 0
+        }).collect();
+        let amp = (power * n as f64 / used.len() as f64).sqrt();
+        let mut state = 99u64;
+        let mut bit = || { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                           if state >> 63 == 1 { 1.0f32 } else { -1.0 } };
+        let mut out = Vec::with_capacity(2 * frames);
+        while out.len() < 2 * frames {
+            // inverse transform by the forward one: x = conj(FFT(conj(X))) / n
+            let (mut re, mut im) = (vec![0f32; n], vec![0f32; n]);
+            for k in &used {
+                re[*k] = amp as f32 * bit() / std::f32::consts::SQRT_2;
+                im[*k] = -(amp as f32 * bit() / std::f32::consts::SQRT_2);
+            }
+            dsp::fft(&mut re, &mut im);
+            for t in 0..n {
+                out.extend([re[t] as f64 / n as f64 * (n as f64).sqrt(), -im[t] as f64 / n as f64 * (n as f64).sqrt()]);
+            }
+        }
+        out.truncate(2 * frames);
+        out
+    }
+
+    fn noise_finding(fs: &[String]) -> bool {
+        fs.iter().any(|f| f.starts_with("RECEIVER NOISE ONLY"))
+    }
+
+    /// U51: n78 at gain 60 was the receiver's noise alone (rms = the floor
+    /// over the band to 0.6 dB, the spectrum flat), and the only finding
+    /// was "NO TONE". Noise alone is called that.
+    #[test]
+    fn receiver_noise_alone_is_called_that() {
+        let (rate, frames) = (61.44e6, 64 * 4096);
+        let r = analyze(&codes(&gaussian(frames, 20.0, 1)), rate, 4096).unwrap();
+        let fs = findings(&r, Origin::Adc);
+        assert!(noise_finding(&fs) && fs[0].contains("raise the gain") && fs[0].contains("CLIPPING is the limit"),
+                "{fs:#?} {:?}", r.band);
+        assert!(!fs.iter().any(|f| f.starts_with("NO TONE")), "{fs:#?}");
+        // a digital source's values get no gain advice
+        assert!(!noise_finding(&findings(&r, Origin::Digital)));
+        // forty other draws of noise: each called noise (the limits sit at a
+        // false alarm of 1e-3 each)
+        for seed in 2..42 {
+            let r = analyze(&codes(&gaussian(frames, 20.0, seed)), rate, 4096).unwrap();
+            assert!(noise_finding(&findings(&r, Origin::Adc)), "seed {seed}: {:?}", r.band);
+        }
+    }
+
+    /// U51: a 10 MHz OFDM-like block 10 dB above the floor's density is a
+    /// signal over the noise, not noise alone; so is a burst that fills
+    /// the band (a TDD downlink) - as flat as noise in frequency, it is
+    /// told apart by its power over time.
+    #[test]
+    fn a_block_or_a_burst_above_the_floor_is_not_receiver_noise() {
+        let (rate, frames, sigma) = (61.44e6, 64 * 4096, 20.0);
+        let noise_power = 2.0 * sigma * sigma;
+        let block = ofdm(frames, rate, 12e6, 10e6, 10.0 * noise_power * 10e6 / rate);
+        let x: Vec<f64> = gaussian(frames, sigma, 1).iter().zip(&block).map(|(a, b)| a + b).collect();
+        let r = analyze(&codes(&x), rate, 4096).unwrap();
+        assert!(!noise_finding(&findings(&r, Origin::Adc)), "{:?}", r.band);
+        assert!(r.band.unwrap().excess_db > 3.0, "{:?}", r.band);
+        // noise 6 dB up for a third of the time, in bursts of 1 ms
+        let burst = gaussian(frames, sigma, 2);
+        let x: Vec<f64> = gaussian(frames, sigma, 1).iter().zip(&burst).enumerate()
+            .map(|(k, (a, b))| a + if (k / 2) % 184_320 < 61_440 { b * 3f64.sqrt() } else { 0.0 }).collect();
+        let r = analyze(&codes(&x), rate, 4096).unwrap();
+        assert!(!noise_finding(&findings(&r, Origin::Adc)), "{:?}", r.band);
     }
 }

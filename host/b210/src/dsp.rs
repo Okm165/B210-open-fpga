@@ -117,6 +117,9 @@ pub struct Spectrum {
     pub rate: f64,
     /// segments averaged
     pub segments: usize,
+    /// each segment's power outside DC's main lobe (codes^2, the sum of
+    /// its bins there): how the power moved from segment to segment
+    pub segment_power: Vec<f64>,
 }
 
 impl Spectrum {
@@ -206,6 +209,7 @@ impl Plan {
         let mut acc = vec![0f64; n];
         let (mut re, mut im) = (vec![0f32; n], vec![0f32; n]);
         let mut seg = vec![0i16; 2 * n];
+        let mut segment_power = Vec::with_capacity(segments);
         for s in 0..segments {
             read(start(s), &mut seg);
             for k in 0..n {
@@ -213,15 +217,20 @@ impl Plan {
                 im[k] = seg[2 * k + 1] as f32 * w[k];
             }
             fft_with(&self.twiddles, &mut re, &mut im);
+            let mut outside_dc = 0.0;
             for k in 0..n {
                 // fftshift: FFT bin k (k < n/2 positive) goes to k + n/2
-                acc[(k + n / 2) % n] += (re[k] as f64).powi(2) + (im[k] as f64).powi(2);
+                let p = (re[k] as f64).powi(2) + (im[k] as f64).powi(2);
+                acc[(k + n / 2) % n] += p;
+                // FFT bin k is DC's main lobe within LOBE of 0 (circularly)
+                if k.min(n - k) > LOBE { outside_dc += p; }
             }
+            segment_power.push(outside_dc * scale);
         }
         for a in &mut acc {
             *a *= scale / segments as f64;
         }
-        Spectrum { power: acc, rate, segments }
+        Spectrum { power: acc, rate, segments, segment_power }
     }
 }
 

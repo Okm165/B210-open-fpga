@@ -352,6 +352,11 @@ fn report_of(r: &quality::Report, origin: quality::Origin, band: (f64, f64)) -> 
     if r.spurs.is_empty() {
         println!("  spur      none above the floor + {:.0} dB", quality::SPUR_DB);
     }
+    if let Some(b) = r.band {
+        println!("  band      power {:+.2} dB over the floor's (noise alone: within {:.2}), strongest bin {:+.1} dB (below \
+                  {:+.1}), segments' power swing {:.2} dB (below {:.2})", b.excess_db, b.excess_limit_db, b.peak_db,
+                 b.peak_limit_db, b.swing_db, b.swing_limit_db);
+    }
     println!("FINDINGS");
     for (k, f) in quality::findings(r, origin).iter().enumerate() {
         println!("  {}. {f}", k + 1);
@@ -1072,7 +1077,7 @@ mod tests {
     fn peak_hold_keeps_a_one_bin_tone_in_a_wide_column() {
         let mut p = vec![1.0; 1024];
         p[700] = 1e6;
-        let sp = dsp::Spectrum { power: p, rate: 1024.0, segments: 1 };
+        let sp = dsp::Spectrum { power: p, rate: 1024.0, segments: 1, segment_power: Vec::new() };
         let col = columns(&sp, -512.0, 512.0, 16);
         assert_eq!(col.iter().filter(|d| **d > dsp::dbfs(1e5)).count(), 1);
     }

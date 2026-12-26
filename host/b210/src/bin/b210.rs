@@ -936,6 +936,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         print!("  ch{ch} {}: rms {:.1} dBFS, peak {:.1} dBFS, DC {:.1} dBFS", path.display(), l.rms_dbfs, l.peak_dbfs, l.dc_dbfs);
         match &r.tone {
             Some(t) => println!(", {}", quality::tone_line(t)),
+            None if quality::receiver_noise_only(r, origin) => println!(", {}", quality::RECEIVER_NOISE),
             None => println!(", no tone"),
         }
     }

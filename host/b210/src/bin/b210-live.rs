@@ -39,6 +39,7 @@ use b210::config::{Config, RxChannel};
 use b210::board::Board;
 use b210::dsp;
 use b210::proto::Format;
+use b210::quality;
 use b210::regs::{self, rx_source};
 use b210::stream::{self, Check, Shape};
 use b210::usb;
@@ -239,6 +240,8 @@ struct Sum {
     /// codes^2 per bin, each block's mean spectrum added
     power: Vec<f64>,
     blocks: usize,
+    /// every segment's power outside DC (`dsp::Spectrum::segment_power`)
+    segment_power: Vec<f64>,
     /// I/Q values at a code limit, of `values`
     clipped: usize,
     values: usize,
@@ -476,8 +479,8 @@ fn work(blocks: Arc<Mutex<Receiver<Block>>>, give_back: Sender<Vec<i16>>, sum: &
         let next = blocks.lock().expect("the queue").recv();
         let Ok(mut b) = next else { return };
         if plan.n() != b.fft { plan = dsp::Plan::new(b.fft); }
-        let (power, clipped, values) = transform(&plan, &b);
-        sum.lock().expect("the sum").add(b.view, &power, clipped, values);
+        let (s, clipped, values) = transform(&plan, &b);
+        sum.lock().expect("the sum").add(b.view, &s.power, &s.segment_power, clipped, values);
         b.values.clear();
         let _ = give_back.send(b.values); // the rx thread has ended: nothing to give
     }
@@ -485,7 +488,7 @@ fn work(blocks: Arc<Mutex<Receiver<Block>>>, give_back: Sender<Vec<i16>>, sum: &
 
 /// The block's channel: its mean spectrum, its values at a code limit, and
 /// how many it has.
-fn transform(plan: &dsp::Plan, b: &Block) -> (Vec<f64>, usize, usize) {
+fn transform(plan: &dsp::Plan, b: &Block) -> (dsp::Spectrum, usize, usize) {
     let step = 2 * b.channels;
     let frames = b.values.len() / step;
     let mut clipped = 0;
@@ -495,17 +498,18 @@ fn transform(plan: &dsp::Plan, b: &Block) -> (Vec<f64>, usize, usize) {
         }
         clipped += segment.iter().filter(|v| **v == -2048 || **v == 2047).count();
     });
-    (s.power, clipped, 2 * frames)
+    (s, clipped, 2 * frames)
 }
 
 impl Sum {
     /// A later view starts the sum again; an earlier one's block is dropped.
-    fn add(&mut self, view: u64, power: &[f64], clipped: usize, values: usize) {
+    fn add(&mut self, view: u64, power: &[f64], segment_power: &[f64], clipped: usize, values: usize) {
         if view < self.view { return }
         if view > self.view {
             *self = Sum { view, power: vec![0.0; power.len()], ..Sum::default() };
         }
         self.power.iter_mut().zip(power).for_each(|(a, p)| *a += p);
+        self.segment_power.extend_from_slice(segment_power);
         self.blocks += 1;
         self.clipped += clipped;
         self.values += values;
@@ -709,9 +713,14 @@ impl Picture {
         } else {
             format!("no signal outside the LO's own DC ({top:.1})")
         };
+        // the whole band against its floor, by the report's rule
+        let band = dsp::Spectrum { power: sum.power.iter().map(|p| p / sum.blocks as f64).collect(), rate: v.cfg.rate_hz,
+                                   segments: sum.segment_power.len(), segment_power: sum.segment_power.clone() };
+        let noise_only = sum.clipped == 0 && quality::Band::of(&band).is_some_and(|b| b.noise_only());
         self.numbers = format!(
             "{}{peak_text}  floor {floor:.1} dBFS  bin {}  RBW {}  rms {:.1} dBFS",
-            if sum.clipped == 0 { String::new() }
+            if noise_only { format!("{}   ", quality::RECEIVER_NOISE) }
+            else if sum.clipped == 0 { String::new() }
             else { format!("CLIPPING {:.4}%: lower the gain   ", 100.0 * sum.clipped as f64 / sum.values as f64) },
             hz(df), hz(df * 10f64.powf(-dsp::peak_bin_db() / 10.0)), mean(sum.power.iter().sum())
         );
@@ -861,15 +870,37 @@ mod tests {
         let tone = dsp::TestTone::new(1e6, v.cfg.rate_hz, -6.0);
         let values = (0..BLOCK as u64).flat_map(|i| (0..4).map(move |k| (i, k))).map(|(i, k)| tone.value(i, k)).collect();
         let b = Block { view: v.id, fft: v.fft, rate: v.cfg.rate_hz, channel: v.channel, channels: 2, values };
-        let (power, clipped, values) = transform(&dsp::Plan::new(b.fft), &b);
+        let (s, clipped, values) = transform(&dsp::Plan::new(b.fft), &b);
         let mut sum = Sum::default();
         // two equal blocks: the mean is one block's, not twice it
         for _ in 0..2 {
-            sum.add(b.view, &power, clipped, values);
+            sum.add(b.view, &s.power, &s.segment_power, clipped, values);
         }
         let mut p = Picture::new(&cli(&[]));
         p.add(&sum, v, columns);
         p
+    }
+
+    /// U51: the receiver's noise alone is called that in the header, from
+    /// the same rule as the report and capture's line (quality::Band).
+    #[test]
+    fn receiver_noise_alone_is_named_in_the_header() {
+        let v = view(TWO);
+        let mut state = 5u64;
+        let mut u = || { state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                         ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64 };
+        let values: Vec<i16> = (0..2 * BLOCK).flat_map(|_| {
+            let (r, a) = ((-2.0 * u().ln()).sqrt() * 20.0, 2.0 * std::f64::consts::PI * u());
+            [(r * a.cos()).round() as i16, (r * a.sin()).round() as i16]
+        }).collect();
+        let b = Block { view: v.id, fft: v.fft, rate: v.cfg.rate_hz, channel: 0, channels: 2, values };
+        let mut sum = Sum::default();
+        let t = transform(&dsp::Plan::new(b.fft), &b);
+        sum.add(b.view, &t.0.power, &t.0.segment_power, t.1, t.2);
+        let mut p = Picture::new(&cli(&[]));
+        p.add(&sum, &v, 100);
+        assert!(p.numbers.contains(b210::quality::RECEIVER_NOISE), "{}", p.numbers);
+        assert!(!picture(&v, 100).numbers.contains(b210::quality::RECEIVER_NOISE));
     }
 
     #[test]
@@ -897,10 +928,10 @@ mod tests {
     #[test]
     fn powers_of_different_views_are_never_added() {
         let mut s = Sum::default();
-        s.add(2, &[1.0, 1.0], 0, 4);
-        s.add(1, &[9.0, 9.0, 9.0, 9.0], 1, 8); // a late block of the view before
+        s.add(2, &[1.0, 1.0], &[], 0, 4);
+        s.add(1, &[9.0, 9.0, 9.0, 9.0], &[], 1, 8); // a late block of the view before
         assert_eq!((s.power.as_slice(), s.blocks, s.clipped), (&[1.0, 1.0][..], 1, 0));
-        s.add(3, &[5.0], 1, 2);
+        s.add(3, &[5.0], &[], 1, 2);
         assert_eq!((s.power.as_slice(), s.blocks, s.clipped), (&[5.0][..], 1, 1));
     }
 
@@ -946,7 +977,7 @@ mod tests {
                 let mut power = vec![1e-9; 1024];
                 power[k] = 1e6;
                 let mut p = Picture::new(&cli(&[]));
-                p.add(&Sum { view: v.id, power, blocks: 1, clipped: 0, values: 2 }, &v, 50);
+                p.add(&Sum { view: v.id, power, blocks: 1, clipped: 0, values: 2, segment_power: Vec::new() }, &v, 50);
                 let hot: Vec<usize> = (0..50).filter(|c| p.rows[0][*c] > -50.0).collect();
                 let x = ((145e6 + (k as f64 - 512.0) * df - v.center) / span + 0.5) * 50.0;
                 let want: Vec<usize> = if (-1e-9..50.0 - 1e-9).contains(&x) { vec![(x + 1e-6) as usize] } else { vec![] };
@@ -1011,7 +1042,7 @@ mod tests {
         let mut p = picture(&v, 100);
         let (at, burst) = p.rows[0].iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
         // 20 pictures (1 s at the default 20 a second) without the tone
-        let quiet = Sum { view: v.id, power: vec![1e-3; 1 << 14], blocks: 1, clipped: 0, values: 2 };
+        let quiet = Sum { view: v.id, power: vec![1e-3; 1 << 14], blocks: 1, clipped: 0, values: 2, segment_power: Vec::new() };
         for _ in 0..20 { p.add(&quiet, &v, 100); }
         assert!((p.hold[at] - (burst - HOLD)).abs() < 1e-6, "{} after {burst}", p.hold[at]);
         assert!(p.rows[0][at] < burst - 50.0);
@@ -1049,7 +1080,7 @@ mod tests {
         power[n / 2 + 1] = 1e2;
         power[n / 2 + 100] = 10.0;
         let mut p = Picture::new(&cli(&[]));
-        p.add(&Sum { view: v.id, power, blocks: 1, clipped: 0, values: 2 }, &v, 100);
+        p.add(&Sum { view: v.id, power, blocks: 1, clipped: 0, values: 2, segment_power: Vec::new() }, &v, 100);
         assert!((p.peak - (v.lo() + 100.0 * df)).abs() < df, "peak {} MHz, the LO {} MHz", p.peak / 1e6, v.lo() / 1e6);
         // the axis still holds the DC: the trace is not cut off
         assert!(p.axis.unwrap().1 >= dsp::dbfs(1e3));
@@ -1059,7 +1090,7 @@ mod tests {
         let mut narrow = v.clone();
         narrow.span = 8.0 * df;
         let mut p = Picture::new(&cli(&[]));
-        p.add(&Sum { view: v.id, power, blocks: 1, clipped: 0, values: 2 }, &narrow, 100);
+        p.add(&Sum { view: v.id, power, blocks: 1, clipped: 0, values: 2, segment_power: Vec::new() }, &narrow, 100);
         assert!(p.numbers.contains("the LO's own DC"), "{}", p.numbers);
     }
 
