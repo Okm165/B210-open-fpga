@@ -27,7 +27,7 @@
 use crate::ad9361::Test;
 use crate::config::{Change, Config};
 use crate::device::{self, Device, PollRecord, Probe, Stats};
-use crate::proto::{Event, Header, Op};
+use crate::proto::{Channels, Event, Header, Op};
 use crate::regs::{self, Registers};
 use crate::stream::{self, RxStream, Shape};
 use crate::usb::{self, Ctrl, Link, Nusb, Transport, Warning};
@@ -309,6 +309,14 @@ impl<T: Transport> Rx<'_, T> {
     /// `stream::RxStream` describes; run it with `RxStream::run`.
     pub fn stream(&mut self, shape: Shape, source: u32) -> stream::Result<RxStream<'_, T>> {
         RxStream::start(self.ctrl, self.pipe, self.depth, shape, source)
+    }
+
+    /// The channels the data port carries now, a stream's default: both
+    /// in 2R2T, channel 0 in 1R1T (`regs::RADIO` bit 1, `device::TWO_R2T`,
+    /// which the last apply set from its configuration's channels).
+    pub fn port_channels(&mut self) -> usb::Result<Channels> {
+        let radio = self.ctrl.read(regs::RADIO)?;
+        Ok(if radio & device::TWO_R2T != 0 { Channels::BOTH } else { Channels::CH0 })
     }
 
     /// Event records met on the result endpoint since the last call.
@@ -773,6 +781,22 @@ mod tests {
         assert!(!model.commands[n + 5].starts_with(&lost));
         drop(model);
         assert_eq!(r.config(), Some(&cfg));
+    }
+
+    /// U1: a stream's default channels are what the data port carries now:
+    /// both in 2R2T, channel 0 in 1R1T (regs::RADIO bit 1, which the last
+    /// apply set). A constant 2 against a 1R1T port printed the run's
+    /// header, then failed.
+    #[test]
+    fn the_default_channels_are_the_data_ports() {
+        let (mut b, _h) = board(Faults::default());
+        assert_eq!(b.rx().port_channels().unwrap(), Channels::BOTH, "2R2T");
+        b.ctrl().write(regs::RADIO, device::RESETB).unwrap();
+        assert_eq!(b.rx().port_channels().unwrap(), Channels::CH0, "1R1T");
+        // as an apply of one channel a direction leaves it
+        let (mut r, _h) = radio(Faults::default());
+        r.apply(&Config::parse("rate_hz = 61.44e6\n[rx]\nlo_hz = 915e6\nbandwidth_hz = 20e6\nch0 = { gain_db = 40 }\n").unwrap()).unwrap();
+        assert_eq!(r.rx().port_channels().unwrap(), Channels::CH0);
     }
 
     /// D3: the rate a capture records is the rate the AD9361 is configured

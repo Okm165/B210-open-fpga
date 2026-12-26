@@ -138,6 +138,18 @@ mod tests {
         assert!(!fw.is_required_set(), "only a bootloader needs it: a running FX3 does not");
     }
 
+    /// U1: no --channels: the port's; two asked of a 1R1T port: refused
+    /// before the run (its header) starts.
+    #[test]
+    fn the_channels_follow_the_port_and_two_of_a_one_channel_port_are_refused() {
+        let args = |channels| StreamArgs { seconds: 1.0, format: Format::Sc12, channels, depth_ms: DEPTH_MS_DEFAULT };
+        assert_eq!(shape(&args(None), Channels::CH0).unwrap().count(), 1);
+        assert_eq!(shape(&args(None), Channels::BOTH).unwrap().count(), 2);
+        assert_eq!(shape(&args(Some(Channels::CH0)), Channels::BOTH).unwrap().count(), 1);
+        let e = shape(&args(Some(Channels::BOTH)), Channels::CH0).unwrap_err();
+        assert!(e.to_string().contains("the data port carries one channel"), "{e}");
+    }
+
     #[test]
     fn a_register_address_is_16_bits_or_refused() {
         assert_eq!(super::number::<u16>("0x030").unwrap(), 0x030);
@@ -180,9 +192,11 @@ struct StreamArgs {
     seconds: f64,
     #[arg(long, value_enum, default_value_t = Format::Sc12)]
     format: Format,
-    /// 1 or 2 (one channel is channel 0)
-    #[arg(long, default_value = "2", value_parser = channel_count)]
-    channels: Channels,
+    /// 1 or 2 (one channel is channel 0) [default: what the data port
+    /// carries, as the last configuration applied set it: 2 in 2R2T, 1 in
+    /// 1R1T]
+    #[arg(long, value_parser = channel_count)]
+    channels: Option<Channels>,
     /// host buffering per direction, ms of the 400 MB/s bus limit (1..100)
     #[arg(long, default_value_t = DEPTH_MS_DEFAULT)]
     depth_ms: f64,
@@ -200,9 +214,16 @@ fn channel_count(s: &str) -> std::result::Result<Channels, String> {
     s.parse().ok().and_then(Channels::first).filter(|c| !c.is_empty()).ok_or_else(|| "1 or 2".into())
 }
 
-/// A stream's shape.
-fn shape(a: &StreamArgs) -> Shape {
-    Shape::new(a.format, a.channels).expect("--channels is 1 or 2 (channel_count)")
+/// A stream's shape: the channels asked for, else the data port's
+/// (`port`, `Rx::port_channels`); two from a port that carries one are
+/// refused before anything runs.
+fn shape(a: &StreamArgs, port: Channels) -> Result<Shape> {
+    let channels = a.channels.unwrap_or(port);
+    if channels.count() > port.count() {
+        bail!("--channels {}: the data port carries one channel (1R1T: the configuration applied last has one \
+               channel a direction); --channels 1, or apply a two-channel configuration", channels.count());
+    }
+    Ok(Shape::new(a.format, channels).expect("--channels is 1 or 2 (channel_count)"))
 }
 
 fn mbytes(s: Shape, rate: f64) -> f64 {
@@ -364,11 +385,11 @@ fn report_rx(c: &Check, seconds: f64) {
 // -- the tests ----------------------------------------------------------------------------------
 
 fn rx_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
-    let s = shape(a);
     let mut rx = board.rx();
+    let s = shape(a, rx.port_channels()?)?;
     let rate = regs::sample_rate(&mut rx)?;
     s.check_bus(rate)?;
-    println!("rx-test {} x{}: {:.3} MS/s, {:.1} MB/s", a.format, a.channels.count(), rate / 1e6, mbytes(s, rate));
+    println!("rx-test {} x{}: {:.3} MS/s, {:.1} MB/s", a.format, s.count(), rate / 1e6, mbytes(s, rate));
     let pattern = |t: u64| std::array::from_fn(|k| rx_source::pattern(t, k));
     let begin = Instant::now();
     let mut check = Check::default();
@@ -399,11 +420,11 @@ fn burst_value(i: u64, k: usize) -> i16 {
 const BURST_COUNTERS: Counters = [0, 0, 0, 0, 1, 0, 0];
 
 fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
-    let s = shape(a);
     let (mut rx, mut tx) = board.split();
+    let s = shape(a, rx.port_channels()?)?;
     let rate = regs::sample_rate(&mut rx)?;
     s.check_bus_full_duplex(rate)?;
-    println!("loop-test {} x{}: {:.3} MS/s, {:.1} MB/s each way", a.format, a.channels.count(), rate / 1e6, mbytes(s, rate));
+    println!("loop-test {} x{}: {:.3} MS/s, {:.1} MB/s each way", a.format, s.count(), rate / 1e6, mbytes(s, rate));
     let at = regs::now(&mut rx)? + (LEAD * rate) as u64;
     let n = (a.seconds * rate) as u64;
     let end = at + n;
@@ -527,7 +548,7 @@ fn first_n(first: u64, n: u64) -> (u64, u64) {
 fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     use b210::{capture, quality};
     use std::io::Write;
-    let s = shape(a);
+    let s = shape(a, board.rx().port_channels()?)?;
     let nv = 2 * s.count();
     let paths: Vec<_> = (0..s.count()).map(|ch| capture::channel_path(&c.out, ch)).collect();
     let src = match c.source {
@@ -546,7 +567,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     if c.source == Source::Loopback && !(c.tone_hz.abs() < rate / 2.0 && c.tone_dbfs <= 0.0) {
         bail!("--tone-hz within +-rate/2 ({:.0} Hz), --tone-dbfs <= 0", rate / 2.0);
     }
-    println!("capture {} x{} from {}: {:.3} MS/s -> {}", a.format, a.channels.count(), c.source.name(), rate / 1e6,
+    println!("capture {} x{} from {}: {:.3} MS/s -> {}", a.format, s.count(), c.source.name(), rate / 1e6,
              paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     // sample times, not wall time: the stream's start must not shorten the
     // record
