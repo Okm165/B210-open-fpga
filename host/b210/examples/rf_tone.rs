@@ -15,7 +15,7 @@
 //!   difference (same 40 MHz reference, so it is small).
 //!
 //! Usage: rf_tone CONFIG.toml [gains]   (default gains 20,30,40,50,60,70)
-//! The config needs one rx channel (ch0) and one tx channel (ch0); the burst
+//! The config needs rx ch0 and tx ch0 (ch1, if given, is left off); the burst
 //! is -10 dBFS at +1 MHz, so it is 1 MHz away from DC and inside the band.
 //! The transmitter runs at whatever attenuation the config's tx gain sets:
 //! the example config's 60 dB is 29.75 dB of attenuation, about -25 dBm.
@@ -65,6 +65,29 @@ const LEAD: f64 = 0.3;
 const TONE_HZ: f64 = 1e6;
 const TONE_DBFS: f64 = -10.0;
 
+/// The configuration this run applies, from a config's text, and what to
+/// say of it. The run measures tx ch0 on rx ch0: a config with ch1 too (the
+/// configuration reference has both each way) is applied with ch1 off on
+/// both sides, so one reference serves every example.
+fn plan(text: &str) -> Result<(Config, Vec<String>)> {
+    let mut base = Config::parse(text)?;
+    let (Some(rx), Some(tx)) = (base.rx.as_mut(), base.tx.as_mut()) else {
+        bail!("the config needs an [rx] and a [tx] section, each with ch0: rf_tone sends on tx ch0 and measures rx ch0")
+    };
+    let (Some(_), Some(t)) = (rx.ch0.as_ref(), tx.ch0.as_ref()) else {
+        bail!("the config needs rx ch0 and tx ch0: rf_tone sends on tx ch0 and measures rx ch0")
+    };
+    let mut notes = Vec::new();
+    if rx.lo_hz != tx.lo_hz {
+        notes.push(format!("note: rx and tx LO differ, so the tone appears at +{:.3} MHz + (rx LO - tx LO)", TONE_HZ / 1e6));
+    }
+    notes.push(format!("tx gain {:.2} dB (attenuation {:.2} dB)", t.gain_db, 89.75 - t.gain_db));
+    if rx.ch1.take().is_some() | tx.ch1.take().is_some() {
+        notes.push("note: ch1 left off on rx and tx: the run measures tx ch0 on rx ch0".into());
+    }
+    Ok((base, notes))
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().context("usage: rf_tone CONFIG.toml [gains] [out-prefix]")?;
@@ -77,16 +100,9 @@ fn main() -> Result<()> {
     };
     let out = args.next();
     let text = std::fs::read_to_string(&path).with_context(|| path.clone())?;
-    let base = Config::parse(&text).with_context(|| path.clone())?;
-    match (&base.rx.as_ref().and_then(|r| r.ch0.as_ref()), &base.tx.as_ref().and_then(|t| t.ch0.as_ref())) {
-        (Some(_), Some(t)) if base.rx.as_ref().is_some_and(|r| r.ch1.is_none()) && base.tx.as_ref().is_some_and(|t| t.ch1.is_none()) => {
-            if base.tx.as_ref().is_some_and(|t| t.lo_hz != base.rx.as_ref().map_or(f64::NAN, |r| r.lo_hz)) {
-                println!("note: rx and tx LO differ, so the tone appears at +{:.3} MHz + (rx LO - tx LO)",
-                         TONE_HZ / 1e6);
-            }
-            println!("tx gain {:.2} dB (attenuation {:.2} dB)", t.gain_db, 89.75 - t.gain_db);
-        }
-        _ => bail!("the config needs exactly one rx channel (ch0) and one tx channel (ch0)"),
+    let (base, notes) = plan(&text).with_context(|| path.clone())?;
+    for n in notes {
+        println!("{n}");
     }
 
     let board = Board::open(DEPTH_MS_DEFAULT)?;
@@ -188,4 +204,28 @@ fn main() -> Result<()> {
         _ => println!("no tone above -100 dBFS at any gain: nothing coupled from TX to RX"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The README's command runs rf_tone on the configuration reference,
+    /// two channels each way (it was refused): ch0 of each is used, ch1
+    /// left off, and the note says so.
+    #[test]
+    fn the_reference_config_is_taken_on_ch0() {
+        let (cfg, notes) = plan(include_str!("config.toml")).unwrap();
+        let (rx, tx) = (cfg.rx.as_ref().unwrap(), cfg.tx.as_ref().unwrap());
+        assert!(rx.ch0.is_some() && tx.ch0.is_some() && rx.ch1.is_none() && tx.ch1.is_none());
+        assert!(notes.iter().any(|n| n.contains("ch1")), "{notes:?}");
+        // one channel each way already: nothing to leave off
+        let one = "rate_hz = 30.72e6\n[rx]\nlo_hz = 2.45e9\nbandwidth_hz = 20e6\nch0 = { gain_db = 60 }\n\
+                   [tx]\nlo_hz = 2.45e9\nbandwidth_hz = 20e6\nch0 = { gain_db = 60 }\n";
+        let (_, notes) = plan(one).unwrap();
+        assert!(notes.iter().all(|n| !n.contains("ch1")), "{notes:?}");
+        // no tx ch0, or no rx: refused, saying what is needed
+        let e = plan("rate_hz = 30.72e6\n[rx]\nlo_hz = 2.45e9\nbandwidth_hz = 20e6\nch0 = { gain_db = 60 }\n").unwrap_err();
+        assert!(e.to_string().contains("[tx]") && e.to_string().contains("ch0"), "{e}");
+    }
 }

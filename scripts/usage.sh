@@ -79,8 +79,8 @@ step apply-from           'every poll succeeded'           b210-radio apply "$EX
 # the Rust examples
 step example-stream       ' lost 0, bad values 0'          sh -c "cd '$ROOT/host' && cargo run -q --release --example stream -- b210/examples/config.toml 3"
 if [ $TX = 1 ]; then
-    sed '/^ch1 = /d' "$EX/config.toml" > "$OUT/rf_tone.toml"
-    step example-rf_tone  'dB per dB of gain'              sh -c "cd '$ROOT/host' && cargo run -q --release --example rf_tone -- '$OUT/rf_tone.toml'"
+    # the README's command: the reference config, ch1 left off by rf_tone
+    step example-rf_tone  'dB per dB of gain'              sh -c "cd '$ROOT/host' && cargo run -q --release --example rf_tone -- b210/examples/config.toml"
 fi
 rm -f "$OUT"/*.raw
 
