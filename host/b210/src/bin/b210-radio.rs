@@ -37,6 +37,11 @@ enum Cmd {
     /// outlive this process, so OLD has to be put on it first).
     Apply {
         config: PathBuf,
+        /// print the plan, every change with its time, and every poll of
+        /// the bring-up and the calibrations (else a summary of what was
+        /// reached)
+        #[arg(short, long)]
+        verbose: bool,
         /// a configuration applied first, after the bring-up; then only its
         /// differences to CONFIG are written (to see what a change writes)
         #[arg(long)]
@@ -72,7 +77,7 @@ enum Job {
     Id,
     Reset,
     Peek(Vec<u16>),
-    Apply { new: Config, old: Option<Config> },
+    Apply { new: Config, old: Option<Config>, verbose: bool },
     Scan { cfg: Config, shape: Shape, seconds: f64 },
     Test { cfg: Config, test: Test, mode: String },
 }
@@ -87,7 +92,8 @@ fn prepare(cmd: Cmd) -> Result<Job> {
             .map(|r| u16::from_str_radix(r.trim_start_matches("0x"), 16)
                 .with_context(|| format!("register {r}: a hexadecimal AD9361 register address")))
             .collect::<Result<_>>()?),
-        Cmd::Apply { config, from } => Job::Apply { new: load(&config)?, old: from.as_deref().map(load).transpose()? },
+        Cmd::Apply { config, from, verbose } =>
+            Job::Apply { new: load(&config)?, old: from.as_deref().map(load).transpose()?, verbose },
         Cmd::Scan { config, seconds } => {
             let cfg = load(&config)?;
             // the port's mode follows the configuration's rx channels; a
@@ -144,11 +150,11 @@ fn main() -> Result<()> {
             device::hold_reset(board.ctrl())?;
             println!("radio register {:#05x} = {:#x}: AD9361 held in reset", regs::RADIO, board.ctrl().read(regs::RADIO)?);
         }
-        Job::Apply { new, old } => {
-            apply(board, old.as_ref(), &new)?.close()?;
+        Job::Apply { new, old, verbose } => {
+            apply(board, old.as_ref(), &new, verbose)?.close()?;
         }
         Job::Scan { cfg, shape: s, seconds } => {
-            let mut radio = apply(board, None, &cfg)?;
+            let mut radio = apply(board, None, &cfg, false)?;
             radio.set_test(Test::Prbs)?;
             // Ctrl-C ends the point being streamed and the scan
             let interrupted = stream::sigint();
@@ -190,7 +196,7 @@ fn main() -> Result<()> {
             if ok == 0 { bail!("no delay pair carries the PRBS: the port is not working"); }
         }
         Job::Test { cfg, test, mode } => {
-            let mut radio = apply(board, None, &cfg)?;
+            let mut radio = apply(board, None, &cfg, false)?;
             radio.set_test(test)?;
             println!("digital test mode {mode}: the AD9361 now drives its data port with it");
             println!("capture it with: b210 capture --source radio ...; any `apply` clears it");
@@ -261,9 +267,34 @@ fn print_polls(polls: Vec<PollRecord>) {
     }
 }
 
+/// What a successful apply says by default: per direction the LO, the
+/// bandwidth and the gains applied; the rate applied and read back from
+/// the chip's registers; the locks. (-v adds the plan and every poll.)
+fn summary(cfg: &Config, rate_read: f64, status: [u8; 5]) -> Vec<String> {
+    use b210::ad9361::Dir;
+    use b210::config::Change;
+    let mut lines = Vec::new();
+    let side = |dir: Dir, lo: f64, bw: f64, gains: [Option<f64>; 2]| -> String {
+        let mut parts = vec![Change::Lo { direction: dir, hz: lo }.to_string(), Change::Bandwidth { direction: dir, hz: bw }.to_string()];
+        for (channel, g) in gains.iter().enumerate() {
+            if let Some(db) = g { parts.push(Change::Gain { direction: dir, channel, db: *db }.to_string()); }
+        }
+        parts.join(", ")
+    };
+    if let Some(r) = &cfg.rx {
+        lines.push(format!("applied {}", side(Dir::Rx, r.lo_hz, r.bandwidth_hz, [r.ch0.map(|c| c.gain_db), r.ch1.map(|c| c.gain_db)])));
+    }
+    if let Some(t) = &cfg.tx {
+        lines.push(format!("applied {}", side(Dir::Tx, t.lo_hz, t.bandwidth_hz, [t.ch0.map(|c| c.gain_db), t.ch1.map(|c| c.gain_db)])));
+    }
+    lines.push(format!("rate {} applied, {} read back from the chip's registers; {}", b210::units::hz(cfg.rate_hz),
+                       b210::units::hz(rate_read), status_line(status)));
+    lines
+}
+
 /// Bring the chip up and apply `old` (if given), then `new`, every step
 /// printed; the radio. `close` (or dropping it) mutes the transmitter.
-fn apply(board: Board, old: Option<&Config>, new: &Config) -> Result<Radio> {
+fn apply(board: Board, old: Option<&Config>, new: &Config, verbose: bool) -> Result<Radio> {
     let mut configs = Vec::new();
     if let Some(old) = old {
         configs.push(("from", old));
@@ -271,14 +302,18 @@ fn apply(board: Board, old: Option<&Config>, new: &Config) -> Result<Radio> {
     configs.push(("to", new));
     let mut before = None;
     for (name, c) in &configs {
-        println!("plan {name}:");
-        for (k, change) in Config::changes(before, c).iter().enumerate() {
-            println!("  {:>2}. {change}", k + 1);
+        if verbose {
+            println!("plan {name}:");
+            for (k, change) in Config::changes(before, c).iter().enumerate() {
+                println!("  {:>2}. {change}", k + 1);
+            }
         }
         before = Some(*c);
     }
+    // the polls and the status are always printed when a step fails
+    let polls = |p: Vec<PollRecord>| if verbose { print_polls(p) };
 
-    println!("bring-up (RESETB pulse, product id, Ad9361::init):");
+    if verbose { println!("bring-up (RESETB pulse, product id, Ad9361::init):"); }
     let t = Instant::now();
     let mut radio = match board.bring_up() {
         Ok(radio) => radio,
@@ -289,24 +324,30 @@ fn apply(board: Board, old: Option<&Config>, new: &Config) -> Result<Radio> {
     };
     let elapsed = ms(t);
     let stats = radio.stats();
-    print_polls(radio.take_polls());
+    polls(radio.take_polls());
     let status = radio.read(STATUS_REGS)?;
-    println!("  {elapsed:.1} ms, {} packets, {} operations; {}", stats.packets, stats.ops, status_line(status));
+    if verbose { println!("  {elapsed:.1} ms, {} packets, {} operations; {}", stats.packets, stats.ops, status_line(status)); }
+    else { println!("bring-up {elapsed:.0} ms"); }
 
+    let mut polls_ok = true;
     for (name, c) in configs {
-        println!("apply {name}:");
+        if verbose { println!("apply {name}:"); }
         let mut k = 0;
         let mut last = radio.stats();
         let mut failed = None;
         let r = radio.apply_with(c, |change, took, probe| {
             k += 1;
             let s = probe.stats();
-            println!("  {k:>2}. {change}: {:.1} ms, {} packets, {} operations", took.as_secs_f64() * 1e3,
-                     s.packets - last.packets, s.ops - last.ops);
-            print_polls(probe.take_polls());
-            match probe.read(STATUS_REGS) {
-                Ok(v) => println!("      {}", status_line(v)),
-                Err(e) => failed = Some(e),
+            let p = probe.take_polls();
+            polls_ok &= p.iter().all(|p| p.ok);
+            if verbose {
+                println!("  {k:>2}. {change}: {:.1} ms, {} packets, {} operations", took.as_secs_f64() * 1e3,
+                         s.packets - last.packets, s.ops - last.ops);
+                print_polls(p);
+                match probe.read(STATUS_REGS) {
+                    Ok(v) => println!("      {}", status_line(v)),
+                    Err(e) => failed = Some(e),
+                }
             }
             last = probe.stats();
         });
@@ -320,7 +361,12 @@ fn apply(board: Board, old: Option<&Config>, new: &Config) -> Result<Radio> {
             return Err(e.into());
         }
     }
-    let polls_ok = radio.take_polls().iter().all(|p| p.ok);
+    polls_ok &= radio.take_polls().iter().all(|p| p.ok);
+    if !verbose {
+        let rate = radio.configured_rate()?;
+        let status = radio.read(STATUS_REGS)?;
+        for line in summary(new, rate, status) { println!("{line}"); }
+    }
     println!("done: every poll {}", if polls_ok { "succeeded" } else { "did not succeed" });
     Ok(radio)
 }
@@ -356,8 +402,8 @@ mod tests {
         std::fs::write(&bad, "rate_hz = 30.72e6\n[rx]\nlo_hz = 1e3\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n").unwrap();
         let good = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/config.toml");
         let cases = [
-            Cmd::Apply { config: bad.clone(), from: None },
-            Cmd::Apply { config: good.clone(), from: Some(dir.join("missing.toml")) },
+            Cmd::Apply { config: bad.clone(), from: None, verbose: false },
+            Cmd::Apply { config: good.clone(), from: Some(dir.join("missing.toml")), verbose: false },
             Cmd::Test { config: bad.clone(), mode: "tone".into() },
             Cmd::Scan { config: bad.clone(), seconds: 0.1 },
             Cmd::Peek { regs: vec!["0x37".into(), "zz".into()] },
@@ -365,7 +411,23 @@ mod tests {
         for cmd in cases {
             assert!(prepare(cmd).is_err());
         }
-        assert!(prepare(Cmd::Apply { config: good.clone(), from: Some(good) }).is_ok());
+        assert!(prepare(Cmd::Apply { config: good.clone(), from: Some(good), verbose: false }).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Apply printed 66 .. 90 lines on success, every calibration poll.
+    /// By default it says what it reached in a few lines: the LO, rate,
+    /// bandwidth and gains applied, the rate read back from the chip, the
+    /// locks; -v gives the plan and the polls.
+    #[test]
+    fn a_successful_apply_says_what_it_reached_in_a_few_lines() {
+        let cfg = load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/config.toml")).unwrap();
+        let lines = summary(&cfg, 30.72e6, [0x80, 0x02, 0x02, 0x0A, 0x00]);
+        assert!(lines.len() <= 4, "{} lines: {lines:#?}", lines.len());
+        let text = lines.join("\n");
+        for want in ["rx LO 2.45 GHz", "tx LO 2.45 GHz", "rate 30.72 MHz", "rx bandwidth 20 MHz", "rx ch0 gain 60 dB",
+                     "tx ch1 gain 55.5 dB", "read back", "BBPLL locked", "rx PLL locked", "tx PLL locked"] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
     }
 }
