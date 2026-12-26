@@ -80,8 +80,8 @@ module sample_domain (
   function [15:0] gray16(input [15:0] b); gray16 = b ^ (b >> 1); endfunction
 
   // -- configuration from the bus side ------------------------------------------------
-  (* ASYNC_REG = "TRUE" *) reg [1:0] rx_source1 = 0, rx_source = 0;
-  (* ASYNC_REG = "TRUE" *) reg time_req1 = 0, time_req2 = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg [1:0] rx_source1 = 0, rx_source = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg time_req1 = 0, time_req2 = 0;
   always @(posedge sclk) begin
     rx_source1 <= rx_source_async; rx_source <= rx_source1; time_req1 <= time_req; time_req2 <= time_req1;
   end
@@ -176,10 +176,20 @@ module sample_domain (
   always @(posedge sclk) hb <= hb + 1;
   assign sclk_alive = hb[1];
 
-  assign cdc_lost_gray  = gray16(cdc_lost);
-  assign underflow_gray = gray16(underflows);
-  assign late_gray      = gray16(lates);
-  assign burst_ack_gray = gray16(burst_acks);
+  // The counters cross to the bus clock as gray_sync requires: Gray-coded in a
+  // register, as `now` is. Gray computed by gates (gray16 of the count) can
+  // glitch while the count carries, and a synchroniser that samples the
+  // glitch holds a value the counter never had. Each counter moves by at most
+  // 1 per sclk, so its registered Gray code changes one bit at a time.
+  reg [15:0] cdc_lost_g = 0, underflow_g = 0, late_g = 0, burst_ack_g = 0;
+  always @(posedge sclk) begin
+    cdc_lost_g <= gray16(cdc_lost); underflow_g <= gray16(underflows);
+    late_g <= gray16(lates); burst_ack_g <= gray16(burst_acks);
+  end
+  assign cdc_lost_gray  = cdc_lost_g;
+  assign underflow_gray = underflow_g;
+  assign late_gray      = late_g;
+  assign burst_ack_gray = burst_ack_g;
 endmodule
 
 `default_nettype wire

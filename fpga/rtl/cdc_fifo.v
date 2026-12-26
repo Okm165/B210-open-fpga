@@ -40,7 +40,7 @@ module cdc_fifo #(
   reg [W-1:0] mem [0:DEPTH-1];
 
   reg [AW:0] wp = 0, wp_g = 0, rp = 0, rp_g = 0;
-  (* ASYNC_REG = "TRUE" *) reg [AW:0] rp_g1 = 0, rp_g2 = 0, wp_g1 = 0, wp_g2 = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg [AW:0] rp_g1 = 0, rp_g2 = 0, wp_g1 = 0, wp_g2 = 0;
 
   // full: the writer is a whole depth ahead of what it knows was read; in
   // Gray code that is: top two bits inverted, the rest equal

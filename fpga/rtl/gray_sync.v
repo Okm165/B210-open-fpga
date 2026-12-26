@@ -12,6 +12,11 @@
 //   2. each chunk XORs in the parity of every chunk above it.
 // `b` is the source's count 4 clocks (of clk) ago or later; it never moves
 // backwards and never shows a value the source did not hold.
+//
+// Every synchroniser flop in this design is (* ASYNC_REG = "TRUE", keep *):
+// ASYNC_REG for Vivado; keep because nothing else stops yosys packing a chain
+// of 3 or more flops into an SRL16E (techlibs/xilinx/xilinx_srl.pmg skips
+// only kept flops), and an SRL is no synchroniser; nextpnr ignores ASYNC_REG.
 `default_nettype none
 
 module gray_sync #(
@@ -22,7 +27,7 @@ module gray_sync #(
   output reg  [W-1:0] b = 0
 );
   localparam C = W / 16;
-  (* ASYNC_REG = "TRUE" *) reg [W-1:0] g1 = 0, g2 = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg [W-1:0] g1 = 0, g2 = 0;
   reg [W-1:0] prefix = 0;     // per chunk: XOR of the chunk's bits from the top down to i
                               // (`local` would be a SystemVerilog keyword)
   integer c, i;

@@ -144,7 +144,7 @@ module b210 #(
   ODDR #(.DDR_CLK_EDGE("SAME_EDGE"), .INIT(1'b0), .SRTYPE("SYNC")) o_ifclk
     (.C(ifclk), .CE(1'b1), .R(1'b0), .S(1'b0), .D1(1'b1), .D2(1'b0), .Q(IFCLK));
 
-  (* ASYNC_REG = "TRUE" *) reg [1:0] bus_rs = 2'b11;
+  (* ASYNC_REG = "TRUE", keep *) reg [1:0] bus_rs = 2'b11;
   always @(posedge bus_clk or negedge locked) if (!locked) bus_rs <= 2'b11; else bus_rs <= {bus_rs[0], 1'b0};
   wire rst = bus_rs[1];
   // the IDELAYCTRL's reset: 32 bus cycles = 320 ns >= 52 ns after rst
@@ -161,7 +161,7 @@ module b210 #(
     .ref200(ref200), .ref_rst(ref_rst), .delay_ready(delay_ready),
     .dclk(dclk), .two_async(two), .stb(io_stb), .adc(adc), .dac(dac));
   // x_rst: see the header. up counts bus cycles with everything fine.
-  (* ASYNC_REG = "TRUE" *) reg ready1 = 0, ready2 = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg ready1 = 0, ready2 = 0;
   reg [9:0] up = 0;
   reg       x_rst = 1;
   always @(posedge bus_clk) begin
@@ -172,7 +172,7 @@ module b210 #(
   always @(posedge bus_clk or negedge locked)
     if (!locked) x_rst <= 1; else x_rst <= up != 10'h3FF || (x_rst && rx_running);
   // srst: set by x_rst at once (dclk may be stopped), released on dclk
-  (* ASYNC_REG = "TRUE" *) reg [1:0] s_rs = 2'b11;
+  (* ASYNC_REG = "TRUE", keep *) reg [1:0] s_rs = 2'b11;
   always @(posedge dclk or posedge x_rst) if (x_rst) s_rs <= 2'b11; else s_rs <= {s_rs[0], 1'b0};
   wire srst = s_rs[1];
   wire stb  = io_stb && !srst;
@@ -326,7 +326,7 @@ module b210 #(
   // last 1023 bus cycles = 10.24 us, so a strobe every other cycle cannot
   // look like a stopped clock and a stopped clock cannot look alive
   reg [63:0] now_p = 0;
-  (* ASYNC_REG = "TRUE" *) reg alive1 = 0, alive2 = 0, alive_p = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg alive1 = 0, alive2 = 0, alive_p = 0;
   reg [9:0]  still = 0;
   wire alive_change = alive2 != alive_p;
   always @(posedge bus_clk) begin
@@ -349,7 +349,7 @@ module b210 #(
   // so that it rises no earlier than the now copy: gray_sync takes 4 stages
   // (2 synchronisers + local XOR + b), the ack 2 synchronisers + these 2.
   // Without that, a POLL of 0x014 could see "done" and read a mixed `now`.
-  (* ASYNC_REG = "TRUE" *) reg time_ack1 = 0, time_ack2 = 0, time_ack3 = 0, time_ack4 = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg time_ack1 = 0, time_ack2 = 0, time_ack3 = 0, time_ack4 = 0;
   always @(posedge bus_clk) begin
     time_ack1 <= time_ack; time_ack2 <= time_ack1; time_ack3 <= time_ack2; time_ack4 <= time_ack3;
   end
@@ -396,7 +396,7 @@ module b210 #(
     cmd_lit <= (res_w_valid && res_w_last) ? 23'h7FFFFF : cmd_lit != 0 ? cmd_lit - 1 : 0;
     err_lit <= trouble != trouble_p ? 28'hFFFFFFF : err_lit != 0 ? err_lit - 1 : 0;
   end
-  (* ASYNC_REG = "TRUE" *) reg [1:0] txa = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg [1:0] txa = 0;
   always @(posedge bus_clk) txa <= {txa[0], tx_active};
   assign LED_STATUS   = beat[25];
   assign LED_CLK_G    = locked && sample_running;

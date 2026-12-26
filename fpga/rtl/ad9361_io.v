@@ -107,7 +107,7 @@ module ad9361_io #(
   BUFG b_dclk (.I(data_clk), .O(dclk));
   IDELAYCTRL dctl (.REFCLK(ref200), .RST(ref_rst), .RDY(delay_ready));
 
-  (* ASYNC_REG = "TRUE" *) reg two1 = 0, two = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg two1 = 0, two = 0;
   always @(posedge dclk) begin two1 <= two_async; two <= two1; end
 
   // -- rx: delay, capture -------------------------------------------------------------

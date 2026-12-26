@@ -84,7 +84,7 @@ module spi_master #(
   reg [7:0]    rx = 0;             // the last 8 bits in
   reg [5:0]    h = 0;              // half period, 0 .. 49
   reg [CW-1:0] cnt = 0;            // cycle within the half
-  (* ASYNC_REG = "TRUE" *) reg miso1 = 0, miso2 = 0;
+  (* ASYNC_REG = "TRUE", keep *) reg miso1 = 0, miso2 = 0;
   always @(posedge clk) begin miso1 <= cat_miso; miso2 <= miso1; end
 
   wire       end_half = cnt == (d ? LAST1 : LAST0);
