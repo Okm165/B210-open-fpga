@@ -125,12 +125,13 @@ UMTS's, 8 s four GSM cycles, 1 s every beam's MIB.
 | GSM | FCCH tone; SCH: colour code, frame number | BCCH System Information: country, network, area, cell id, neighbours | timeslot 0 of the broadcast carrier |
 | UMTS | P-SCH, S-SCH, CPICH: scrambling code | BCH: MIB and SIBs | P-CCPCH, the whole carrier |
 | LTE | PSS, SSS: cell id; PBCH: MIB (width, frame number) | SIB1: network, tracking area, cell id; SIB2 ..: access, neighbours | MIB: the centre 1.08 MHz; SIBs: the whole carrier, SI-RNTI FFFF |
+| LTE-M | the LTE cell's PSS, SSS and MIB (SIB1-BR's size and repetitions) | SIB1-BR: SIB1 plus coverage enhancement; SI messages: access (CE levels, repetitions), neighbours | 6 PRB (a narrowband), hopping on a schedule the MIB and cell id fix: no control channel |
 | NR | SSB: PSS, SSS, PBCH: MIB | SIB1 | SSB: 240 subcarriers on the sync raster |
 | NB-IoT | NPSS (one for every cell): timing; NSSS: cell id; NPBCH: MIB-NB (mode, SIB1-NB's schedule) | SIB1-NB: network, tracking area, cell id; SIB2-NB, SIB3-NB: access, reselection | one 180 kHz block: in a GSM channel (stand-alone, its own timing), just past an LTE carrier's edge (guard band) or inside it |
 
 One band capture holds every carrier in the window. A decoder cuts its
 carrier out (mix to DC, low-pass, resample to the standard's rate), so the
-band files serve all four standards; `carrier.toml` is for a tool that
+band files serve every standard; `carrier.toml` is for a tool that
 wants an LTE carrier already at DC at LTE's rate.
 
 Decoders read files; none drives this board live, because they speak UHD
@@ -188,7 +189,12 @@ sight (18 windows over six bands, each captured three times):
   under the LO lost 3 dB. An LTE carrier has nothing at its centre.
 - **An LTE MIB says whether LTE-M is served:** `schedulingInfoSIB1-BR-r13`
   non-zero schedules a SIB1 for LTE-M devices (36.213 Tables 7.1.6-1,
-  7.1.7.2.7-1). Here only the 800 and 900 MHz cells did.
+  7.1.7.2.7-1). Here only the 800 and 900 MHz cells did. LTE-M's
+  broadcast needs no control channel: SIB1-BR's subframes, narrowbands and
+  redundancy versions follow from that field and the cell id, and SIB1-BR
+  schedules the SI messages in the same way. Two traps: an SI message keeps
+  one scrambling sequence for 4 subframes (FDD; SIB1-BR for 1), and
+  `si-Narrowband` counts from 1. Both need the turbo code.
 - **NB-IoT sits at the edges.** One 180 kHz block, stand-alone in a GSM
   channel or in an LTE carrier's guard band, megahertz from that carrier's
   centre: search its NPSS at every 100 kHz raster point of the window, not
