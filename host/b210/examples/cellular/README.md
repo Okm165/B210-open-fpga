@@ -71,10 +71,10 @@ b210-live host/b210/examples/cellular/b8.toml --center-hz 950.0677e6 --span-hz 1
 The tone is the spike on the hump; `p` centres it and the header reads its
 frequency. (measured - f - 67 708 Hz) / f is the board's clock error. The
 TCXO runs free, so that one number, in ppm, holds on every band at one
-moment. It is not fixed: while streaming it has moved 0.2 ppm within 17 s
-of one recording (cause not established), about 4 us of timing over
-20 s, so a decode longer than a few seconds tracks it rather than fixing
-it.
+moment. Within a recording it holds: frame timing from base stations through
+recordings of 4 to 42 s is a straight line to a few nanoseconds (at most
+0.006 ppm of change). Between recordings, hours apart, it moves by a few
+hundredths of a ppm (0.015 ppm over 10 hours). Measure it on every recording.
 
 **A TDD frame** is shorter than a waterfall line, so it needs a capture:
 
@@ -176,11 +176,14 @@ reproduces.
 
 - **The clock first.** Every carrier of every standard shows the same
   error at a given moment: the board's free-running TCXO (a few ppm). At
-  2.6 GHz, 3 ppm is 7.8 kHz, over half an LTE subcarrier; measure it on
-  any carrier (above) and give it to every decoder, and over a long
-  recording measure it again as it goes: it drifted 0.2 ppm in 17 s of
-  one recording, and read at one value that 20 s recording gave 57 % of
-  its LTE SIB1s where each 3 s slice gave all.
+  2.6 GHz, 3 ppm is 7.8 kHz, over half an LTE subcarrier; measure it once
+  per recording on any carrier (above), from a signal the cell repeats
+  exactly: a GSM frequency-correction burst, a UMTS pilot, LTE reference
+  signals. Give it to every decoder. An LTE estimate from the cyclic prefix
+  alone can be 0.3 ppm off for a whole capture. A 20 s recording cut 0.09
+  ppm off walks 1.8 us, enough to lose 43 % of its LTE SIB1s. Each 3 s slice
+  of it, walking less, gave all of them, and for a while that read as a
+  drifting clock.
 - **A synchronisation match is not a cell, and its absence is no proof.**
   A bursty carrier correlates with LTE's PSS better than a weak real cell
   unless the correlation is divided by the energy under it, and a GSM
