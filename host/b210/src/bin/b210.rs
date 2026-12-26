@@ -41,9 +41,11 @@ enum Cmd {
     Load {
         image: std::path::PathBuf,
         /// stock FX3 firmware (Intel HEX), checked against the SHA-256 that
-        /// scripts/toolchain.sh pins
-        #[arg(long, default_value = usb::FIRMWARE_DEFAULT)]
-        firmware: std::path::PathBuf,
+        /// scripts/env.sh pins; needed only from the bootloader
+        /// (`scripts/toolchain.sh firmware` fetches it to scripts/env.sh's
+        /// B210_FIRMWARE)
+        #[arg(long, env = "B210_FIRMWARE")]
+        firmware: Option<std::path::PathBuf>,
     },
     /// The FX3 firmware's state (1 ready for an image, 2 configuring, 4 running)
     State,
@@ -120,6 +122,20 @@ mod tests {
         // negative control: an unbounded window keeps every packet
         let all: usize = (0..2000u64).map(|p| stream::within(first + p * per as u64, per, 0, u64::MAX).len()).sum();
         assert_eq!(all, 2000 * per);
+    }
+
+    /// The FX3 firmware's path is the user's (`--firmware`, else
+    /// `B210_FIRMWARE`, as scripts/env.sh sets it), never a path compiled
+    /// into the binary: no default.
+    #[test]
+    fn the_firmware_path_comes_from_the_flag_or_the_environment() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let load = cli.find_subcommand("load").unwrap();
+        let fw = load.get_arguments().find(|a| a.get_id() == "firmware").unwrap();
+        assert_eq!(fw.get_env().and_then(|e| e.to_str()), Some(usb::FIRMWARE_ENV));
+        assert!(fw.get_default_values().is_empty(), "a default: {:?}", fw.get_default_values());
+        assert!(!fw.is_required_set(), "only a bootloader needs it: a running FX3 does not");
     }
 
     #[test]
@@ -208,7 +224,7 @@ fn main() -> Result<()> {
     // `load` starts from whatever the FX3 runs, possibly its bootloader, so
     // it opens the board itself once the firmware is up.
     if let Cmd::Load { image, firmware } = &cli.cmd {
-        return load(image, firmware);
+        return load(image, firmware.as_deref());
     }
     // Buffering is planned before the endpoints open; commands that do not
     // stream still use the default so the usbfs check has one plan.
@@ -250,12 +266,17 @@ fn main() -> Result<()> {
 
 /// `b210 load`: from the FX3 bootloader or a running firmware to a running
 /// FPGA image, each step printed with its duration.
-fn load(image: &std::path::Path, firmware: &std::path::Path) -> Result<()> {
+fn load(image: &std::path::Path, firmware: Option<&std::path::Path>) -> Result<()> {
     // Read the image first: a wrong path fails before the board is touched.
     let bytes = std::fs::read(image).with_context(|| format!("{}", image.display()))?;
     match usb::on_bus()? {
         OnBus::Running => println!("FX3 firmware: already running ({:04x}:{:04x})", usb::VID, usb::PID),
         OnBus::Bootloader => {
+            let Some(firmware) = firmware else {
+                bail!("the FX3 runs its ROM bootloader and needs its firmware: --firmware FILE or {}=FILE \
+                       (`scripts/toolchain.sh firmware` fetches it; `just load` passes scripts/env.sh's path)",
+                      usb::FIRMWARE_ENV);
+            };
             let t = Instant::now();
             let fw = usb::read_firmware(firmware)?;
             println!("FX3 firmware: {} verified (SHA-256 {}), {} bytes in {} writes, entry {:#010x} ({:.3} s)",

@@ -171,9 +171,11 @@ pub enum Error {
     Bootloader,
     #[error("no FX3 bootloader ({BOOT_VID:04x}:{BOOT_PID:04x}) on USB")]
     NoBootloader,
-    #[error("firmware {}: {source}", path.display())]
+    #[error("firmware {}: {source} (`scripts/toolchain.sh firmware` fetches it to the path scripts/env.sh \
+             sets as B210_FIRMWARE)", path.display())]
     FirmwareFile { path: std::path::PathBuf, source: std::io::Error },
-    #[error("firmware {}: SHA-256 {got}, expected {FIRMWARE_SHA256} (scripts/toolchain.sh uhd)", path.display())]
+    #[error("firmware {}: SHA-256 {got}, expected {FIRMWARE_SHA256} (`scripts/toolchain.sh firmware` fetches \
+             the pinned one)", path.display())]
     FirmwareHash { path: std::path::PathBuf, got: String },
     #[error("firmware HEX: {0}")]
     Hex(#[from] HexError),
@@ -816,11 +818,16 @@ pub const BOOT_CHUNK: usize = 4096;
 /// The manufacturer strings of a running firmware (UHD `firmware_loaded`).
 const FIRMWARE_MANUFACTURERS: [&str; 3] = ["Ettus Research LLC", "National Instruments Corp.", "Free Software Folks"];
 
-/// Where `scripts/toolchain.sh uhd` puts Ettus's stock FX3 firmware.
-pub const FIRMWARE_DEFAULT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tools/uhd315/images/usrp_b200_fw.hex");
-/// SHA-256 of that file, the value scripts/toolchain.sh asserts when it
-/// extracts it from Ettus's UHD 4.9.0.1 archive. The FX3 executes whatever
-/// it is given, so a file that is not this one is never downloaded.
+/// The environment variable that names Ettus's stock FX3 firmware file
+/// (`b210 load --firmware` overrides it). scripts/env.sh sets it, to where
+/// `scripts/toolchain.sh firmware` puts the file; the binary has no path of
+/// its own.
+pub const FIRMWARE_ENV: &str = "B210_FIRMWARE";
+/// SHA-256 of that file: scripts/env.sh's FX3_FW_SHA256, the value
+/// scripts/toolchain.sh asserts when it extracts it from Ettus's UHD
+/// 4.9.0.1 archive (test the_firmware_pin_is_env_sh_s). The FX3 executes
+/// whatever it is given, so a file that is not this one is never
+/// downloaded.
 pub const FIRMWARE_SHA256: &str = "cc8e4bc968d91d1a67c63871ce5b2c1613c49676fe363bf2f6e336059899ae5c";
 
 /// What is on the bus.
@@ -986,7 +993,7 @@ pub fn parse_hex(text: &str) -> std::result::Result<FirmwareImage, HexError> {
 
 /// Lowercase hex SHA-256. The `sha2` crate is a dependency for this alone:
 /// nothing else in the dependency tree computes SHA-256, the pin in
-/// toolchain.sh is a SHA-256 (so a weaker or different hash cannot check
+/// scripts/env.sh is a SHA-256 (so a weaker or different hash cannot check
 /// it), and a hand-written SHA-256 would be unreviewed crypto code.
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -1298,16 +1305,28 @@ mod tests {
         }
     }
 
-    /// The real firmware, where `scripts/toolchain.sh uhd` has put it: the
-    /// pinned hash matches and the image parses into valid writes.
+    /// The firmware pin is one value: scripts/env.sh's FX3_FW_SHA256, which
+    /// scripts/toolchain.sh checks on download, is the loader's.
     #[test]
+    fn the_firmware_pin_is_env_sh_s() {
+        let env = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/env.sh")).unwrap();
+        let pins: Vec<&str> = env.lines().filter_map(|l| l.strip_prefix("FX3_FW_SHA256=")).collect();
+        assert_eq!(pins, [FIRMWARE_SHA256]);
+        // and env.sh names the variable the loader reads
+        assert!(env.lines().any(|l| l.starts_with(&format!("{FIRMWARE_ENV}=\"${{{FIRMWARE_ENV}:-"))));
+    }
+
+    /// The real firmware, where $B210_FIRMWARE says it is (`just
+    /// test-firmware`: scripts/env.sh's path, where `scripts/toolchain.sh
+    /// firmware` puts it): the pinned hash matches and the image parses into
+    /// valid writes. Ignored when B210_FIRMWARE was not set at build time
+    /// (build.rs: `just check` needs no `just setup`); when it is set, a
+    /// missing or wrong file fails, it is never skipped.
+    #[test]
+    #[cfg_attr(not(b210_firmware), ignore = "B210_FIRMWARE not set: `just test-firmware` runs it")]
     fn stock_firmware_parses() {
-        let path = Path::new(FIRMWARE_DEFAULT);
-        if !path.exists() {
-            eprintln!("skipped: {FIRMWARE_DEFAULT} not present");
-            return;
-        }
-        let image = read_firmware(path).unwrap();
+        let path = std::env::var_os(FIRMWARE_ENV).expect("B210_FIRMWARE is not set: `just test-firmware`");
+        let image = read_firmware(Path::new(&path)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(image.entry, 0x4001_9DEC);
         assert!(image.chunks.iter().all(|(a, d)| a.is_multiple_of(4) && !d.is_empty() && d.len() <= BOOT_CHUNK));
     }

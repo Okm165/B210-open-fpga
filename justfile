@@ -39,6 +39,10 @@ test-fpga filter='':
 test-host:
     cd host && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings
 
+# The FX3 firmware at scripts/env.sh's B210_FIRMWARE: the pinned SHA-256, a valid image (after `just setup`)
+test-firmware:
+    source scripts/env.sh && cd host && B210_FIRMWARE="$B210_FIRMWARE" cargo test --locked --lib stock_firmware
+
 # Both test suites; needs no board and no `just setup`
 check: test-fpga test-host
 
