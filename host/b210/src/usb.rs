@@ -8,9 +8,11 @@
 //! sends the command packet on EP4, then waits on EP8, where
 //! `RESULT_TRANSFERS` 1024-byte transfers stay queued for the life of the
 //! device, until the result carrying the command's sequence number arrives.
-//! The EP8 byte stream is split into packets by the S(L) rule of
-//! docs/PROTOCOL.md section 1 (`proto::packets`: a transfer may begin or end
-//! in the middle of a packet, and may hold several short packets). Event
+//! Each EP8 transfer is framed alone by the S(L) rule of docs/PROTOCOL.md
+//! section 1 (`proto::packets`: one FX3 buffer is one packet, so a transfer
+//! starts with a header and holds whole packets; nothing is carried to the
+//! next transfer, and one that is not whole packets fails only the command
+//! waiting on it). Event
 //! packets met on the way are kept for [`Ctrl::drain_events`]; a result
 //! with another sequence number answers an earlier command that timed out
 //! and is discarded. Completions wake the wait through the kernel's event:
@@ -196,6 +198,20 @@ pub enum Error {
     Fx3State { state: u8, want: u8 },
     #[error("protocol: {0}")]
     Proto(proto::Error),
+    /// Opening: the FPGA did not answer the identifying read.
+    #[error("the FPGA does not answer ({0}): no image loaded? `b210 load IMAGE`")]
+    NoImage(Box<Error>),
+    /// Opening: the image's id register is not this project's.
+    #[error("the FPGA image reads id {0:#010x}, not 0x42323130 (\"B210\"): not an image of this project; \
+             `b210 load IMAGE` with one built from fpga/")]
+    NotOurImage(u32),
+    /// Opening: the image speaks a protocol version this host does not.
+    /// An image of another version can ignore registers this host writes
+    /// (an address it does not decode ignores writes and reads 0), so it
+    /// is not used at all.
+    #[error("the FPGA image speaks protocol {image} (build {build}, commit {commit:08x}); this host speaks \
+             protocol {host}: load an image built from the same source as this host (`b210 load IMAGE`)")]
+    Protocol { image: u16, build: u16, commit: u32, host: u16 },
     #[error("command {sequence} returned {got} results for {want} operations")]
     ReplyCount { sequence: u16, got: usize, want: usize },
     #[error("opcode {opcode} at {addr:#06x}: {status}")]
@@ -457,8 +473,6 @@ pub struct Ctrl<T: Transport = Nusb> {
     /// The sequence number of the next command.
     sequence: u16,
     rsp: T::In,
-    /// EP8 bytes not yet split into packets: the start of an incomplete one.
-    pending: Vec<u8>,
     /// Event records met on EP8 since the last `drain_events`.
     events: Vec<Event>,
 }
@@ -470,7 +484,7 @@ impl<T: Transport> Ctrl<T> {
             let b = rsp.allocate(proto::CONTROL_BUFFER);
             rsp.submit(b);
         }
-        Ctrl { transport, cmd, cmd_buf: None, sequence: 0, rsp, pending: Vec::new(), events: Vec::new() }
+        Ctrl { transport, cmd, cmd_buf: None, sequence: 0, rsp, events: Vec::new() }
     }
 
     /// Event records met on EP8 since the last call, after collecting the
@@ -597,10 +611,10 @@ impl<T: Transport> Ctrl<T> {
         }
     }
 
-    /// Wait at most `wait` for one EP8 transfer, append its bytes to the
-    /// stream and split it: events are kept, results other than `sequence`'s
-    /// discarded. None: no transfer completed; Some(Some(replies)): the
-    /// result for `sequence` was in it.
+    /// Wait at most `wait` for one EP8 transfer and frame it alone
+    /// (`proto::packets`: one FX3 buffer is one packet): events are kept,
+    /// results other than `sequence`'s discarded. None: no transfer
+    /// completed; Some(Some(replies)): the result for `sequence` was in it.
     fn collect(&mut self, wait: Duration, sequence: Option<u16>) -> Result<Option<Option<Vec<Reply>>>> {
         // every transfer gone (each refilled but after a disconnect)
         if self.rsp.pending() == 0 {
@@ -608,16 +622,14 @@ impl<T: Transport> Ctrl<T> {
         }
         let Some(c) = self.rsp.wait_next_complete(wait) else { return Ok(None) };
         let n = c.actual_len;
-        // A cancelled or failed transfer can still report the bytes it had;
-        // they are part of the stream, so take them before the status.
-        self.pending.extend_from_slice(&c.buffer[..n]);
         let buf = c.buffer;
         match c.status {
-            Ok(()) => self.rsp.submit(buf),
+            Ok(()) => {}
             Err(TransferError::Disconnected) => return Err(TransferError::Disconnected.into()),
             Err(e) => {
                 // Clear a halt and refill; the command fails, the next one
-                // starts afresh (no spinning on a persistent fault).
+                // starts afresh (no spinning on a persistent fault). What a
+                // failed transfer held is no packet to trust.
                 if matches!(e, TransferError::Stall) {
                     let _ = self.rsp.clear_halt();
                 }
@@ -625,14 +637,11 @@ impl<T: Transport> Ctrl<T> {
                 return Err(e.into());
             }
         }
-        match take(&mut self.pending, sequence, &mut self.events) {
-            Ok(replies) => Ok(Some(replies)),
-            Err(e) => {
-                // no length to resynchronise on: the buffered bytes go
-                self.pending.clear();
-                Err(Error::Proto(e))
-            }
-        }
+        // a bad transfer fails this command; the next transfer is framed
+        // afresh (nothing is carried across)
+        let r = take(&buf[..n], sequence, &mut self.events);
+        self.rsp.submit(buf);
+        r.map(Some).map_err(Error::Proto)
     }
 
     pub fn write(&mut self, addr: u16, data: u32) -> Result<()> {
@@ -660,18 +669,17 @@ impl<T: Transport> Drop for Ctrl<T> {
     }
 }
 
-/// Split every complete packet off the front of `stream` (keeping an
-/// incomplete one for the next transfer): event records are appended to
-/// `events` (beyond [`EVENT_LIMIT`] they are dropped), the replies of the
-/// result for `sequence` are returned, every other result is discarded
-/// (it answers a command that already timed out), and data or command
-/// packets, which never arrive on EP8, are ignored.
-fn take(stream: &mut Vec<u8>, sequence: Option<u16>, events: &mut Vec<Event>) -> std::result::Result<Option<Vec<Reply>>, proto::Error> {
-    let ranges = proto::packets(stream, proto::CONTROL_BUFFER)?;
-    let used = ranges.last().map_or(0, |r| r.end);
+/// The packets of one EP8 transfer (`proto::packets`): event records are
+/// appended to `events` (beyond [`EVENT_LIMIT`] they are dropped), the
+/// replies of the result for `sequence` are returned, every other result
+/// is discarded (it answers a command that already timed out), and data or
+/// command packets, which never arrive on EP8, are ignored. A transfer
+/// that is not whole packets is an error, after its whole packets.
+fn take(transfer: &[u8], sequence: Option<u16>, events: &mut Vec<Event>) -> std::result::Result<Option<Vec<Reply>>, proto::Error> {
+    let framing = proto::packets(transfer, proto::CONTROL_BUFFER);
     let mut found = None;
-    for r in ranges {
-        let p = &stream[r];
+    for r in framing.packets {
+        let p = &transfer[r];
         let h = Header::decode(p)?;
         let body = &p[proto::HEADER..h.length.get()];
         match h.kind {
@@ -683,8 +691,7 @@ fn take(stream: &mut Vec<u8>, sequence: Option<u16>, events: &mut Vec<Event>) ->
             Kind::Result | Kind::Rx | Kind::Tx | Kind::Command => {}
         }
     }
-    stream.drain(..used);
-    Ok(found)
+    framing.bad.map_or(Ok(found), Err)
 }
 
 /// A command's result must have exactly one reply per operation. A short
@@ -1090,38 +1097,33 @@ mod tests {
 
     #[test]
     fn take_returns_our_result_keeps_events_and_discards_stale_results() {
-        let mut stream = Vec::new();
-        stream.extend(packet(Kind::Result, 9, &result(99))); // a timed-out command's late answer
-        stream.extend(packet(Kind::Event, 0, &event(5)));
-        stream.extend(packet(Kind::Result, 10, &result(10)));
-        stream.extend(packet(Kind::Event, 0, &[event(6), event(7)].concat()));
-        let tail = packet(Kind::Result, 11, &result(11));
-        stream.extend(&tail[..20]); // the start of a packet the next transfer completes
         let mut events = Vec::new();
-        let r = take(&mut stream, Some(10), &mut events).unwrap();
+        // a timed-out command's late answer, events, ours: one transfer each
+        assert_eq!(take(&packet(Kind::Result, 9, &result(99)), Some(10), &mut events).unwrap(), None);
+        assert_eq!(take(&packet(Kind::Event, 0, &event(5)), Some(10), &mut events).unwrap(), None);
+        let r = take(&packet(Kind::Result, 10, &result(10)), Some(10), &mut events).unwrap();
         assert_eq!(r.map(|r| r.iter().map(|r| r.data).collect::<Vec<_>>()), Some(vec![10]));
+        assert_eq!(take(&packet(Kind::Event, 0, &[event(6), event(7)].concat()), Some(10), &mut events).unwrap(), None);
         assert_eq!(events.iter().map(|e| e.count).collect::<Vec<_>>(), [5, 6, 7], "events before and after the result");
-        assert_eq!(stream, &tail[..20], "the incomplete packet stays");
-        // negative control: the stale sequence alone is not taken for ours
-        let mut stale = packet(Kind::Result, 9, &result(99));
-        assert_eq!(take(&mut stale, Some(10), &mut events).unwrap(), None);
-        assert!(stale.is_empty(), "consumed and discarded");
         // with no command in flight every result is discarded
-        let mut any = packet(Kind::Result, 10, &result(10));
-        assert_eq!(take(&mut any, None, &mut events).unwrap(), None);
+        assert_eq!(take(&packet(Kind::Result, 10, &result(10)), None, &mut events).unwrap(), None);
     }
 
     #[test]
-    fn take_caps_the_events_and_rejects_a_bad_stream() {
+    fn take_caps_the_events_and_rejects_a_bad_transfer() {
         let mut events = Vec::new();
         for _ in 0..EVENT_LIMIT / 7 + 2 {
-            let mut p = packet(Kind::Event, 0, &[event(1), event(1), event(1), event(1), event(1), event(1), event(1)].concat());
-            take(&mut p, None, &mut events).unwrap();
+            let p = packet(Kind::Event, 0, &[event(1), event(1), event(1), event(1), event(1), event(1), event(1)].concat());
+            take(&p, None, &mut events).unwrap();
         }
         assert_eq!(events.len(), EVENT_LIMIT);
         let mut bad = packet(Kind::Result, 1, &result(1));
         bad[3] = 0x20 | (bad[3] & 0x0F); // version 2
-        assert_eq!(take(&mut bad, Some(1), &mut events), Err(proto::Error::Version(2)));
+        assert_eq!(take(&bad, Some(1), &mut events), Err(proto::Error::Version(2)));
+        // a transfer cut short: no carrying over to the next one
+        let p = packet(Kind::Result, 1, &result(1));
+        assert!(matches!(take(&p[..20], Some(1), &mut events), Err(proto::Error::Truncated { .. })));
+        assert!(take(&p, Some(1), &mut events).unwrap().is_some(), "the next transfer frames afresh");
     }
 
     #[test]

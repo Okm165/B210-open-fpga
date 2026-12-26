@@ -95,8 +95,8 @@ fn main() -> Result<()> {
         println!("ch{ch}: rms {:.1} dBFS (DC removed), DC {di:+.2}/{dq:+.2} codes",
                  20.0 * (rms / 2048.0).log10());
     }
-    println!("{} sample times in {streamed:.2} s; lost {}, bad values {}, bad headers {}, overflow flags {}",
-             check.sample_times, check.lost, check.bad_values, check.bad_headers, check.overflow_flags);
+    println!("{} sample times in {streamed:.2} s; lost {}, bad values {}, bad headers {}, bad transfers {}, overflow flags {}",
+             check.sample_times, check.lost, check.bad_values, check.bad_headers, check.bad_transfers, check.overflow_flags);
     if !check.clean() {
         bail!("the stream was not clean");
     }

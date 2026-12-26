@@ -29,7 +29,11 @@ Constraints of the firmware's DMA channels (2 buffers per channel: data
 
   The pad is zero and ignored. A full command, result or event packet is
   16 + 126 x 8 = 16 + 63 x 16 = 1024 bytes = B.
-- One FX3 buffer is one packet, both directions.
+- One FX3 buffer is one packet, both directions. So a transfer from an IN
+  endpoint starts with a header and holds whole packets, and a reader frames
+  each transfer alone, by its headers' lengths: a transfer that is not
+  whole packets (cut short, a header that does not decode) costs only
+  itself, and the next transfer starts a packet again.
 - After every FPGA load the driver issues vendor request 0x72 (GPIF reset);
   the firmware does not start its bus state machine otherwise.
 
@@ -250,7 +254,7 @@ returns every writable register to the value given.
 | 0x011 | time_hi | r | time [63:32] as of the last time_lo read |
 | 0x012 / 0x013 | time_set_lo / hi | rw | the time to set (0) |
 | 0x014 | time_ctrl | w / r | write [0] = 1: set the time at the next sample (ignored while a set is pending); read [0]: a set is pending |
-| 0x020 | rx_ctrl | rw | write: start [0], stop [1] (strobes), timed [3], format [7:4], channels [9:8] (sc16, channel 0); read: [9:3] as written, [0] = a stream runs. A start with format not 1 or 2, or channels 0, is ignored; a start while a stream runs is ignored |
+| 0x020 | rx_ctrl | rw | write: start [0], stop [1] (strobes), timed [3], format [7:4], channels [9:8] (sc16, channel 0); read: [9:3] as written, [2] = the last start was refused, [0] = a stream runs. A start with format not 1 or 2, or channels 0, or sc16 with both channels in 1R1T (2 words per sample time at up to 61.44 MS/s exceeds the FPGA's 100 M words/s; use 2R2T or sc12), is refused: no stream, [2] set until a start that runs; a start while a stream runs is ignored |
 | 0x021 | rx_count | rw | sample times in the stream, 0 = until stopped (0) |
 | 0x022 / 0x023 | rx_at_lo / hi | rw | start time (with timed) (0) |
 | 0x024 | rx_spp | rw | [12:0] sample times per packet: a write above 8191 saturates to 8191; the stream clamps it to 16 .. the full count of section 3 (4096) |

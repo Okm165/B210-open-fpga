@@ -53,15 +53,69 @@ pub const RX_SOURCE: u16 = 0x0F0;
 /// `id`: "B210".
 pub const ID_VALUE: u32 = 0x4232_3130;
 
+/// The protocol version this host speaks: `version` [31:16]
+/// (PROTOCOL.md 6, regs.v PROTOCOL_VERSION).
+pub const PROTOCOL: u16 = 1;
+
 /// rx_ctrl bits.
 pub mod rx {
     pub const START: u32 = 1 << 0;
     pub const STOP: u32 = 1 << 1;
     pub const TIMED: u32 = 1 << 3;
+    /// Read: a stream runs.
+    pub const RUNNING: u32 = 1 << 0;
+    /// Read: the last start was refused (its configuration invalid:
+    /// PROTOCOL.md 6, rx_ctrl); cleared by a start that runs.
+    pub const REFUSED: u32 = 1 << 2;
+
+    /// Why rx_framer refuses a start of this configuration word (`config`)
+    /// with the data port in 2R2T (`two_r2t`) or 1R1T, as PROTOCOL.md 6's
+    /// rx_ctrl row states the rules (rx_framer.v cfg_ok); None: it takes
+    /// it.
+    pub fn refusal(config: u32, two_r2t: bool) -> Option<&'static str> {
+        let (format, channels) = (config >> 4 & 0xF, config >> 8 & 0x3);
+        if format != 1 && format != 2 {
+            Some("format: not 1 (sc16) or 2 (sc12)")
+        } else if channels == 0 {
+            Some("channels: none")
+        } else if format == 1 && channels == 3 && !two_r2t {
+            Some("rate: sc16 with both channels in 1R1T is 2 words per sample time at up to 61.44 MS/s, \
+                  over the FPGA's 100 M words/s; use 2R2T or sc12")
+        } else {
+            None
+        }
+    }
     /// The configuration word: format [7:4] (its wire code, 1 sc16, 2
     /// sc12) and channels [9:8].
     pub fn config(format: crate::proto::Format, channels: crate::proto::Channels) -> u32 {
         (format as u32) << 4 | (channels.bits() as u32) << 8
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::rx;
+
+    /// rx::refusal is PROTOCOL.md's rx_ctrl row, exhaustively: every
+    /// format code, channel mask and port; with the causes named.
+    #[test]
+    fn the_refusal_rules_are_the_protocols() {
+        let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/PROTOCOL.md")).unwrap();
+        assert!(doc.contains("[2] = the last start was refused"), "PROTOCOL.md's rx_ctrl row");
+        assert!(doc.contains("A start with format not 1 or 2, or channels 0, or sc16 with both channels in 1R1T"));
+        for format in 0..16u32 {
+            for channels in 0..4u32 {
+                for two in [false, true] {
+                    let ok = (format == 1 || format == 2) && channels != 0 && !(format == 1 && channels == 3 && !two);
+                    let r = rx::refusal(format << 4 | channels << 8, two);
+                    assert_eq!(r.is_none(), ok, "format {format} channels {channels} 2R2T {two}");
+                    if let Some(cause) = r {
+                        let want = if format != 1 && format != 2 { "format" } else if channels == 0 { "channels" } else { "rate" };
+                        assert!(cause.starts_with(want), "{cause}");
+                    }
+                }
+            }
+        }
     }
 }
 

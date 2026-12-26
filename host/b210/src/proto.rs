@@ -302,7 +302,7 @@ pub struct Header {
 }
 
 /// What was wrong with a packet, and what PROTOCOL.md expects instead.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// Fewer than `HEADER` bytes: how many.
     #[error("{0} bytes, shorter than the {HEADER}-byte header")]
@@ -320,6 +320,10 @@ pub enum Error {
     /// its transfer does not fit the endpoint's buffer.
     #[error("header length {0} (word 0 bits 15:0), expected {HEADER} ..= {DATA_BUFFER} bytes whose transfer fits the endpoint's buffer")]
     Length(u16),
+    /// A packet whose wire size S(L) runs past the transfer (`packets`):
+    /// its length L, S(L), the bytes the transfer holds from its header on.
+    #[error("header length {length} (word 0 bits 15:0) needs {size} bytes, the transfer holds {have}")]
+    Truncated { length: u16, size: usize, have: usize },
     /// Word 0 [27:26], reserved, is not zero: its value.
     #[error("reserved word 0 bits 27:26 = {0}, expected 0")]
     Reserved0(u8),
@@ -419,32 +423,52 @@ pub fn transfer_size(length: usize, buffer: usize) -> usize {
     words + if words.is_multiple_of(1024) { 4 } else { 0 }
 }
 
-/// The complete packets in `stream`, a byte stream from an endpoint with
-/// DMA buffer `buffer`: ranges of their wire bytes, a packet's size being
-/// S(L) of its header's length L (section 1). Everything after the last
-/// range is an incomplete packet, to be completed by the next transfer.
-/// Pure: the result depends only on the concatenated stream, not on how it
-/// was split into transfers. A header that does not decode is an error for
-/// the whole stream: there is no length to resynchronise on.
-pub fn packets(stream: &[u8], buffer: usize) -> Result<Vec<Range<usize>>, Error> {
-    let mut out = Vec::new();
+/// How one transfer from an endpoint with DMA buffer `buffer` frames.
+///
+/// PROTOCOL.md section 1: one FX3 buffer is one packet, sent as S(L)
+/// bytes, so that it ends the host's transfer (a short USB packet, or the
+/// buffer full). A transfer therefore starts with a header, and holds that
+/// packet and nothing else. Its packets are walked from its start by their
+/// headers' lengths (two would be framed, should a transfer ever hold two);
+/// anything else in it is `bad`, from the end of the last whole packet on.
+/// Nothing is carried to the next transfer: it starts a packet again,
+/// which is how a reader finds its footing after a bad transfer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Framing {
+    /// The whole packets, each S(L) bytes of its header's L, in order.
+    pub packets: Vec<Range<usize>>,
+    /// Why the rest of the transfer is no packet: a header that does not
+    /// decode (`Short` for fewer than 16 bytes left), a length whose S(L)
+    /// does not fit the buffer (`Length`), or a packet the transfer does
+    /// not hold whole (`Truncated`).
+    pub bad: Option<Error>,
+}
+
+/// The packets of one transfer (`Framing`). Pure, and bounded by the
+/// transfer: every range lies inside it.
+pub fn packets(transfer: &[u8], buffer: usize) -> Framing {
+    let mut packets = Vec::new();
     let mut at = 0;
-    while stream.len() - at >= HEADER {
-        let h = Header::decode(&stream[at..at + HEADER])?;
+    while at < transfer.len() {
+        let rest = &transfer[at..];
+        let h = match Header::decode(rest) {
+            Ok(h) => h,
+            Err(e) => return Framing { packets, bad: Some(e) },
+        };
         let size = transfer_size(h.length.get(), buffer);
         if size > buffer {
             // a length just below the buffer that rounds up to a multiple of
             // 1024 is padded by 4 and no longer fits the buffer: no packet
             // can have such a length
-            return Err(Error::Length(h.length.0));
+            return Framing { packets, bad: Some(Error::Length(h.length.0)) };
         }
-        if at + size > stream.len() {
-            break;
+        if size > rest.len() {
+            return Framing { packets, bad: Some(Error::Truncated { length: h.length.0, size, have: rest.len() }) };
         }
-        out.push(at..at + size);
+        packets.push(at..at + size);
         at += size;
     }
-    Ok(out)
+    Framing { packets, bad: None }
 }
 
 /// Samples lost between two consecutive packets of one stream:
@@ -751,9 +775,8 @@ mod tests {
             b[i / 8] ^= 1 << (i % 8);
             let _ = Header::decode(&b);
             // whatever the bytes say, a packet list is inside the buffer
-            if let Ok(ranges) = packets(&b, 4096) {
-                assert!(ranges.iter().all(|r| r.end <= b.len() && r.start < r.end), "bit {i}: {ranges:?} of {}", b.len());
-            }
+            let ranges = packets(&b, 4096).packets;
+            assert!(ranges.iter().all(|r| r.end <= b.len() && r.start < r.end), "bit {i}: {ranges:?} of {}", b.len());
         }
     }
 
@@ -1113,94 +1136,135 @@ mod tests {
         p
     }
 
-    /// Feed `chunks` the way `usb` feeds EP8 transfers and return the packets it saw.
-    fn split_chunks(chunks: &[&[u8]]) -> Vec<Vec<u8>> {
-        let mut pending = Vec::new();
-        let mut out = Vec::new();
-        for chunk in chunks {
-            pending.extend_from_slice(chunk);
-            match packets(&pending, CONTROL_BUFFER) {
-                Ok(frames) => {
-                    let used = frames.last().map_or(0, |r| r.end);
-                    for r in frames {
-                        out.push(pending[r].to_vec());
-                    }
-                    pending.drain(..used);
-                }
-                Err(e) => panic!("{e:?}"),
-            }
+    /// Awkward lengths for a control endpoint: full 1024-byte packets,
+    /// header-only ones, lengths on both sides of 1024 (1021 ..= 1023 have
+    /// no S(L) that fits: see below).
+    const AWKWARD: [usize; 10] = [16usize, 20, 24, 1008, 1016, 1024, 16, 1024, 1008, 24];
+
+    /// Each packet in its own transfer, as the firmware sends them: the
+    /// transfer is exactly that packet.
+    #[test]
+    fn a_transfer_frames_as_its_one_packet() {
+        for (i, &len) in AWKWARD.iter().enumerate() {
+            let p = packet(len, if i % 2 == 0 { Kind::Result } else { Kind::Event }, i as u16);
+            assert_eq!(packets(&p, CONTROL_BUFFER), Framing { packets: std::iter::once(0..p.len()).collect(), bad: None }, "{len}");
         }
-        out
+        // an empty transfer holds nothing, and nothing wrong
+        assert_eq!(packets(&[], CONTROL_BUFFER), Framing { packets: vec![], bad: None });
+        // two packets in one transfer (not what the firmware sends): both, by length
+        let (a, b) = (packet(24, Kind::Result, 1), packet(16, Kind::Event, 2));
+        let both = [a.clone(), b.clone()].concat();
+        assert_eq!(packets(&both, CONTROL_BUFFER).packets, vec![0..a.len(), a.len()..a.len() + b.len()]);
+    }
+
+    /// A transfer that is not whole packets: the whole ones before the
+    /// fault, and the fault; nothing is kept for the next transfer.
+    #[test]
+    fn a_transfer_cut_short_or_with_a_bad_header_is_bad_from_there() {
+        let p = packet(1008, Kind::Result, 7);
+        // cut: inside the header, after it, one word short
+        for cut in [8, 15, 16, 100, p.len() - 4] {
+            let f = packets(&p[..cut], CONTROL_BUFFER);
+            assert!(f.packets.is_empty(), "{cut}");
+            let want = if cut < HEADER { Error::Short(cut) } else { Error::Truncated { length: 1008, size: p.len(), have: cut } };
+            assert_eq!(f.bad, Some(want), "{cut}");
+        }
+        // a whole packet, then the start of another
+        let q = packet(24, Kind::Event, 8);
+        let f = packets(&[q.clone(), p[..20].to_vec()].concat(), CONTROL_BUFFER);
+        assert_eq!(f.packets, std::iter::once(0..q.len()).collect::<Vec<_>>());
+        assert!(matches!(f.bad, Some(Error::Truncated { .. })));
+        // a header that does not decode
+        let mut v2 = p.clone();
+        v2[3] = 0x20 | v2[3] & 0x0F;
+        assert_eq!(packets(&v2, CONTROL_BUFFER), Framing { packets: vec![], bad: Some(Error::Version(2)) });
     }
 
     #[test]
-    fn splitter_keeps_awkward_sizes_across_transfer_boundaries() {
-        // A table with full 1024-byte packets, packets whose pad is 4 (none:
-        // 1021..1023 are invalid on a control endpoint), header-only packets
-        // and lengths on both sides of 1024.
-        let lengths = [16usize, 20, 24, 1008, 1016, 1024, 16, 1024, 1008, 24];
-        let mut stream = Vec::new();
-        for (i, &len) in lengths.iter().enumerate() {
-            let kind = if i % 2 == 0 { Kind::Result } else { Kind::Event };
-            stream.extend_from_slice(&packet(len, kind, i as u16));
-        }
-        let all: Vec<Vec<u8>> = lengths
-            .iter()
-            .enumerate()
-            .map(|(i, &len)| packet(len, if i % 2 == 0 { Kind::Result } else { Kind::Event }, i as u16))
-            .collect();
-
-        // The same stream cut in awkward places: an 8-byte and a 15-byte
-        // first chunk split the first header in two; cuts at 1023/1024/1025
-        // straddle a full packet; one byte at a time proves the leftover.
-        let cuts: &[&[usize]] = &[
-            &[8, 20, stream.len()],
-            &[15, 16, stream.len()],
-            &[0, 1, 1023, 1024, 1025, stream.len()],
-            &[1024, 2048, 3 * 1024, stream.len()],
-            &[16],
-        ];
-        for cuts in cuts {
-            let mut chunks = Vec::new();
-            let mut at = 0;
-            for &cut in *cuts {
-                chunks.push(&stream[at..cut]);
-                at = cut;
-            }
-            if at < stream.len() {
-                chunks.push(&stream[at..]);
-            }
-            assert_eq!(split_chunks(&chunks), all, "cuts {cuts:?}");
-        }
-        assert_eq!(split_chunks(&[&stream]), all);
-    }
-
-    #[test]
-    fn splitter_waits_for_a_whole_header_and_a_whole_packet() {
-        let p = packet(24, Kind::Result, 7);
-        // A header split in two: 8 bytes, then the rest.
-        assert!(split_chunks(&[&p[..8]]).is_empty());
-        assert!(split_chunks(&[&p[..15]]).is_empty());
-        assert_eq!(split_chunks(&[&p[..8], &p[8..]]), vec![p.clone()]);
-        // 16 bytes is a whole header but not a whole packet.
-        assert!(split_chunks(&[&p[..16]]).is_empty());
-        // One byte short of the wire size: still pending, not a packet.
-        assert!(split_chunks(&[&p[..p.len() - 1]]).is_empty());
-        assert_eq!(split_chunks(&[&p[..p.len() - 1], &p[p.len() - 1..]]), vec![p]);
-    }
-
-    #[test]
-    fn splitter_rejects_a_length_that_cannot_fit_the_control_buffer() {
+    fn a_length_that_cannot_fit_the_control_buffer_is_bad() {
         // L = 1021 rounds to 1024 and the rule adds 4, so S(L) = 1028 > 1024.
         let mut buf = vec![0u8; 1028];
         buf[..HEADER].copy_from_slice(&header(1021, Kind::Result, 1).encode());
-        assert_eq!(packets(&buf, CONTROL_BUFFER), Err(Error::Length(1021)));
+        assert_eq!(packets(&buf, CONTROL_BUFFER).bad, Some(Error::Length(1021)));
         // Negative control: the largest valid non-full length is 1016.
         let mut ok = vec![0u8; 1016];
         ok[..HEADER].copy_from_slice(&header(1016, Kind::Result, 1).encode());
-        assert_eq!(packets(&ok, CONTROL_BUFFER).unwrap().len(), 1);
+        assert_eq!(packets(&ok, CONTROL_BUFFER).packets.len(), 1);
     }
 
+    /// The law over random corruption: a sequence of packets of random
+    /// lengths, each its own transfer, some transfers corrupted (a bit
+    /// flipped anywhere, cut at a random point, split in two transfers,
+    /// merged with the next, replaced by random bytes). Framing each
+    /// transfer alone: every range lies inside its transfer and is S(L) of
+    /// its header's L; every untouched transfer gives exactly its packet;
+    /// a merged one gives both; a cut, split or random one gives no packet
+    /// that is not whole and valid. Corruption never reaches another
+    /// transfer, because nothing is carried across.
+    #[test]
+    fn framing_is_per_transfer_whatever_the_corruption() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        for buffer in [CONTROL_BUFFER, DATA_BUFFER] {
+            for _ in 0..300 {
+                let n = 1 + (next() % 12) as usize;
+                let lengths: Vec<usize> = (0..n).map(|_| loop {
+                    let l = HEADER + (next() as usize % (buffer - HEADER + 1));
+                    if transfer_size(l, buffer) <= buffer { break l }
+                }).collect();
+                let originals: Vec<Vec<u8>> = lengths.iter().enumerate().map(|(i, &l)| {
+                    let mut p = vec![0u8; transfer_size(l, buffer)];
+                    p[..HEADER].copy_from_slice(&header(l, Kind::Event, i as u16).encode());
+                    // a payload that is no header: a version nibble of 0 in every word
+                    for (k, b) in p[HEADER..l].iter_mut().enumerate() { *b = if k % 4 == 3 { 0x0F } else { next() as u8 } }
+                    p
+                }).collect();
+                // the transfers, each with what it should give
+                let mut transfers: Vec<(Vec<u8>, Vec<usize>, bool)> = Vec::new(); // bytes, packets it holds whole, touched
+                let mut i = 0;
+                while i < n {
+                    let p = &originals[i];
+                    match next() % 8 {
+                        0 => {
+                            let mut b = p.clone();
+                            let bit = next() as usize % (b.len() * 8);
+                            b[bit / 8] ^= 1 << (bit % 8);
+                            transfers.push((b, vec![], true));
+                        }
+                        1 => {
+                            let cut = next() as usize % p.len();
+                            transfers.push((p[..cut].to_vec(), vec![], true));
+                        }
+                        2 if p.len() > 4 => {
+                            let cut = 4 * (1 + next() as usize % (p.len() / 4 - 1).max(1));
+                            transfers.push((p[..cut.min(p.len() - 4)].to_vec(), vec![], true));
+                            transfers.push((p[cut.min(p.len() - 4)..].to_vec(), vec![], true));
+                        }
+                        3 if i + 1 < n => {
+                            transfers.push(([p.clone(), originals[i + 1].clone()].concat(), vec![i, i + 1], false));
+                            i += 1;
+                        }
+                        4 => transfers.push(((0..p.len()).map(|_| next() as u8).collect(), vec![], true)),
+                        _ => transfers.push((p.clone(), vec![i], false)),
+                    }
+                    i += 1;
+                }
+                for (t, whole, touched) in &transfers {
+                    let f = packets(t, buffer);
+                    for r in &f.packets {
+                        assert!(r.start < r.end && r.end <= t.len(), "{r:?} of {}", t.len());
+                        let h = Header::decode(&t[r.clone()]).unwrap();
+                        assert_eq!(r.len(), transfer_size(h.length.get(), buffer));
+                    }
+                    if !touched {
+                        let want: Vec<Vec<u8>> = whole.iter().map(|&k| originals[k].clone()).collect();
+                        let got: Vec<Vec<u8>> = f.packets.iter().map(|r| t[r.clone()].to_vec()).collect();
+                        assert_eq!((got, f.bad), (want, None));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn lost_samples_from_time_gap() {

@@ -366,7 +366,7 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
     // Ctrl-C without a terminal (on one it is the key `q`'s byte): the same
     // end as the time running out
     let interrupted = stream::sigint();
-    let (mut moved, mut seconds, mut bad_headers) = ([0u32; regs::COUNTER_NAMES.len()], 0.0, 0);
+    let (mut moved, mut seconds, mut bad_headers, mut bad_transfers) = ([0u32; regs::COUNTER_NAMES.len()], 0.0, 0, 0);
     // one clock for the whole run: a stream's own seconds leave out its start and end
     let begin = Instant::now();
     let ended = || shared.quit.load(Relaxed) || interrupted.load(Relaxed)
@@ -424,6 +424,7 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
         });
         seconds += run?;
         bad_headers += check.bad_headers;
+        bad_transfers += check.bad_transfers;
         let after = regs::counters(&mut rx)?;
         for (k, m) in moved.iter_mut().enumerate() { *m += after[k].wrapping_sub(before[k]); }
     }
@@ -432,6 +433,7 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
         if d != 0 { let _ = write!(counters, ", {name} +{d}"); }
     }
     if bad_headers > 0 { let _ = write!(counters, ", {bad_headers} bad headers"); }
+    if bad_transfers > 0 { let _ = write!(counters, ", {bad_transfers} bad transfers"); }
     Ok(Done { seconds, counters })
 }
 

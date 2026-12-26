@@ -68,6 +68,7 @@ pub(crate) mod map {
     /// "B210" in ASCII, high byte first.
     pub const ID_VALUE: u32 = 0x4232_3130;
     pub const VERSION: u16 = 0x001;
+    pub const BUILD: u16 = 0x002;
     pub const SCRATCH: u16 = 0x003;
     pub const STATUS: u16 = 0x004;
     /// Clocks locked, sample clock running, delays calibrated, sample path
@@ -87,6 +88,7 @@ pub(crate) mod map {
     pub const RX_SPP_MAX: u32 = 8191;
     pub const RADIO: u16 = 0x030;
     pub const RESETB: u32 = 1 << 0;
+    pub const TWO_R2T: u32 = 1 << 1;
     pub const BANDS: u16 = 0x031;
     /// The event counters of codes 1 .. 6, then rx_cdc_lost.
     pub const EVENTS: u16 = 0x080;
@@ -100,8 +102,8 @@ pub(crate) mod map {
     }
 
     /// Every register the fake models: (address, readable, writable).
-    pub const ALL: [(u16, bool, bool); 18] = [
-        (ID, true, false), (VERSION, true, false), (SCRATCH, true, true), (STATUS, true, false),
+    pub const ALL: [(u16, bool, bool); 19] = [
+        (ID, true, false), (VERSION, true, false), (BUILD, true, false), (SCRATCH, true, true), (STATUS, true, false),
         (SAMPLE_RATE, true, false), (TIME_LO, true, false), (TIME_HI, true, false), (RX_CTRL, true, true),
         (RX_COUNT, true, true), (RX_SPP, true, true), (RADIO, true, true), (BANDS, true, true),
         (EVENTS, true, false), (EVENTS + 1, true, false), (EVENTS + 2, true, false), (EVENTS + 5, true, false),
@@ -162,10 +164,20 @@ pub(crate) struct Faults {
     pub rx_errors: Vec<usize>,
     /// rx packets made with header version 2.
     pub bad_headers: Vec<usize>,
+    /// rx packets whose transfer is cut short: half its bytes (a multiple
+    /// of 4) arrive, the rest is lost.
+    pub truncated: Vec<usize>,
     /// tx transfers that complete with `TransferError::Fault`.
     pub tx_errors: Vec<usize>,
     /// rx_ctrl ignores every start.
     pub ignore_start: bool,
+    /// rx_ctrl refuses every start, as rx_framer refuses an invalid
+    /// configuration (no stream, rx_ctrl bit 2 set): an image whose rules
+    /// are not the ones the host checks against.
+    pub refuse_start: bool,
+    /// What the image reads at id (0x000) and version (0x001).
+    pub id: u32,
+    pub version: u32,
     /// rx packets the ring holds (the FX3's buffers included).
     pub ring: usize,
     /// The command that writes START makes no packet itself: the next
@@ -191,8 +203,12 @@ impl Default for Faults {
             drop_results: Vec::new(),
             rx_errors: Vec::new(),
             bad_headers: Vec::new(),
+            truncated: Vec::new(),
             tx_errors: Vec::new(),
             ignore_start: false,
+            refuse_start: false,
+            id: map::ID_VALUE,
+            version: 1 << 16 | 9,
             stuck: Vec::new(),
             ring: usize::MAX,
             first_packet_late: false,
@@ -240,6 +256,8 @@ pub(crate) struct Model {
     pub bands: u32,
     pub rx_source: u32,
     rx_cfg: u32,
+    /// rx_ctrl bit 2: the last start was refused (rx_framer `refused`).
+    rx_refused: bool,
     rx_spp: u32,
     rx_count: u32,
     scratch: u32,
@@ -299,6 +317,7 @@ impl Model {
             bands: 0,
             rx_source: 0,
             rx_cfg: 0,
+            rx_refused: false,
             rx_spp: 0,
             rx_count: 0,
             scratch: 0,
@@ -360,8 +379,9 @@ impl Model {
 
     fn read(&mut self, addr: u16) -> u32 {
         match addr {
-            map::ID => map::ID_VALUE,
-            map::VERSION => 1 << 16 | 9,
+            map::ID => self.faults.id,
+            map::VERSION => self.faults.version,
+            map::BUILD => 0x744_100E,
             map::SCRATCH => self.scratch,
             map::STATUS => map::STATUS_READY & if self.x_rst { !0b1000 } else { !0 },
             map::SAMPLE_RATE if self.x_rst => 0,
@@ -372,7 +392,7 @@ impl Model {
             map::SAMPLE_RATE => 30_720,
             map::TIME_LO => self.time as u32,
             map::TIME_HI => (self.time >> 32) as u32,
-            map::RX_CTRL => self.rx_cfg | self.running() as u32,
+            map::RX_CTRL => self.rx_cfg | (self.rx_refused as u32) << 2 | self.running() as u32,
             map::RX_COUNT => self.rx_count,
             map::RX_SPP => self.rx_spp,
             map::RADIO => self.radio,
@@ -396,7 +416,10 @@ impl Model {
                     let (format, channels) = map::rx_config(data);
                     let format = Format::from_code(format);
                     let channels = Channels::new(channels).filter(|c| !c.is_empty());
-                    if let (Some(format), Some(channels)) = (format, channels) {
+                    // rx_framer.v cfg_ok: sc16 with both channels needs 2R2T
+                    let rate = format == Some(Format::Sc16) && channels == Some(Channels::BOTH) && self.radio & map::TWO_R2T == 0;
+                    self.rx_refused = format.is_none() || channels.is_none() || rate || self.faults.refuse_start;
+                    if let (Some(format), Some(channels), false) = (format, channels, self.rx_refused) {
                         let full = format.full_spp(channels.count());
                         let spp = (self.rx_spp as usize).clamp(16, full);
                         self.stream = Some(Stream { format, channels, spp, sequence: 0, first: true, closing: false });
@@ -493,6 +516,9 @@ impl Model {
         out.resize(s_of_l(out.len(), proto::DATA_BUFFER), 0);
         if self.faults.bad_headers.contains(&self.rx_made) {
             out[3] = 0x20 | (out[3] & 0x0F); // version 2
+        }
+        if self.faults.truncated.contains(&self.rx_made) {
+            out.truncate(out.len() / 8 * 4);
         }
         s.first = false;
         s.sequence = s.sequence.wrapping_add(1);
@@ -872,7 +898,8 @@ mod tests {
         assert!(rblock.contains("16'h000: reg_rdata <= 32'h4232_3130"));
         assert_eq!(map::ID_VALUE, 0x4232_3130);
         assert!(rblock.contains("16'h004: reg_rdata <= {28'd0, sample_ready, delay_ready, sample_running, locked}"));
-        // bit 2, rx_refused (a start refused), is not modelled: the fake reads 0 there
+        // bit 2, rx_refused: set by a start rx_framer refuses (format, channels, rate)
+        assert!(read("../../fpga/rtl/regs.v").contains("[2] = the last start was refused"));
         assert!(rblock.contains("16'h020: reg_rdata <= {22'd0, rx_channels, rx_format, rx_timed, rx_refused, 1'b0, rx_running}"));
         assert_eq!(map::CONFIG_BITS, 0b11_1111_1000);
         // negative control: an address regs.v does not decode

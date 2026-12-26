@@ -216,7 +216,13 @@ fn main() -> Result<()> {
         Cmd::RxTest(a) | Cmd::LoopTest(a) | Cmd::Capture { stream: a, .. } => a.depth_ms,
         _ => DEPTH_MS_DEFAULT,
     };
-    let mut board = Board::open(depth_ms)?;
+    // the FX3's state and raw register access work on any image (or none,
+    // for the state); everything else needs one of this host's protocol
+    let mut board = if matches!(cli.cmd, Cmd::State | Cmd::Read { .. } | Cmd::Write { .. }) {
+        Board::open_unloaded(depth_ms)?
+    } else {
+        Board::open(depth_ms)?
+    };
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }
@@ -267,18 +273,16 @@ fn load(image: &std::path::Path, firmware: &std::path::Path) -> Result<()> {
             usb::VID, usb::PID, usb::BOOT_VID, usb::BOOT_PID
         ),
     }
-    let mut board = Board::open(DEPTH_MS_DEFAULT)?;
+    // the FPGA may hold no image, or one of another protocol: not identified
+    let mut board = Board::open_unloaded(DEPTH_MS_DEFAULT)?;
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }
     let start = Instant::now();
-    let id = board.load_fpga(&bytes)?;
-    println!("loaded {} ({} bytes) in {:.1} s; id {id:08x}, version {:08x}, build {:08x}",
-             image.display(), bytes.len(), start.elapsed().as_secs_f64(),
-             board.ctrl().read(regs::VERSION)?, board.ctrl().read(regs::BUILD)?);
-    if id != regs::ID_VALUE {
-        bail!("id {id:08x}, expected {:08x}", regs::ID_VALUE);
-    }
+    // identified once loaded: refused if not this project's or protocol
+    let i = board.load_fpga(&bytes)?;
+    println!("loaded {} ({} bytes) in {:.1} s; protocol {}, build {}, commit {:08x}",
+             image.display(), bytes.len(), start.elapsed().as_secs_f64(), i.protocol, i.build, i.commit);
     Ok(())
 }
 
@@ -332,8 +336,8 @@ fn report_rx(c: &Check, seconds: f64) {
     report_mismatches(c);
     println!("rx: {} packets, {} sample times in {seconds:.2} s = {:.3} MS/s", c.packets, c.sample_times,
              c.sample_times as f64 / seconds / 1e6);
-    println!("rx: lost {} sample times ({} packets flagged OVERFLOW); bad values {}, bad headers {}",
-             c.lost, c.overflow_flags, c.bad_values, c.bad_headers);
+    println!("rx: lost {} sample times ({} packets flagged OVERFLOW); bad values {}, bad headers {}, bad transfers {}",
+             c.lost, c.overflow_flags, c.bad_values, c.bad_headers, c.bad_transfers);
 }
 
 // -- the tests ----------------------------------------------------------------------------------
@@ -627,8 +631,8 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     let want = if src == rx_source::LOOPBACK { BURST_COUNTERS } else { [0; 7] };
     let counters_ok = check_counters(&before, &after, want);
     report_mismatches(&check);
-    println!("kept {kept} sample times per channel; rx lost {}, bad values {}, bad headers {}",
-             check.lost, check.bad_values, check.bad_headers);
+    println!("kept {kept} sample times per channel; rx lost {}, bad values {}, bad headers {}, bad transfers {}",
+             check.lost, check.bad_values, check.bad_headers, check.bad_transfers);
     if check.lost > 0 {
         // The protocol makes the two origins distinguishable, and they are
         // opposite diagnoses: OVERFLOW is the FPGA saying it dropped sample

@@ -71,8 +71,10 @@ fn main() -> Result<()> {
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }
-    let version = board.ctrl().read(regs::VERSION)?;
-    println!("FPGA protocol {} build {}", version >> 16, version & 0xFFFF);
+    // Board::open identified the image (and refused another protocol)
+    if let Some(i) = board.image() {
+        println!("FPGA protocol {} build {} commit {:08x}", i.protocol, i.build, i.commit);
+    }
     match args.cmd {
         Cmd::Id => {
             let t = Instant::now();

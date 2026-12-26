@@ -32,8 +32,21 @@ use crate::stream::{self, RxStream, Shape};
 use crate::usb::{self, Ctrl, Link, Nusb, Transport, Warning};
 use std::time::Duration;
 
+/// The FPGA image a board runs, as its registers identify it
+/// (PROTOCOL.md 6: id, version, build).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Image {
+    /// `version` [31:16]: the protocol the image speaks.
+    pub protocol: u16,
+    /// `version` [15:0].
+    pub build: u16,
+    /// `build`: the first 32 bits of the source commit.
+    pub commit: u32,
+}
+
 /// The board, open: the control side and the two data endpoints.
 pub struct Board<T: Transport = Nusb> {
+    image: Option<Image>,
     ctrl: Ctrl<T>,
     rx: T::In,
     tx: T::Out,
@@ -43,19 +56,66 @@ pub struct Board<T: Transport = Nusb> {
 
 impl Board<Nusb> {
     /// Open the board (`usb::open`: `depth_ms` of buffering per data
-    /// direction) and check its link.
+    /// direction), check its link and identify its FPGA image
+    /// (`Board::new`).
     pub fn open(depth_ms: f64) -> usb::Result<Self> {
         Board::new(usb::open(depth_ms)?)
+    }
+
+    /// Open the board and check its link, but not the FPGA image
+    /// (`Board::unloaded`): `b210 load`, `state`, `read`, `write`.
+    pub fn open_unloaded(depth_ms: f64) -> usb::Result<Self> {
+        Board::unloaded(usb::open(depth_ms)?)
     }
 }
 
 impl<T: Transport> Board<T> {
     /// A board on `link`, refused below SuperSpeed (`Link::check`) before
     /// anything is sent.
+    ///
+    /// Then the FPGA image is identified (`Board::identify`): one that is
+    /// not this project's, or speaks another protocol version, is refused
+    /// before anything is written to it.
     pub fn new(link: Link<T>) -> usb::Result<Self> {
+        let mut b = Board::unloaded(link)?;
+        b.identify()?;
+        Ok(b)
+    }
+
+    /// A board on `link` whose FPGA is not identified: for loading an
+    /// image (the FPGA may hold none, or an old one), the FX3's state and
+    /// raw register access. Nothing but `load_fpga` identifies it later.
+    pub fn unloaded(link: Link<T>) -> usb::Result<Self> {
         link.check()?;
         let Link { transport, tx, rx, cmd, rsp, depth, warnings } = link;
-        Ok(Board { ctrl: Ctrl::start(transport, cmd, rsp), rx, tx, depth, warnings })
+        Ok(Board { image: None, ctrl: Ctrl::start(transport, cmd, rsp), rx, tx, depth, warnings })
+    }
+
+    /// The image identified at open or load; None for a board opened
+    /// `unloaded` and not loaded since.
+    pub fn image(&self) -> Option<Image> {
+        self.image
+    }
+
+    /// Read id, version and build in one command and refuse an image that
+    /// is not this project's ([`usb::Error::NotOurImage`]) or speaks a
+    /// protocol other than [`regs::PROTOCOL`] ([`usb::Error::Protocol`]).
+    /// An FPGA that does not answer is [`usb::Error::NoImage`].
+    fn identify(&mut self) -> usb::Result<Image> {
+        let r = match self.ctrl.read_all(&[regs::ID, regs::VERSION, regs::BUILD]) {
+            Ok(r) => r,
+            Err(e @ (usb::Error::Timeout(..) | usb::Error::NotTaken(..))) => return Err(usb::Error::NoImage(Box::new(e))),
+            Err(e) => return Err(e),
+        };
+        if r[0] != regs::ID_VALUE {
+            return Err(usb::Error::NotOurImage(r[0]));
+        }
+        let image = Image { protocol: (r[1] >> 16) as u16, build: r[1] as u16, commit: r[2] };
+        if image.protocol != regs::PROTOCOL {
+            return Err(usb::Error::Protocol { image: image.protocol, build: image.build, commit: image.commit, host: regs::PROTOCOL });
+        }
+        self.image = Some(image);
+        Ok(image)
     }
 
     /// What opening found working but not as planned, for the caller to
@@ -64,11 +124,14 @@ impl<T: Transport> Board<T> {
         &self.warnings
     }
 
-    /// Load an FPGA image, start the bus, and wait until the image answers
-    /// (`Ctrl::sync`, reading its id); the id.
-    pub fn load_fpga(&mut self, image: &[u8]) -> usb::Result<u32> {
+    /// Load an FPGA image, start the bus, wait until the image answers
+    /// (`Ctrl::sync`, reading its id) and identify it (`identify`: an image
+    /// of another protocol is loaded, but refused).
+    pub fn load_fpga(&mut self, image: &[u8]) -> usb::Result<Image> {
+        self.image = None;
         self.ctrl.load_fpga(image)?;
-        Ok(self.ctrl.sync(Op::Read { addr: regs::ID })?.data)
+        self.ctrl.sync(Op::Read { addr: regs::ID })?;
+        self.identify()
     }
 
     /// The control side: FPGA registers (read and write), the FPGA load,
@@ -102,10 +165,10 @@ impl<T: Transport> Board<T> {
         if let Err(e) = stream::stop_left_running(&mut self.ctrl, &mut self.rx) {
             return Err((e.into(), Box::new(self)));
         }
-        let Board { ctrl, rx, tx, depth, warnings } = self;
+        let Board { ctrl, rx, tx, depth, warnings, .. } = self;
         match Device::bring_up(ctrl) {
             Ok(dev) => Ok(Radio { dev, rx, tx, depth }),
-            Err((e, ctrl)) => Err((e, Box::new(Board { ctrl, rx, tx, depth, warnings }))),
+            Err((e, ctrl)) => Err((e, Box::new(Board { image: None, ctrl, rx, tx, depth, warnings }))),
         }
     }
 }
@@ -385,11 +448,20 @@ mod tests {
         let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
         assert!(matches!(r, Err(StreamError::Transfer(nusb::transfer::TransferError::Fault))), "{r:?}");
         closed(&b, &h, 1);
-        // a header that does not decode: the stream cannot be followed
-        let (mut b, h) = board(Faults { bad_headers: vec![3], ..Faults::default() });
+        // headers that do not decode, BAD_TRANSFERS_IN_A_ROW transfers in a
+        // row: the stream cannot be read (one fewer: it goes on, below)
+        let run = (3..3 + stream::BAD_TRANSFERS_IN_A_ROW as usize).collect::<Vec<_>>();
+        let (mut b, h) = board(Faults { bad_headers: run.clone(), ..Faults::default() });
         let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
-        let Err(e) = r else { panic!("a bad header passed") };
-        assert!(e.to_string().contains("header version 2 (word 0 bits 31:28), expected 1"), "{e}");
+        let Err(e) = r else { panic!("{} bad transfers in a row passed", run.len()) };
+        assert!(matches!(e, StreamError::Framing { in_a_row: 16, last: proto::Error::Version(2) }), "{e:?}");
+        assert!(e.to_string().contains("16 transfers in a row held no whole packet (the last: header version 2"), "{e}");
+        closed(&b, &h, 1);
+        let (mut b, h) = board(Faults { bad_headers: run[1..].to_vec(), ..Faults::default() });
+        let mut check = Check::default();
+        let mut n = 0;
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 5) }).unwrap();
+        assert_eq!(check.bad_transfers, stream::BAD_TRANSFERS_IN_A_ROW - 1);
         closed(&b, &h, 1);
         // the next stream on the same board starts clean
         let mut check = Check::default();
@@ -397,6 +469,26 @@ mod tests {
         b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
         assert!(check.clean() && check.stale == 0, "{check:?}");
         closed(&b, &h, 2);
+    }
+
+    /// Phase 2a: PROTOCOL.md 1, one FX3 buffer is one packet. A transfer
+    /// that holds no whole packet (a header that does not decode, a packet
+    /// cut short) is counted and dropped, its sample times counted lost,
+    /// and the stream goes on from the next transfer, its packets checked
+    /// as before: one bad transfer does not end a capture.
+    #[test]
+    fn a_bad_transfer_is_counted_and_the_stream_goes_on() {
+        let (mut b, h) = board(Faults { bad_headers: vec![3, 8], truncated: vec![7, 20], ..Faults::default() });
+        let mut check = Check::default();
+        let mut n = 0;
+        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 30) });
+        assert!(r.is_ok(), "{r:?}");
+        let made = m(&h).rx_made as u64;
+        assert_eq!((check.bad_transfers, check.bad_headers, check.bad_values), (4, 0, 0), "{check:?}");
+        assert_eq!(check.packets, made - 4);
+        assert_eq!(check.lost, 4 * TWO.spp() as u64, "the dropped transfers' sample times");
+        assert!(!check.clean());
+        closed(&b, &h, 1);
     }
 
     #[test]
@@ -645,7 +737,12 @@ mod tests {
         let model = m(&h);
         // the rx_ctrl read (a stream left running?), the reset, init
         assert_eq!(model.commands[n + 4][0], Op::Write { addr: regs::RADIO, data: 0 });
-        assert_eq!(model.commands[n + 5], m(&f).commands[2], "the lost operations were sent again");
+        let fresh = m(&f);
+        // a fresh board: the identifying read, the rx_ctrl read, the reset, then the same
+        let reset = fresh.commands.iter().position(|c| c[0] == Op::Write { addr: regs::RADIO, data: 0 }).unwrap();
+        assert_eq!(reset, 2);
+        assert_eq!(model.commands[n + 5], fresh.commands[reset + 1], "the lost operations were sent again");
+        drop(fresh);
         assert!(!model.commands[n + 5].starts_with(&lost));
         drop(model);
         assert_eq!(r.config(), Some(&cfg));
@@ -728,14 +825,69 @@ mod tests {
         assert!(m(&h).tx[4].flags.contains(Flags::END_OF_BURST));
     }
 
+    /// Phase 2b: an image is identified when the board opens, and one
+    /// that speaks another protocol version is refused before anything is
+    /// written: an older image ignores registers it does not have (writes
+    /// to an address not listed are ignored, reads give 0: PROTOCOL.md 6),
+    /// so it would run, wrongly.
+    #[test]
+    fn opening_identifies_the_image_and_refuses_another_protocol() {
+        assert_eq!(format!("{:#010x}", regs::ID_VALUE), "0x42323130", "the id the refusal names");
+        let (link, h) = fake::link(Faults::default(), DEPTH);
+        let b = Board::new(link).unwrap();
+        let i = b.image().expect("identified");
+        assert_eq!((i.protocol, i.build, i.commit), (1, 9, 0x744_100E));
+        assert!(m(&h).writes.is_empty(), "identifying writes nothing");
+        for (id, version, want) in [
+            (regs::ID_VALUE, 2 << 16 | 3, "speaks protocol 2 (build 3, commit 0744100e); this host speaks protocol 1"),
+            (regs::ID_VALUE, 0, "speaks protocol 0 (build 0, commit 0744100e); this host speaks protocol 1"),
+            (0xFFFF_FFFF, 1 << 16, "id 0xffffffff, not 0x42323130 (\"B210\")"),
+        ] {
+            let (link, h) = fake::link(Faults { id, version, ..Faults::default() }, DEPTH);
+            let Err(e) = Board::new(link) else { panic!("{version:#x} accepted") };
+            assert!(e.to_string().contains(want), "{e}");
+            assert!(m(&h).writes.is_empty(), "nothing written to a refused image");
+        }
+        // loading an image identifies the one loaded
+        let (link, _) = fake::link(Faults { version: 2 << 16, ..Faults::default() }, DEPTH);
+        let mut b = Board::unloaded(link).unwrap();
+        assert!(b.image().is_none());
+        let Err(e) = b.load_fpga(&[0; 64]) else { panic!("a protocol-2 image accepted after its load") };
+        assert!(e.to_string().contains("speaks protocol 2"), "{e}");
+    }
+
+    /// Phase 2c: rx_ctrl bit 2, read after every START in the same command:
+    /// a refused start is an error naming the cause at once, not a stream
+    /// that never begins (`NotStarted` after `RX_STALL`).
+    #[test]
+    fn a_refused_start_is_an_error_naming_the_cause() {
+        let (mut b, h) = board(Faults { refuse_start: true, ..Faults::default() });
+        let t = std::time::Instant::now();
+        let r = b.rx().stream(TWO, rx_source::PATTERN).map(|_| ());
+        let Err(e) = r else { panic!("a refused start passed") };
+        assert!(matches!(e, StreamError::Refused { .. }), "{e:?}");
+        let text = e.to_string();
+        assert!(text.contains("refused") && text.contains("sc12") && text.contains("2R2T"), "{text}");
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "no wait for packets");
+        assert_eq!(m(&h).starts(), 1);
+        closed(&b, &h, 0);
+        // after a refused start, a start that runs clears it (negative control)
+        m(&h).faults.refuse_start = false;
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true)).unwrap();
+        // an image without bit 2 (it ignores the start): still NotStarted
+        let (mut b, _) = board(Faults { ignore_start: true, ..Faults::default() });
+        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true));
+        assert!(matches!(r, Err(StreamError::NotStarted { .. })), "{r:?}");
+    }
+
     #[test]
     fn sync_waits_for_the_fpga_to_answer() {
         // the first three commands after the load go unanswered
         let (link, h) = fake::link(Faults { drop_results: vec![1, 2, 3], ..Faults::default() }, DEPTH);
-        let Ok(mut b) = Board::new(link) else { panic!() };
-        assert_eq!(b.load_fpga(&[0; 1500]).unwrap(), regs::ID_VALUE);
+        let Ok(mut b) = Board::unloaded(link) else { panic!() };
+        assert_eq!(b.load_fpga(&[0; 1500]).unwrap().protocol, regs::PROTOCOL);
         let m = m(&h);
-        assert_eq!(m.commands.len(), 4, "three tries unanswered, the fourth answered");
+        assert_eq!(m.commands.len(), 5, "three tries unanswered, the fourth answered, then one identifying the image");
         assert_eq!(m.vendor.iter().filter(|&&r| r == 0x12).count(), 3, "1500 bytes in 512-byte requests");
     }
 }

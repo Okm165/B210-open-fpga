@@ -12,9 +12,14 @@
 //! 1. start: the data port is checked against the shape; a stream left
 //!    running (by a process that ended without stopping it) is stopped and
 //!    read to its END_OF_BURST; the transfers are queued; source, packet
-//!    size, count, the event counters (`RxStream::before`), the time and
-//!    START go in one command packet.
-//! 2. run: every packet through [`Check`]. The stream begins at its first
+//!    size, count, the event counters (`RxStream::before`), the time,
+//!    START and a read of rx_ctrl go in one command packet: a start the
+//!    FPGA refused (rx_ctrl bit 2) is [`Error::Refused`], naming the rule.
+//! 2. run: each transfer framed alone ([`Check::transfer`]: one FX3 buffer
+//!    is one packet, PROTOCOL.md 1); one that is not whole packets is
+//!    counted and dropped, and [`BAD_TRANSFERS_IN_A_ROW`] of them in a row
+//!    end the stream ([`Error::Framing`]). Every packet through [`Check`].
+//!    The stream begins at its first
 //!    packet, START_OF_BURST with sequence 0 (PROTOCOL.md 2, 3.1) and a
 //!    time not before the one read with the START: that packet confirms
 //!    the START; packets before it are a stopped stream's leftovers
@@ -53,6 +58,17 @@ const TX_STALL: Duration = Duration::from_secs(5);
 /// thousands of times its bus time, and only bounds a dead endpoint.
 const TX_CLOSE_WAIT: Duration = Duration::from_millis(100);
 
+/// Consecutive rx transfers that are not whole packets after which a stream
+/// is given up ([`Error::Framing`]). One bad transfer costs its one packet
+/// (PROTOCOL.md 1: one FX3 buffer is one packet, and the next transfer
+/// starts a packet again), so a capture goes on across one. A run of this
+/// many is no corruption but a stream that cannot be read: an FPGA image
+/// that speaks another header version, or a link that delivers nothing
+/// whole. 16 transfers is 16 full packets (256 KiB, under a millisecond of
+/// a full-rate stream): random corruption that long would also have ended
+/// the capture's usefulness.
+pub const BAD_TRANSFERS_IN_A_ROW: u64 = 16;
+
 /// Mismatching values a [`Check`] keeps for its report.
 pub const REPORTED: usize = 5;
 
@@ -69,8 +85,19 @@ pub enum Error {
     NotStarted { wait: Duration, rx_ctrl: u32, status: u32 },
     #[error("a tx transfer did not complete within {0:?}")]
     TxStalled(Duration),
-    #[error("rx stream: bad packet header ({0}); cannot find the next packet")]
-    Stream(proto::Error),
+    /// [`BAD_TRANSFERS_IN_A_ROW`] consecutive rx transfers were not whole
+    /// packets; the last one's fault.
+    #[error("rx stream: {in_a_row} transfers in a row held no whole packet (the last: {last}); \
+             an FPGA image of another protocol version, or a broken link")]
+    Framing { in_a_row: u64, last: proto::Error },
+    /// rx_ctrl bit 2 after the START: the FPGA refused the stream's
+    /// configuration. `cause`: the rule of PROTOCOL.md 6 (rx_ctrl) that
+    /// what was written breaks, None if it breaks none of them (the image
+    /// checks rules this host does not know).
+    #[error("the FPGA refused the rx start (rx_ctrl {rx_ctrl:#x}, bit 2): {} - written: {format}, channels {channels:#04b}, data port {port}",
+            cause.unwrap_or("none of PROTOCOL.md's rules (format, channels, rate) is broken by what was written: \
+                             the image's rules differ from this host's"))]
+    Refused { rx_ctrl: u32, cause: Option<&'static str>, format: Format, channels: u8, port: &'static str },
     #[error("tx packet: {0}")]
     TxPacket(proto::Error),
     #[error("{0}")]
@@ -173,6 +200,11 @@ pub struct Check {
     pub overflow_flags: u64,
     pub bad_values: u64,
     pub bad_headers: u64,
+    /// rx transfers that held something other than whole packets
+    /// (PROTOCOL.md 1), dropped whole: the stream went on from the next
+    /// one. The sample times they held are counted in `lost` (from the
+    /// next packet's time), not as a bad header.
+    pub bad_transfers: u64,
     /// Packets before the stream's first (START_OF_BURST, sequence 0): a
     /// stopped stream's leftovers, not counted or checked otherwise.
     pub stale: u64,
@@ -196,6 +228,11 @@ pub struct Check {
     since: u64,
     /// This stream's STOP has been sent (`RxStream::run` sets it).
     stop_sent: bool,
+    /// A transfer was dropped since the last packet (`Check::dropped`): the
+    /// next packet's sequence and time gap are expected to jump.
+    resync: bool,
+    /// Bad transfers since the last good one.
+    bad_in_a_row: u64,
 }
 
 /// What one packet was to the stream.
@@ -220,6 +257,7 @@ impl Default for Check {
             overflow_flags: 0,
             bad_values: 0,
             bad_headers: 0,
+            bad_transfers: 0,
             stale: 0,
             first: None,
             next: None,
@@ -227,6 +265,8 @@ impl Default for Check {
             started: false,
             since: 0,
             stop_sent: false,
+            resync: false,
+            bad_in_a_row: 0,
             check_values: true,
             prbs: None,
         }
@@ -236,8 +276,48 @@ impl Default for Check {
 impl Check {
     /// Nothing lost, flagged or wrong.
     pub fn clean(&self) -> bool {
-        self.lost == 0 && self.bad_values == 0 && self.bad_headers == 0 && self.overflow_flags == 0
+        self.lost == 0 && self.bad_values == 0 && self.bad_headers == 0 && self.bad_transfers == 0 && self.overflow_flags == 0
             && self.prbs.as_ref().is_none_or(crate::prbs::Checker::ok)
+    }
+
+    /// One rx transfer, framed alone (`proto::packets`): its packets in
+    /// order through [`Check::packet`], each with `on`; or, if it is not
+    /// whole packets, [`Check::dropped`] - the whole transfer, since its
+    /// leading "packets" may be the bad one's (a flipped length bit).
+    /// Err once [`BAD_TRANSFERS_IN_A_ROW`] bad ones come in a row.
+    pub fn transfer(
+        &mut self,
+        t: &[u8],
+        s: Shape,
+        expect: &impl Fn(u64) -> [i16; 4],
+        values: &mut Vec<i16>,
+        mut on: impl FnMut(Seen, &mut Vec<i16>, &Check) -> Result<()>,
+    ) -> Result<()> {
+        let framing = proto::packets(t, proto::DATA_BUFFER);
+        if let Some(last) = framing.bad {
+            self.dropped();
+            if self.bad_in_a_row >= BAD_TRANSFERS_IN_A_ROW {
+                return Err(Error::Framing { in_a_row: self.bad_in_a_row, last });
+            }
+            return Ok(());
+        }
+        self.bad_in_a_row = 0;
+        for r in framing.packets {
+            let seen = self.packet(&t[r], s, expect, values);
+            on(seen, values, self)?;
+        }
+        Ok(())
+    }
+
+    /// One rx transfer was dropped: counted, and the next packet's jump in
+    /// sequence and time (the dropped sample times, counted lost) is no
+    /// bad header. Before the stream's first packet the dropped transfer
+    /// may have been that packet: the first packet whose time is not
+    /// before the START then starts the stream, whatever its flags.
+    pub fn dropped(&mut self) {
+        self.bad_transfers += 1;
+        self.bad_in_a_row += 1;
+        self.resync = true;
     }
 
     /// The stream's first packet has arrived (its START confirmed).
@@ -255,9 +335,12 @@ impl Check {
             return false;
         }
         let overflow = h.flags.contains(Flags::OVERFLOW);
+        let resync = std::mem::take(&mut self.resync);
         if let Some((time, seq)) = self.next {
             let gap = proto::lost(time, 0, h.time);
-            if h.sequence != seq || gap < 0 || (gap > 0) != overflow {
+            // after a dropped transfer, sequence and time jump by its packet
+            let jumped = resync && gap >= 0;
+            if !jumped && (h.sequence != seq || gap < 0 || (gap > 0) != overflow) {
                 self.bad_headers += 1;
             }
             self.lost += gap.max(0) as u64;
@@ -324,7 +407,9 @@ impl Check {
         if !self.started {
             let first = h.flags.contains(Flags::START_OF_BURST) && h.sequence == 0;
             let stopped_at_start = self.stop_sent && h.length == Length::MIN && h.flags.contains(Flags::END_OF_BURST);
-            if !(first && (h.time >= self.since || stopped_at_start)) {
+            // the first packet may have been in a dropped transfer
+            let first_lost = self.resync && h.time >= self.since;
+            if !(first && (h.time >= self.since || stopped_at_start) || first_lost) {
                 self.stale += 1;
                 return seen;
             }
@@ -437,8 +522,9 @@ impl<'a, T: Transport> RxStream<'a, T> {
         // register 0x030 bit 1: 2R2T); a stream of a different width would
         // interleave the sample_times wrongly, so refuse it here
         let r = ctrl.read_all(&[regs::RADIO, regs::RX_CTRL])?;
+        let two_r2t = r[0] & crate::device::TWO_R2T != 0;
+        let port = if two_r2t { "2R2T" } else { "1R1T" };
         if !shape.port_matches(r[0]) {
-            let port = if r[0] & crate::device::TWO_R2T != 0 { "2R2T" } else { "1R1T" };
             return Err(Error::Port { channels: shape.count(), port });
         }
         let mut s = RxStream { ctrl, rx, shape, before: [0; 7], since: 0, stop_flag: None, stopped: true, ended: true, started: false };
@@ -460,13 +546,26 @@ impl<'a, T: Transport> RxStream<'a, T> {
         ops.extend(regs::COUNTER_ADDRS.map(|addr| proto::Op::Read { addr }));
         // time_lo latches time_hi
         ops.extend([proto::Op::Read { addr: regs::TIME_LO }, proto::Op::Read { addr: regs::TIME_HI }]);
-        ops.push(proto::Op::Write { addr: regs::RX_CTRL, data: rx::START | rx::config(shape.format, shape.channels) });
+        let config = rx::config(shape.format, shape.channels);
+        ops.push(proto::Op::Write { addr: regs::RX_CTRL, data: rx::START | config });
+        // in the same command: whether the start was taken (rx_framer runs
+        // on the bus clock and sets `refused` the cycle after the strobe,
+        // before the next operation's read)
+        ops.push(proto::Op::Read { addr: regs::RX_CTRL });
         let replies = s.ctrl.exec(&ops)?;
         if let Some(r) = replies.iter().find(|r| !r.status.is_ok()) {
             return Err(usb::Error::Status { opcode: r.opcode, addr: r.addr, status: r.status }.into());
         }
         s.before = std::array::from_fn(|i| replies[3 + i].data);
         s.since = replies[10].data as u64 | (replies[11].data as u64) << 32;
+        let rx_ctrl = replies[13].data;
+        // refused: no stream, nothing to stop or read (bit 2 with bit 0 set
+        // would be an earlier start's, left over: a stream runs)
+        if rx_ctrl & rx::REFUSED != 0 && rx_ctrl & rx::RUNNING == 0 {
+            (s.stopped, s.ended) = (true, true);
+            let cause = rx::refusal(config, two_r2t);
+            return Err(Error::Refused { rx_ctrl, cause, format: shape.format, channels: shape.channels.bits(), port });
+        }
         Ok(s)
     }
 
@@ -493,8 +592,12 @@ impl<'a, T: Transport> RxStream<'a, T> {
     /// Returns the seconds streamed. On every return, the stream is stopped
     /// and the endpoint drained (`Drop`).
     ///
-    /// Packets are walked by their length, not by transfer: a transfer may
-    /// end inside a packet or hold several (PROTOCOL.md 1, S(L)).
+    /// Each transfer is framed alone (PROTOCOL.md 1: one FX3 buffer is one
+    /// packet, so a transfer starts with a header and holds whole packets):
+    /// nothing is carried from one transfer to the next. A transfer that is
+    /// not whole packets is dropped and counted ([`Check::transfer`]); the
+    /// stream goes on from the next one, and ends with [`Error::Framing`]
+    /// only after [`BAD_TRANSFERS_IN_A_ROW`] of them in a row.
     pub fn run(
         mut self,
         check: &mut Check,
@@ -505,7 +608,6 @@ impl<'a, T: Transport> RxStream<'a, T> {
         let s = self.shape;
         check.since = self.since;
         let mut values = Vec::new();
-        let mut bytes: Vec<u8> = Vec::with_capacity(2 * proto::DATA_BUFFER);
         while !self.ended {
             if !self.stopped && self.stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 self.stop()?;
@@ -515,23 +617,22 @@ impl<'a, T: Transport> RxStream<'a, T> {
             };
             let n = c.actual_len;
             let buf = c.into_result()?;
-            bytes.extend_from_slice(&buf[..n]);
-            self.rx.submit(buf);
-            let ranges = proto::packets(&bytes, proto::DATA_BUFFER).map_err(Error::Stream)?;
-            let used = ranges.last().map_or(0, |r| r.end);
-            for r in ranges {
-                check.stop_sent = self.stopped;
-                let seen = check.packet(&bytes[r], s, expect, &mut values);
-                self.started = check.started();
+            check.stop_sent = self.stopped;
+            let mut stop = false;
+            let r = check.transfer(&buf[..n], s, expect, &mut values, |seen, values, check| {
                 if seen.sample_times {
-                    let data = seen.data.as_ref().map(|h| (h, &mut values));
-                    if packet(data, check)? && !self.stopped {
-                        self.stop()?;
-                    }
+                    let data = seen.data.as_ref().map(|h| (h, &mut *values));
+                    stop |= packet(data, check)?;
                 }
                 self.ended |= seen.end;
+                Ok(())
+            });
+            self.rx.submit(buf);
+            self.started = check.started();
+            r?;
+            if stop && !self.stopped {
+                self.stop()?;
             }
-            bytes.drain(..used);
         }
         Ok(start.elapsed().as_secs_f64())
     }
@@ -576,7 +677,7 @@ fn read_to_end(rx: &mut impl Pipe, started: bool, any: bool) -> bool {
             _ => {}
         }
         let mut end = false;
-        for r in proto::packets(&c.buffer[..c.actual_len], proto::DATA_BUFFER).unwrap_or_default() {
+        for r in proto::packets(&c.buffer[..c.actual_len], proto::DATA_BUFFER).packets {
             let Ok(h) = Header::decode(&c.buffer[r]) else { continue };
             if h.kind != Kind::Rx {
                 continue;
@@ -872,6 +973,107 @@ mod tests {
         let end = c.packet(&wire(rx_header(104, 1, Flags::END_OF_BURST), 0), S, &expect, &mut values);
         assert!(end.end && !end.sample_times);
         assert!(c.clean(), "{c:?}");
+    }
+
+    /// The law of phase 2a, on random streams: packets of random sizes,
+    /// each its own transfer, some transfers corrupted - cut at a random
+    /// point, split in two transfers, their header's version changed,
+    /// replaced by bytes that are no header - and some pairs merged into
+    /// one transfer (two whole packets: valid). Through `Check::transfer`:
+    /// every corrupted transfer is counted in `bad_transfers` and nothing
+    /// else (no bad header, no bad value, nothing stale); every other
+    /// packet is counted and checked; `lost` is exactly the sample times
+    /// between the first and last packet delivered that were not
+    /// delivered; the stream ends with `Framing` exactly when
+    /// `BAD_TRANSFERS_IN_A_ROW` bad transfers come in a row, and goes on
+    /// otherwise. Payload words have a top nibble of 0 (values below 256),
+    /// so a split's second half never frames as a header: without a CRC,
+    /// a payload that reads as a header could not be told from one.
+    #[test]
+    fn a_stream_survives_any_corruption_short_of_the_threshold() {
+        let s16 = shape(Format::Sc16, Channels::BOTH);
+        let value = |t: u64| [(t % 256) as i16, (3 * t % 256) as i16, 5, 7];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let (mut ended_by_threshold, mut survived) = (0, 0);
+        for round in 0..400 {
+            // a run of corruption now and then (packets 3 .. 3 + 2 x the
+            // threshold): the threshold must be met
+            let storm = round % 10 == 0;
+            let n = if storm { 40 } else { 2 + (next() % 40) as usize };
+            let mut t = 1000u64;
+            let packets: Vec<(u64, usize, Vec<u8>)> = (0..n).map(|i| {
+                let k = 1 + (next() % 64) as usize;
+                let mut flags = Flags::HAS_TIME;
+                if i == 0 { flags |= Flags::START_OF_BURST }
+                if i + 1 == n { flags |= Flags::END_OF_BURST }
+                let h = Header { length: Length::MIN, kind: Kind::Tx, format: Some(Format::Sc16), channels: Channels::BOTH, sequence: i as u16, flags, time: t };
+                let values: Vec<i16> = (0..k as u64).flat_map(|j| value(t + j)).collect();
+                let mut out = [0u8; proto::DATA_BUFFER];
+                let size = proto::tx_packet(h, &values, &mut out).unwrap();
+                let mut p = out[..size].to_vec();
+                let length = Header::decode(&p).unwrap().length;
+                p[..proto::HEADER].copy_from_slice(&Header { length, kind: Kind::Rx, ..h }.encode());
+                let at = t;
+                t += k as u64;
+                (at, k, p)
+            }).collect();
+            // transfers: bytes, whether bad
+            let mut transfers: Vec<(Vec<u8>, bool)> = Vec::new();
+            let mut delivered = vec![false; n];
+            let mut i = 0;
+            while i < n {
+                let p = &packets[i].2;
+                let pick = if storm && (3..3 + 2 * BAD_TRANSFERS_IN_A_ROW as usize).contains(&i) { 2 } else { next() % 10 };
+                match pick {
+                    0 => transfers.push((p[..1 + next() as usize % (p.len() - 1)].to_vec(), true)),
+                    1 => {
+                        let cut = 4 * (1 + next() as usize % (p.len() / 4 - 1));
+                        transfers.push((p[..cut].to_vec(), true));
+                        transfers.push((p[cut..].to_vec(), true));
+                    }
+                    2 => { let mut b = p.clone(); b[3] = 0x20 | b[3] & 0x0F; transfers.push((b, true)) }
+                    3 => transfers.push(((0..p.len()).map(|k| if k % 4 == 3 { next() as u8 & 0x0F } else { next() as u8 }).collect(), true)),
+                    4 if i + 1 < n => {
+                        transfers.push(([p.clone(), packets[i + 1].2.clone()].concat(), false));
+                        delivered[i] = true;
+                        delivered[i + 1] = true;
+                        i += 1;
+                    }
+                    _ => { transfers.push((p.clone(), false)); delivered[i] = true }
+                }
+                i += 1;
+            }
+            let mut c = Check::default();
+            let mut values = Vec::new();
+            let (mut run, mut bad, mut err, mut ends) = (0, 0, None, 0);
+            for (t, is_bad) in &transfers {
+                let r = c.transfer(t, s16, &value, &mut values, |seen, _, _| { ends += seen.end as u32; Ok(()) });
+                run = if *is_bad { run + 1 } else { 0 };
+                bad += *is_bad as u64;
+                if let Err(e) = r {
+                    err = Some(e);
+                    break;
+                }
+            }
+            if run >= BAD_TRANSFERS_IN_A_ROW {
+                assert!(matches!(err, Some(Error::Framing { in_a_row: BAD_TRANSFERS_IN_A_ROW, .. })), "round {round}: {err:?}");
+                ended_by_threshold += 1;
+                continue;
+            }
+            assert!(err.is_none(), "round {round}: {err:?}");
+            survived += 1;
+            let got: Vec<&(u64, usize, Vec<u8>)> = packets.iter().zip(&delivered).filter(|(_, d)| **d).map(|(p, _)| p).collect();
+            assert_eq!((c.bad_transfers, c.bad_headers, c.bad_values, c.stale), (bad, 0, 0, 0), "round {round}: {c:?}");
+            assert_eq!(c.packets, got.len() as u64, "round {round}");
+            let lost = match (got.first(), got.last()) {
+                (Some(a), Some(b)) => b.0 + b.1 as u64 - a.0 - got.iter().map(|p| p.1 as u64).sum::<u64>(),
+                _ => 0,
+            };
+            assert_eq!(c.lost, lost, "round {round}");
+            assert_eq!(ends, delivered[n - 1] as u32, "round {round}: the END_OF_BURST, if delivered");
+        }
+        assert!(ended_by_threshold >= 40 && survived >= 300, "{ended_by_threshold} {survived}");
     }
 
     #[test]
