@@ -14,10 +14,13 @@
 //   b210-plot cap_ch0.raw --config zoom.toml       # settings kept in a file,
 //                                                  # keys = flag names; flags win
 //
-// The file is one channel of interleaved i16 I, Q (12-bit codes) as written
-// by `b210 capture`; its sidecar `<stem>.toml` gives the rate (--rate
-// overrides it, and is needed for a file without one). All levels are dBFS:
-// 0 dBFS is a full-scale complex tone, |I + jQ| = 2048 (b210::dsp).
+// The file is one channel of interleaved i16 I, Q as written by `b210
+// capture` (12-bit codes left-justified); its SigMF metadata `<stem>.sigmf-meta`
+// gives the rate (--rate overrides it, and is needed for a file without
+// one) and how many bits are significant: every analysis works in 12-bit
+// codes. A bare file without metadata is read as 12-bit codes as it is.
+// All levels are dBFS: 0 dBFS is a full-scale complex tone, |I + jQ| =
+// 2048 codes (b210::dsp).
 //
 // Memory: only the selected interval (t0/t1) is read, never the whole
 // channel, and --view report alone streams it (quality::analyze_file_range):
@@ -50,8 +53,22 @@ const FS: f64 = capture::FULL_SCALE;
 /// The line b210-plot prints for a file whose capture lost sample times: the
 /// record is two or more stretches laid end to end, so every spectrum and
 /// level in it is a diagnostic of the data, not a measurement of the input.
+/// What the metadata says of the recording, for the header line: the
+/// b210 fields, or that a file from elsewhere is read at its top 12 bits.
+fn meta_text(m: &capture::Meta) -> String {
+    let lo = m.lo_hz.map_or(String::new(), |f| format!(", LO {}", b210::units::hz(f)));
+    let cut = if m.lossless() { "" } else { "; 16-bit values: the top 12 bits analysed" };
+    match &m.b210 {
+        Some(b) => format!(", channel {}, source {}{}{lo}{}{}", b.channel, b.source,
+                           b.chip_test.as_ref().map_or(String::new(), |t| format!(" (the AD9361's test mode {t})")),
+                           b.gain_db.map_or(String::new(), |g| format!(", gain {}", b210::units::quantity(g, "dB"))),
+                           b.bandwidth_hz.map_or(String::new(), |w| format!(", bandwidth {}", b210::units::hz(w)))) + cut,
+        None => format!("{lo}; not a b210 recording{cut}"),
+    }
+}
+
 fn splice_note(meta: Option<&capture::Meta>) -> Option<String> {
-    let lost = meta?.lost;
+    let lost = meta?.lost();
     (lost > 0).then(|| format!("SPLICE: its capture lost {lost} sample times, so the record is not \
                                 continuous; spectra and levels below are a diagnostic, not a measurement"))
 }
@@ -81,7 +98,7 @@ struct Cli {
 #[derive(Args, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    /// sample rate, Hz [default: from the capture's .toml sidecar]
+    /// sample rate, Hz [default: core:sample_rate of the capture's .sigmf-meta]
     #[arg(long)]
     rate: Option<f64>,
     /// views to show, comma separated [default: all]
@@ -164,8 +181,10 @@ struct Plot {
 }
 
 impl Plot {
-    fn from(s: Settings, sidecar_rate: Option<f64>) -> Result<Plot> {
-        let Some(rate) = s.rate.or(sidecar_rate) else { bail!("no sample rate: no .toml sidecar - give --rate or `rate`") };
+    fn from(s: Settings, meta_rate: Option<f64>) -> Result<Plot> {
+        let Some(rate) = s.rate.or(meta_rate) else {
+            bail!("no sample rate: no .sigmf-meta beside the file states one - give --rate or `rate`")
+        };
         let mut views = s.view.unwrap_or(vec![View::All]);
         if views.contains(&View::All) {
             views = vec![View::Report, View::Spectrum, View::Waterfall, View::Time, View::Hist, View::Iq];
@@ -202,7 +221,8 @@ fn main() -> Result<()> {
     }
     let frames = (bytes / 4) as usize;
     let meta = capture::read_meta(&cli.file).with_context(|| capture::meta_path(&cli.file).display().to_string())?;
-    let a = Plot::from(cli.settings.over(file_settings), meta.as_ref().map(|m| m.rate_hz))?;
+    let a = Plot::from(cli.settings.over(file_settings), meta.as_ref().and_then(|m| m.rate_hz))?;
+    let shift = capture::shift_of(meta.as_ref());
     let rate = a.rate;
     let i0 = (a.t0 * rate) as usize;
     let i1 = a.t1.map_or(frames, |t| (t * rate) as usize).min(frames);
@@ -216,27 +236,26 @@ fn main() -> Result<()> {
     let n = fft_size(a.fft, lo, hi, rate, a.width, i1 - i0)?;
     println!("{}: {} sample times = {:.6} s at {:.6} MS/s{}; analysing {:.6} .. {:.6} s",
              cli.file.display(), frames, frames as f64 / rate, rate / 1e6,
-             meta.as_ref().map_or(String::new(), |m| format!(", channel {}, source {}{}", m.channel, m.source,
-                 m.chip_test.as_ref().map_or(String::new(), |t| format!(" (the AD9361's test mode {t})")))),
+             meta.as_ref().map_or(String::new(), meta_text),
              i0 as f64 / rate, i1 as f64 / rate);
     if let Some(note) = splice_note(meta.as_ref()) {
         println!("{note}");
     }
     let g = Geometry { width: a.width, height: a.height, lo, hi, top: a.top_db, bottom: a.top_db - a.range_db };
     // the advice the findings give follows the values' source (an ADC's, or
-    // a digital one's); a file without a sidecar is taken as the radio's
-    let origin = meta.as_ref().map_or(quality::Origin::Adc, |m| quality::Origin::of(&m.source, m.chip_test.as_deref()));
+    // a digital one's); a file without metadata is taken as the radio's
+    let origin = meta.as_ref().map_or(quality::Origin::Adc, |m| { let (s, t) = m.source(); quality::Origin::of(s, t) });
     // the report alone needs no samples in memory: it streams the interval
     if let [View::Report] = a.views.as_slice()
         && a.png.is_none()
     {
         println!();
-        let r = quality::analyze_file_range(&cli.file, rate, n, i0, i1 - i0)?
+        let r = quality::analyze_file_range(&cli.file, rate, n, i0, i1 - i0, shift)?
             .context("too short to analyse")?;
         return report_of(&r, origin, (lo, hi));
     }
     // every other view needs its interval; read only that, not the channel
-    let x = capture::read_range(&cli.file, i0, i1 - i0).with_context(|| cli.file.display().to_string())?;
+    let x = capture::read_range(&cli.file, i0, i1 - i0, shift).with_context(|| cli.file.display().to_string())?;
     let top_hz = content_hz(&x, rate);
     let shown = &x[..2 * ((time_span(a.span, top_hz, rate, 2 * a.width) * rate) as usize).clamp(16, i1 - i0)];
     let note = time_note(shown.len() as f64 / 2.0 / rate, top_hz, rate, 2 * a.width);
@@ -914,8 +933,10 @@ mod tests {
 
     #[test]
     fn a_spliced_file_says_so_and_a_continuous_one_says_nothing() {
-        let meta = |lost| capture::Meta { rate_hz: 30.72e6, channel: 0, source: "radio".into(), lost, start_unix_s: None, chip_test: None };
-        assert!(splice_note(None).is_none(), "a file from elsewhere has no sidecar");
+        let meta = |lost| capture::Meta { rate_hz: Some(30.72e6), lo_hz: None, start_unix_s: None, hw: None,
+            b210: Some(capture::B210 { channel: 0, source: "radio".into(), chip_test: None, format: "sc16".into(),
+                                       adc_bits: capture::ADC_BITS, lost, gain_db: None, bandwidth_hz: None }) };
+        assert!(splice_note(None).is_none(), "a bare file has no metadata");
         assert!(splice_note(Some(&meta(0))).is_none(), "a continuous record");
         let note = splice_note(Some(&meta(602_888))).expect("a splice is marked");
         assert!(note.contains("lost 602888 sample times"), "{note}");

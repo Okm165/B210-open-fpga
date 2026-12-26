@@ -303,7 +303,7 @@ pub enum Test {
 }
 
 impl Test {
-    /// The name `b210-radio test CONFIG MODE` takes and a capture's sidecar
+    /// The name `b210-radio test CONFIG MODE` takes and a capture's metadata
     /// records (`capture::Meta::chip_test`); None for no test mode.
     pub fn name(self) -> Option<&'static str> {
         match self {
@@ -577,6 +577,43 @@ pub fn rate_from_registers(v: [u8; 7]) -> Option<f64> {
     let num = BB_REF as u64 * n;
     let den = BB_MOD as u64 * (1 << k) * rate_change(rxfilt) as u64;
     Some(num as f64 / den as f64)
+}
+
+/// What a recording says the rx side ran at, read back from the chip's
+/// registers (SigMF, `capture`): the registers, in this order, of
+/// `rx_from_registers`.
+pub const RX_REGS: [u16; 10] = [0x231, 0x232, 0x233, 0x234, 0x235, 0x005, 0x109, 0x10C, 0x1FB, 0x1FC];
+
+/// The rx side as the chip holds it: the LO the RF PLL's words reach, each
+/// channel's gain, the bandwidth its baseband filter was calibrated to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RxReadback {
+    /// 80 MHz x (N + fraction / 8388593) / 2^(k + 1): 0x231..0x235 and the
+    /// rx VCO divider k (0x005 bits 3:0), as `tune_lo` writes them.
+    pub lo_hz: f64,
+    /// The full gain table's index of rx1 and rx2 (0x109, 0x10C): dB.
+    pub gain_db: [f64; 2],
+    /// Twice the baseband filter's half-bandwidth (0x1FB whole MHz, 0x1FC
+    /// 7.8125 kHz steps, as `calibrate_rx_bb_filter` writes them).
+    pub bandwidth_hz: f64,
+}
+
+/// `RxReadback` from the values of `RX_REGS`; None when the synthesizer
+/// holds no words this driver writes (a chip in reset reads 0).
+pub fn rx_from_registers(v: [u8; 10]) -> Option<RxReadback> {
+    let [i0, i1, f0, f1, f2, divs, g1, g2, mhz, steps] = v;
+    let nint = i0 as u64 | ((i1 & 0x07) as u64) << 8;
+    let nfrac = f0 as u64 | (f1 as u64) << 8 | (f2 as u64) << 16;
+    let k = divs & 0x0F;
+    if nint == 0 || k > 6 || nfrac >= RF_MOD as u64 {
+        return None;
+    }
+    let vco = RF_REF * (nint as f64 + nfrac as f64 / RF_MOD as f64);
+    Some(RxReadback {
+        lo_hz: vco / (2u64 << k) as f64,
+        gain_db: [g1 & 0x7F, g2 & 0x7F].map(f64::from),
+        bandwidth_hz: 2.0 * (mhz as f64 * 1e6 + (steps & 0x7F) as f64 * 7812.5),
+    })
 }
 
 /// Decimation (or interpolation) of a 0x002/0x003 filter setting: the
@@ -2080,6 +2117,34 @@ mod tests {
     /// D3: the rate read back from the registers is the rate `set_rate`
     /// reached, over every rate band (edges included) and rates that are no
     /// whole kS/s; and a chip that holds no rate gives none.
+    /// The rx read-back a recording carries is what the driver set: the
+    /// LO bit for bit (the same words and arithmetic), the gains, and the
+    /// bandwidth to the registers' 7.8125 kHz step (x 2).
+    #[test]
+    fn the_rx_read_back_is_what_was_set() {
+        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let back = |d: &mut Ad9361<Mock>| { let r = &d.bus().regs; rx_from_registers(RX_REGS.map(|a| r[a as usize])).unwrap() };
+        for f in [MIN_LO, 93.75e6, 433.92e6, 806e6, 1.5e9, 2.45e9, 3.611e9, 5.8e9, MAX_LO, 1_234_567_891.0] {
+            let lo = d.tune_lo(Dir::Rx, f).unwrap();
+            assert_eq!(back(&mut d).lo_hz, lo, "{f}");
+            // the tx synthesizer is another one: the rx read-back keeps
+            d.tune_lo(Dir::Tx, (f + 10e6).min(MAX_LO - 1e6)).unwrap();
+            assert_eq!(back(&mut d).lo_hz, lo, "{f} after a tx tune");
+        }
+        for (g0, g1) in [(0.0, 76.0), (60.0, 31.0)] {
+            d.set_gain(Dir::Rx, 0, g0).unwrap();
+            d.set_gain(Dir::Rx, 1, g1).unwrap();
+            assert_eq!(back(&mut d).gain_db, [g0, g1]);
+        }
+        d.set_rate(61.44e6).unwrap();
+        for bw in [1e6, 5e6, 20e6, 30.72e6, 56e6] {
+            let set = d.set_bandwidth(Dir::Rx, bw).unwrap();
+            let got = back(&mut d).bandwidth_hz;
+            assert!((got - set).abs() <= 2.0 * 7812.5, "{bw}: set {set}, read back {got}");
+        }
+        assert_eq!(rx_from_registers([0; 10]), None, "a chip in reset");
+    }
+
     #[test]
     fn the_rate_read_back_is_the_rate_reached() {
         let mut d = Ad9361::init(Mock::settled()).unwrap();

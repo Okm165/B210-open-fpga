@@ -89,7 +89,7 @@ enum Cmd {
 enum Source { Radio, Loopback, Pattern }
 
 impl Source {
-    /// The name the sidecar records (and `b210-plot` prints).
+    /// The name the SigMF metadata records (b210:source; `b210-plot` prints it).
     fn name(self) -> &'static str {
         match self { Source::Radio => "radio", Source::Loopback => "loopback", Source::Pattern => "pattern" }
     }
@@ -99,7 +99,7 @@ impl Source {
 mod tests {
     use super::*;
 
-    /// The sidecar's `source` is what `b210-plot` shows and what a reader
+    /// The metadata's b210:source is what `b210-plot` shows and what a reader
     /// will type back into --source: one name, and the parser accepts it.
     #[test]
     fn the_source_names_are_the_flag_values() {
@@ -266,7 +266,7 @@ mod tests {
 
 #[derive(Args)]
 struct CaptureArgs {
-    /// file name prefix: PREFIX_ch0.raw, PREFIX_ch1.raw (+ .toml sidecars)
+    /// file name prefix: PREFIX_ch0.raw, PREFIX_ch1.raw (+ SigMF metadata, PREFIX_chN.sigmf-meta)
     #[arg(long, default_value = "capture.raw")]
     out: std::path::PathBuf,
     /// where the sample times come from: radio (the AD9361, values not
@@ -347,7 +347,7 @@ fn number<T: TryFrom<u64>>(s: &str) -> Result<T> {
     T::try_from(n).map_err(|_| anyhow::anyhow!("{s} does not fit {} bits", 8 * std::mem::size_of::<T>()))
 }
 
-/// The files a capture to `out` writes (each channel's and its sidecar;
+/// The files a capture to `out` writes (each channel's and its metadata;
 /// two channels, the most a stream has) can be written: each is opened for
 /// writing as it is (an existing one) or created and removed again, so a
 /// bad path is named before the board is touched and nothing is left.
@@ -718,7 +718,8 @@ fn first_n(first: u64, n: u64) -> (u64, u64) {
 }
 
 /// Stream the rx source into one file per channel (interleaved i16 I, Q;
-/// capture::channel_path names them) with a .toml sidecar each, and print each
+/// capture::channel_path names them; left-justified, SigMF ci16_le) with its
+/// SigMF metadata each (.sigmf-meta), and print each
 /// channel's level and quality.
 ///
 /// radio:    the AD9361's output; its values have no closed form. The
@@ -735,7 +736,7 @@ fn first_n(first: u64, n: u64) -> (u64, u64) {
 /// the rails without refusing; only the ADC's saturation refuses a capture,
 /// because only there is the data a measurement of an input.
 /// A stream that lost sample times is not analysed at all: the file is a
-/// splice, and its sidecar says so for `b210-plot`.
+/// splice, and its metadata (b210:lost) says so for `b210-plot`.
 fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     use b210::{capture, quality};
     use std::io::Write;
@@ -748,13 +749,18 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         Source::Radio => rx_source::RADIO,
     };
     // The rate the AD9361 runs at, read back from its registers: what the
-    // sidecar records and the analysis uses. The FPGA's count (whole kS/s,
+    // metadata records and the analysis uses. The FPGA's count (whole kS/s,
     // up to 1 kS/s off) must agree with it: the clock runs at that rate.
     let rate = board.configured_rate()?;
     // What a radio stream carries: the ADC, or the test mode the chip drives
     // its data port with (b210-radio test): no antenna signal, so no level
     // advice and no clipping refusal applies to it (quality::Origin::of)
     let chip_test = if c.source == Source::Radio { board.chip_test()? } else { Test::None };
+    // what the recording states of the radio: the LO, gains and bandwidth
+    // the chip holds, read back (not the configuration asked for)
+    let rx_back = if c.source == Source::Radio { Some(board.rx_readback()?) } else { None };
+    let hw = format!("Ettus Research USRP B210 (AD9361), open FPGA image{}",
+                     board.image().map_or(String::new(), |i| format!(" {i}")));
     if c.prbs && chip_test != Test::Prbs {
         bail!("--prbs checks the AD9361's BIST PRBS, but its test mode is {}: `b210-radio test CONFIG prbs` first",
               chip_test.name().unwrap_or("none"));
@@ -838,8 +844,9 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
                 for (ch, file) in files.iter_mut().enumerate() {
                     raw.clear();
                     for frame in v[k.start * nv..k.end * nv].chunks(nv) {
-                        raw.extend_from_slice(&frame[2 * ch].to_le_bytes());
-                        raw.extend_from_slice(&frame[2 * ch + 1].to_le_bytes());
+                        // left-justified: SigMF's ci16 at full scale (U56)
+                        raw.extend_from_slice(&capture::to_file(frame[2 * ch]).to_le_bytes());
+                        raw.extend_from_slice(&capture::to_file(frame[2 * ch + 1]).to_le_bytes());
                     }
                     file.write_all(&raw)?;
                 }
@@ -909,15 +916,19 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
             "no OVERFLOW header announced the gap: the data path lost sample times, not the host".to_string()
         });
     }
-    // The sidecar is written before the verdict so a file that fails below can
+    // The metadata is written before the verdict so a file that fails below can
     // still be read (and marked) by b210-plot.
     // the first kept sample time: the burst's, else the first packet's (first_n)
     let start = burst.map(|(from, _)| from).or(check.first.map(|f| first_n(f, n).0));
     let start_unix_s = start.zip(arrived).and_then(|(at, (seen, wall))| capture::unix_time_of(at, seen, wall, rate));
     for (ch, path) in paths.iter().enumerate() {
-        capture::write_meta(path, &capture::Meta { rate_hz: rate, channel: ch, source: c.source.name().to_string(),
-                                                   lost: check.lost, start_unix_s,
-                                                   chip_test: chip_test.name().map(str::to_string) })?;
+        let b210 = capture::B210 {
+            channel: ch, source: c.source.name().to_string(), chip_test: chip_test.name().map(str::to_string),
+            format: a.format.to_string(), adc_bits: capture::ADC_BITS, lost: check.lost,
+            gain_db: rx_back.map(|r| r.gain_db[ch]), bandwidth_hz: rx_back.map(|r| r.bandwidth_hz),
+        };
+        capture::write_meta(path, &capture::Meta { rate_hz: Some(rate), lo_hz: rx_back.map(|r| r.lo_hz), start_unix_s,
+                                                   hw: Some(hw.clone()), b210: Some(b210) })?;
     }
     if !check.clean() {
         bail!("capture: the stream was not clean - the files are a splice, not a continuous record; \
@@ -926,7 +937,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     let mut reports: Vec<(usize, quality::Report)> = Vec::new();
     println!("analysis: {SUMMARY_FFT}-point spectrum per channel (b210-plot defaults to 4096)");
     for (ch, path) in paths.iter().enumerate() {
-        let Some(r) = quality::analyze_file(path, rate, SUMMARY_FFT)? else { continue };
+        let Some(r) = quality::analyze_file(path, rate, SUMMARY_FFT, 16 - capture::ADC_BITS)? else { continue };
         reports.push((ch, r));
         let r = &reports.last().unwrap().1;
         let l = &r.level;

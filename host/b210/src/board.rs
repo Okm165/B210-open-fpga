@@ -164,6 +164,12 @@ impl<T: Transport> Board<T> {
         device::test_mode(&mut self.ctrl)
     }
 
+    /// The rx LO, gains and bandwidth the AD9361 holds, read back
+    /// (`device::rx_readback`): what a recording states.
+    pub fn rx_readback(&mut self) -> Result<crate::ad9361::RxReadback, device::Error> {
+        device::rx_readback(&mut self.ctrl)
+    }
+
     /// Transfers planned per data direction.
     pub fn depth(&self) -> usize {
         self.depth

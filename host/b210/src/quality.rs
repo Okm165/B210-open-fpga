@@ -494,24 +494,26 @@ pub fn analyze(s: &[i16], rate: f64, fft: usize) -> Option<Report> {
 /// `analyze` of a capture file, in bounded memory: one pass for the sums,
 /// one for the DC-removed power and peak, and one read per spectrum segment
 /// (at most 64 segments of `n` frames each). The file is the raw format of
-/// `capture`: interleaved little-endian i16, 4 bytes per sample time.
-pub fn analyze_file(path: &Path, rate: f64, fft: usize) -> io::Result<Option<Report>> {
+/// `capture`: interleaved little-endian i16, 4 bytes per sample time, each
+/// value shifted right by `shift` into a 12-bit code (`capture::shift_of`).
+pub fn analyze_file(path: &Path, rate: f64, fft: usize, shift: u32) -> io::Result<Option<Report>> {
     let bytes = std::fs::metadata(path)?.len();
     if !bytes.is_multiple_of(4) {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             format!("{}: {bytes} bytes is not a whole number of I/Q pairs", path.display())));
     }
-    analyze_file_range(path, rate, fft, 0, (bytes / 4) as usize)
+    analyze_file_range(path, rate, fft, 0, (bytes / 4) as usize, shift)
 }
 
 /// `analyze_file` of `frames` sample times starting at `first`, which is
 /// what `b210-plot` selects with t0/t1: the same bounded memory and the same
 /// numbers as analysing that slice in memory.
-pub fn analyze_file_range(path: &Path, rate: f64, fft: usize, first: usize, frames: usize) -> io::Result<Option<Report>> {
+pub fn analyze_file_range(path: &Path, rate: f64, fft: usize, first: usize, frames: usize, shift: u32)
+    -> io::Result<Option<Report>> {
     if frames < 16 { return Ok(None); }
     let mut m = Moments::default();
-    for p in pairs(File::open(path)?).skip(first).take(frames) { let (i, q) = p?; m.add(i, q); }
-    let level = finish(&m, pairs(File::open(path)?).skip(first).take(frames)
+    for p in pairs(File::open(path)?, shift).skip(first).take(frames) { let (i, q) = p?; m.add(i, q); }
+    let level = finish(&m, pairs(File::open(path)?, shift).skip(first).take(frames)
         .map(|p| p.expect("the length was checked")));
     let mut f = File::open(path)?;
     let Some(sp) = dsp::welch_read(frames, fft, rate, 64, |start, seg| {
@@ -519,7 +521,7 @@ pub fn analyze_file_range(path: &Path, rate: f64, fft: usize, first: usize, fram
         f.seek(SeekFrom::Start(4 * (first + start) as u64)).expect("the range was checked");
         let mut bytes = vec![0u8; 2 * seg.len()];
         f.read_exact(&mut bytes).expect("the segment lies within the range");
-        for (v, b) in seg.iter_mut().zip(bytes.as_chunks::<2>().0) { *v = i16::from_le_bytes(*b); }
+        for (v, b) in seg.iter_mut().zip(bytes.as_chunks::<2>().0) { *v = i16::from_le_bytes(*b) >> shift; }
     }) else { return Ok(None) };
     Ok(report(sp, frames, rate, level, m.balance()))
 }
@@ -561,7 +563,7 @@ fn report(sp: Spectrum, frames: usize, rate: f64, level: Level, balance: Balance
 /// The (I, Q) pairs of a raw capture file, one 64 KiB read at a time, so the
 /// whole file is never held. A file whose last read leaves a half pair is an
 /// error, since `capture` wrote 4 bytes per sample time.
-fn pairs<R: std::io::Read>(mut r: R) -> impl Iterator<Item = io::Result<(i16, i16)>> {
+fn pairs<R: std::io::Read>(mut r: R, shift: u32) -> impl Iterator<Item = io::Result<(i16, i16)>> {
     let mut buf = vec![0u8; 1 << 16];
     let (mut filled, mut pos) = (0usize, 0usize);
     std::iter::from_fn(move || {
@@ -572,8 +574,8 @@ fn pairs<R: std::io::Read>(mut r: R) -> impl Iterator<Item = io::Result<(i16, i1
                 return Some(Err(io::Error::new(io::ErrorKind::InvalidData, "a partial I/Q pair at the end")));
             }
         }
-        let i = i16::from_le_bytes([buf[pos], buf[pos + 1]]);
-        let q = i16::from_le_bytes([buf[pos + 2], buf[pos + 3]]);
+        let i = i16::from_le_bytes([buf[pos], buf[pos + 1]]) >> shift;
+        let q = i16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) >> shift;
         pos += 4;
         Some(Ok((i, q)))
     })
@@ -700,7 +702,7 @@ pub enum Origin {
 }
 
 impl Origin {
-    /// The origin of a capture by its sidecar's source name and the
+    /// The origin of a capture by its metadata's source name and the
     /// AD9361's data-port test mode (`capture::Meta::chip_test`): "radio"
     /// with no test mode is the ADC; "pattern" and "loopback" (the FPGA's)
     /// are digital, and so is "radio" while the chip drives its data port
@@ -949,18 +951,24 @@ mod tests {
         let s = signal(1 << 17, 0.0143, 900.0, 1.003, 0.04, (3.0, -2.0), 0.3);
         let path = raw_file("same", &s);
         let a = analyze(&s, 1e6, 8192).unwrap();
-        let b = analyze_file(&path, 1e6, 8192).unwrap().unwrap();
+        let b = analyze_file(&path, 1e6, 8192, 0).unwrap().unwrap();
         std::fs::remove_file(&path).ok();
         assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        // as capture writes it, left-justified: the same report from codes
+        let left: Vec<i16> = s.iter().map(|v| crate::capture::to_file(*v)).collect();
+        let path = raw_file("left", &left);
+        let c = analyze_file(&path, 1e6, 8192, 4).unwrap().unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(format!("{a:?}"), format!("{c:?}"));
     }
 
     #[test]
     fn a_file_that_is_not_whole_pairs_is_an_error_and_a_short_one_is_none() {
         let path = raw_file("odd", &[1, 2, 3]);
-        assert!(matches!(analyze_file(&path, 1e6, 1024), Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+        assert!(matches!(analyze_file(&path, 1e6, 1024, 0), Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
         std::fs::remove_file(&path).ok();
         let path = raw_file("short", &[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert!(analyze_file(&path, 1e6, 1024).unwrap().is_none());
+        assert!(analyze_file(&path, 1e6, 1024, 0).unwrap().is_none());
         std::fs::remove_file(&path).ok();
     }
 

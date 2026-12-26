@@ -68,6 +68,7 @@ step test-prbs            '0 mismatches'                   sh -c "b210-radio tes
 
 # the antenna: a capture, its analysis in every view, and every example configuration live
 step capture-b20          'rx lost 0, bad values 0'        sh -c "b210-radio apply '$EX/cellular/b20.toml' > /dev/null && b210 capture --channels 1 --seconds 1 --out '$OUT/b20.raw'"
+step sigmf-b20            '^SigMF valid'                   sh -c "python3 -I '$ROOT/host/b210/tests/sigmf/validate.py' '$ROOT/host/b210/tests/sigmf/sigmf-schema.json' '$OUT/b20_ch0.sigmf-meta' && echo 'SigMF valid (schema v1.2.6)'"
 for v in report:REPORT spectrum:SPECTRUM waterfall:WATERFALL time:TIME hist:HISTOGRAM iq:I/Q; do
     step "plot-${v%%:*}"  "^${v#*:} "                       b210-plot "$OUT/b20_ch0.raw" --view "${v%%:*}"
 done

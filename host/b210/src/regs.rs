@@ -283,7 +283,7 @@ const RATE_WINDOWS: usize = 7;
 /// strobes per 1 ms window (0x005, kS/s): the median of `RATE_WINDOWS`
 /// windows read 1.1 ms apart. One window is off by one when its edges fall
 /// between strobes (measured: 61441 for 61.44 MS/s, a 16 ppm wrong rate in
-/// a capture's sidecar) and far off while the AD9361 relocks
+/// a capture's metadata) and far off while the AD9361 relocks
 /// (`settled_rate`); the median is exact for a rate of whole kS/s. A stopped
 /// sample clock is an error: the AD9361 must be running before any stream.
 pub fn sample_rate(ctrl: &mut impl Registers) -> Result<f64> {

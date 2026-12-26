@@ -92,7 +92,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let path = args.next().context("usage: rf_tone CONFIG.toml [gains] [out-prefix]")?;
     // an optional prefix: the capture of each gain is written as PREFIX.raw
-    // (+ sidecar), so the spectra can be inspected with b210-plot
+    // (+ SigMF metadata), so the spectra can be inspected with b210-plot
 
     let gains: Vec<f64> = match args.next() {
         Some(list) => list.split(',').map(|g| g.trim().parse().with_context(|| format!("gain {g}"))).collect::<Result<_>>()?,
@@ -126,7 +126,7 @@ fn main() -> Result<()> {
         }
         radio.apply(&cfg)?;
         // the rate reached, from the chip's registers (the FPGA's count is
-        // whole kS/s): what the sidecar records; the count checks the clock
+        // whole kS/s): what the metadata records; the count checks the clock
         let rate = radio.configured_rate()?;
         let (mut rx, mut tx) = radio.split();
         regs::settled_rate(&mut rx, rate)?;
@@ -165,10 +165,13 @@ fn main() -> Result<()> {
         regs::wait_until(&mut rx, at + n, rate)?;
         if let Some(prefix) = &out {
             let path = b210::capture::channel_path(std::path::Path::new(prefix), 0);
-            let bytes: Vec<u8> = iq.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let bytes: Vec<u8> = iq.iter().flat_map(|v| b210::capture::to_file(*v).to_le_bytes()).collect();
             std::fs::write(&path, bytes)?;
-            b210::capture::write_meta(&path, &b210::capture::Meta { rate_hz: rate, channel: 0,
-                source: "radio".to_string(), lost: check.lost, start_unix_s: None, chip_test: None })?;
+            let b210 = b210::capture::B210 { channel: 0, source: "radio".to_string(), chip_test: None,
+                format: Format::Sc12.to_string(), adc_bits: b210::capture::ADC_BITS, lost: check.lost, gain_db: None,
+                bandwidth_hz: None };
+            b210::capture::write_meta(&path, &b210::capture::Meta { rate_hz: Some(rate), lo_hz: None, start_unix_s: None,
+                hw: None, b210: Some(b210) })?;
         }
         let after = regs::counters(&mut rx)?;
         let moved: Vec<String> = b210::regs::COUNTER_NAMES.iter().zip(before.iter().zip(after.iter()))
