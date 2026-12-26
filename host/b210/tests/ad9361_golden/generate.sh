@@ -5,8 +5,8 @@
 #
 #   host/b210/tests/ad9361_golden/generate.sh
 #
-# Compiles UHD 3.15's ad9361_device.cpp unmodified (the tree
-# .tools/src/uhd, from `scripts/toolchain.sh uhd`; another with UHD_SRC=...)
+# Compiles UHD 3.15's ad9361_device.cpp unmodified (scripts/env.sh's
+# UHD_SRC: $TOOLS/src/uhd, from `scripts/toolchain.sh uhd`, or another tree)
 # with harness.cpp, which stands in for the SPI bus and records every
 # poke8/peek8/sleep, and runs scenarios.txt. Needs g++ and the boost headers.
 # UHD's logging and exceptions live in libuhd; stub/ replaces those two
@@ -15,9 +15,15 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
-uhd=${UHD_SRC:-$root/.tools/src/uhd}
+# the one place of every default (UHD_SRC, from TOOLS)
+source "$root/scripts/env.sh"
+uhd=$UHD_SRC
 drv=$uhd/host/lib/usrp/common/ad9361_driver
-[[ -f $drv/ad9361_device.cpp ]] || { echo "no UHD driver at $drv (set UHD_SRC)" >&2; exit 1; }
+[[ -f $drv/ad9361_device.cpp ]] || {
+    echo "no UHD driver at $drv: \`scripts/toolchain.sh uhd\` fetches UHD's sources to \$TOOLS/src/uhd" \
+         "(or set UHD_SRC to a UHD tree at scripts/env.sh's UHD_REV)" >&2
+    exit 1
+}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 flags=(-std=gnu++17 -O3 -ffp-contract=off -w -I"$here/stub" -I"$drv" -I"$uhd/host/include")
