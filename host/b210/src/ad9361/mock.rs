@@ -110,6 +110,7 @@ impl Bus for Mock {
 /// | 0x05E BBPLL | 0x80: locked |
 /// | 0x244, 0x284 charge pump calibrations | 0x80: done |
 /// | 0x247, 0x287 RF PLLs | 0x02: locked |
+/// | 0x0A7, 0x0A8 TX quadrature calibration status | 0x03: LO leakage and sideband converged |
 /// | 0x1EB, 0x1EC, 0x1E6 rx filter C and R | (0x1FB x 3 + 1) & 0x3F, 0x1FC & 0x7F, (0x1F8 & 7) or 1: they follow the bandwidth written, so both TIA branches occur |
 /// | any other | the last value written (0x0A3 starts at 0x4A: the TX quadrature NCO bits 7:6 = 1) |
 pub fn settled(reg: u16, regs: &[u8; 1024]) -> u8 {
@@ -128,6 +129,7 @@ pub fn settled(reg: u16, regs: &[u8; 1024]) -> u8 {
         0x016 => 0x00,
         0x05E | 0x244 | 0x284 => 0x80,
         0x247 | 0x287 => 0x02,
+        0x0A7 | 0x0A8 => 0x03,
         0x1EB => regs[0x1FB].wrapping_mul(3).wrapping_add(1) & 0x3F,
         0x1EC => regs[0x1FC] & 0x7F,
         0x1E6 => regs[0x1F8] & 0x07 | 0x01,

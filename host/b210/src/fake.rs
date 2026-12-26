@@ -139,6 +139,10 @@ mod ad {
     /// rx / tx synthesizer lock [1].
     pub const RX_LOCK: u16 = 0x247;
     pub const TX_LOCK: u16 = 0x287;
+    /// TX quadrature calibration status, TX1 / TX2: LO leakage [1] and
+    /// sideband [0] converged.
+    pub const TX1_QUAD: u16 = 0x0A7;
+    pub const TX2_QUAD: u16 = 0x0A8;
     /// The last register a tune writes, rx and tx (the VCO cal start).
     pub const RX_TUNED: u16 = 0x231;
     pub const TX_TUNED: u16 = 0x271;
@@ -526,6 +530,7 @@ impl Model {
             // a calibration's bit clears when it is done
             ad::CAL_CTRL => if stuck { written } else { 0 },
             ad::BBPLL | ad::RX_CP | ad::TX_CP => if stuck { 0 } else { 0x80 },
+            ad::TX1_QUAD | ad::TX2_QUAD => if stuck { 0 } else { 0x03 },
             ad::RX_LOCK | ad::TX_LOCK => {
                 if stuck || self.unlocked[(reg == ad::TX_LOCK) as usize] { 0 } else { 0x02 }
             }

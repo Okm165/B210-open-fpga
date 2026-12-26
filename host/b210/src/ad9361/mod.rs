@@ -151,6 +151,8 @@ pub enum Error {
     Range { what: &'static str, value: f64, min: f64, max: f64 },
     #[error("tx quadrature calibration tone at {tone} Hz beyond the rx filter ({bandwidth} Hz)")]
     CalTone { tone: f64, bandwidth: f64 },
+    #[error("tx quadrature calibration of TX port {port} did not converge at any of the 32 RX NCO phases: status 0x0A7 = {:#04x}, 0x0A8 = {:#04x} (bits 1:0 LO leakage, sideband converged)", status[0], status[1])]
+    TxQuadCal { port: char, status: [u8; 2] },
 }
 
 /// The AD9361's register bus, as the FPGA's control operations reach it
@@ -1399,10 +1401,14 @@ impl<B: Bus> Ad9361<B> {
     /// UHD _tx_quadrature_cal_routine(): the calibrated NCO frequency bits
     /// (0x0A3 bits 7:6) copied to the rx NCO (0x0A0) and back into 0x0A3,
     /// the two calibration tones checked against the rx filter, settings,
-    /// the calibration (UHD checks 101 times, 10 ms apart).
+    /// the calibration (UHD checks 101 times, 10 ms apart). Then, not in
+    /// UHD: whether it converged (`tx_quadrature_converged`), and if not
+    /// ADI's search over the RX NCO phase (module header, changes from UHD).
     fn tx_quadrature_routine(&mut self) -> Result<()> {
         let nco = self.bus.read([0x0A3])?[0] & 0xC0;
-        self.w(0x0A0, 0x15 | nco >> 1)?;
+        // 0x0A0: rx NCO frequency bits 6:5, phase offset bits 4:0
+        let phase_word = |phase: u8| phase | nco >> 1;
+        self.w(0x0A0, phase_word(TX_QUAD_PHASE))?;
         let reg0a3 = self.bus.read([0x0A3])?[0];
         self.w(0x0A3, reg0a3 & 0x3F | nco)?;
         // tone = rate x FIR factor x (NCO + 1) / 32 x 2; the rx filter
@@ -1423,8 +1429,75 @@ impl<B: Bus> Ad9361<B> {
             (0x0A4, 0xF0), // setting count
             (0x0AE, 0x00), // LPF gain index (split mode)
         ])?;
-        self.calibrate(CAL_TX_QUAD, uhd_limit(101, 10))
+        let limit = uhd_limit(101, 10);
+        self.calibrate(CAL_TX_QUAD, limit)?;
+        if converged(self.tx_quadrature_status()?) {
+            return Ok(());
+        }
+        // ADI ad9361_tx_quad_phase_search: every phase, then the middle of
+        // the longest run that converged (circular: 31 is next to 0)
+        let mut ok = [false; 32];
+        for (phase, ok) in (0..32u8).zip(&mut ok) {
+            self.w(0x0A0, phase_word(phase))?;
+            self.calibrate(CAL_TX_QUAD, limit)?;
+            *ok = converged(self.tx_quadrature_status()?);
+        }
+        let port = if self.inputsel & 0x40 != 0 { 'B' } else { 'A' };
+        let phase = middle_of_longest_run(&ok);
+        let status = match phase {
+            Some(phase) => {
+                self.w(0x0A0, phase_word(phase))?;
+                self.calibrate(CAL_TX_QUAD, limit)?;
+                self.tx_quadrature_status()?
+            }
+            None => self.tx_quadrature_status()?,
+        };
+        if converged(status) {
+            Ok(())
+        } else {
+            Err(Error::TxQuadCal { port, status })
+        }
     }
+
+    /// The TX quadrature calibration's outcome per tx channel: 0x0A7 (TX1),
+    /// 0x0A8 (TX2), bit 1 LO leakage converged, bit 0 sideband (quadrature)
+    /// converged (UG-671 via ADI's ad9361_regs.h REG_QUAD_CAL_STATUS_TX1/2,
+    /// TX1_LO_CONV, TX1_SSB_CONV). Both channels are on while it runs
+    /// (`with_chains_on`), so both are read, as ADI does with two.
+    fn tx_quadrature_status(&mut self) -> Result<[u8; 2]> {
+        self.bus.read([0x0A7, 0x0A8])
+    }
+}
+
+/// UHD's RX NCO phase offset for the TX quadrature calibration, ADI's too
+/// when ClkRF = ClkTF and the NCO word is 0 or 3 (ad9361_tx_quad_calib);
+/// the search covers the other cases.
+const TX_QUAD_PHASE: u8 = 0x15;
+
+/// Both tx channels' LO leakage and sideband calibrations converged.
+fn converged(status: [u8; 2]) -> bool {
+    status.iter().all(|s| s & 0x03 == 0x03)
+}
+
+/// The middle of the longest circular run of `true` (ADI ad9361_find_opt
+/// over the phases written twice, start + length / 2, mod 32); None if
+/// there is none.
+fn middle_of_longest_run(ok: &[bool; 32]) -> Option<u8> {
+    let (mut best, mut start, mut len) = ((0, 0), 0, 0);
+    for i in 0..64 {
+        if ok[i % 32] {
+            if len == 0 {
+                start = i;
+            }
+            len += 1;
+            if len > best.1 {
+                best = (start, len);
+            }
+        } else {
+            len = 0;
+        }
+    }
+    (best.1 > 0).then_some(((best.0 + best.1 / 2) % 32) as u8)
 }
 
 /// The filter stages (rx 0x003, tx 0x002, without the chain bits) and the
@@ -1773,6 +1846,60 @@ mod tests {
         }
     }
 
+    /// A chip whose TX quadrature calibration converges (0x0A7, 0x0A8 bits
+    /// 1:0 = LO leakage, sideband) only at the RX NCO phases (0x0A0 bits
+    /// 4:0) in `good`.
+    fn converging_at(good: &'static [u8]) -> Mock {
+        Mock::new(move |reg, regs| match reg {
+            0x0A7 | 0x0A8 => if good.contains(&(regs[0x0A0] & 0x1F)) { 0x03 } else { 0x02 },
+            _ => mock::settled(reg, regs),
+        })
+    }
+
+    /// The RX NCO phase of each TX quadrature calibration started, in order.
+    fn tx_quad_phases(log: &[Access]) -> Vec<u8> {
+        let mut phase = None;
+        let mut out = Vec::new();
+        for a in log {
+            match *a {
+                Access::Write { reg: 0x0A0, value } => phase = Some(value & 0x1F),
+                Access::Write { reg: CAL_CTRL, value: CAL_TX_QUAD } => out.push(phase.expect("0x0A0 before the calibration")),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Finding 3 (theory-ad9361 P10, C6): the TX quadrature calibration's
+    /// done bit says it finished, not that it converged; 0x0A7 / 0x0A8 bits
+    /// 1:0 do (UG-671 via ADI's ad9361_regs.h: Tx1/Tx2 LO Conv, SSB Conv).
+    /// ADI's ad9361_tx_quad_calib reads them and, on a failure, calibrates
+    /// at each of the 32 RX NCO phases and keeps the middle of the longest
+    /// converging run (ad9361_tx_quad_phase_search).
+    #[test]
+    fn tx_quadrature_convergence_is_read_and_searched_for() {
+        // converging at UHD's phase 0x15: one calibration per port
+        let mut m = Mock::settled();
+        Ad9361::init(&mut m).unwrap();
+        assert_eq!(tx_quad_phases(&m.log), [0x15, 0x15]);
+        let status_reads = m.log.iter().filter(|a| matches!(a, Access::Read { reg: 0x0A7 | 0x0A8, value: 0x03 })).count();
+        assert_eq!(status_reads, 4, "both channels' status, after each port's calibration");
+        // converging at phases 8 ..= 12 only: UHD's, the 32, then the middle
+        let mut m = converging_at(&[8, 9, 10, 11, 12]);
+        Ad9361::init(&mut m).unwrap();
+        let search: Vec<u8> = std::iter::once(0x15).chain(0..32).chain([10]).collect();
+        assert_eq!(tx_quad_phases(&m.log), [search.clone(), search].concat());
+        assert_eq!(m.regs[0x0A0] & 0x1F, 10);
+        // the run may wrap from 31 to 0
+        let mut m = converging_at(&[29, 30, 31, 0, 1]);
+        Ad9361::init(&mut m).unwrap();
+        assert_eq!(m.regs[0x0A0] & 0x1F, 31);
+        // never converging: an error, not a calibration claimed
+        let mut m = converging_at(&[]);
+        let e = Ad9361::init(&mut m).err().expect("a calibration that never converged passed");
+        assert!(matches!(e, Error::TxQuadCal { port: 'A', status: [0x02, 0x02] }), "{e:?}");
+    }
+
     #[test]
     fn range_errors() {
         let mut d = Ad9361::init(Mock::settled()).unwrap();
@@ -1824,9 +1951,10 @@ mod tests {
         Ad9361::init(&mut m).unwrap();
         let reads = m.log.iter().filter(|a| matches!(a, Access::Read { .. })).count();
         let polls = m.log.iter().filter(|a| matches!(a, Access::Poll { .. })).count();
-        // reads that decide: id, 2 x 3 filter values, 4 x 0x0A3, ENSM state
-        assert_eq!(m.round_trips, 1 + 2 + 4 + 1 + 1);
-        assert_eq!(reads, (1 + 6 + 4 + 1) + polls);
+        // reads that decide: id, 2 x 3 filter values, 4 x 0x0A3, ENSM state,
+        // 2 x the TX quadrature status (both channels)
+        assert_eq!(m.round_trips, 1 + 2 + 4 + 1 + 2 + 1);
+        assert_eq!(reads, (1 + 6 + 4 + 1 + 4) + polls);
     }
 
     /// H1: a request whose lock was never confirmed is not remembered. A

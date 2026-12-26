@@ -192,14 +192,19 @@ struct Ctx {
     cmd: String,
     uhd: [Option<u8>; 1024],
     ours: [Option<u8>; 1024],
+    /// Our last two lines.
+    last: Vec<Line>,
 }
 
 impl Ctx {
     fn new() -> Ctx {
-        Ctx { cmd: String::new(), uhd: [None; 1024], ours: [None; 1024] }
+        Ctx { cmd: String::new(), uhd: [None; 1024], ours: [None; 1024], last: Vec::new() }
     }
 
     fn see(&mut self, uhd: &[Line], ours: &[Line]) {
+        self.last.extend_from_slice(ours);
+        let n = self.last.len().saturating_sub(2);
+        self.last.drain(..n);
         for (lines, theirs) in [(uhd, false), (ours, true)] {
             for l in lines {
                 match l {
@@ -293,6 +298,18 @@ const EXCEPTIONS: &[Exception] = &[
             // back to UHD's values, where ours differs
             let back: Vec<Line> = [0x002, 0x003].into_iter().filter(|&r| c.differs(r)).map(|r| c.w(r, 0)).collect::<Option<_>>()?;
             (!back.is_empty() && o.starts_with(&back)).then_some((0, back.len()))
+        },
+    },
+    Exception {
+        name: "tx_quadrature_status",
+        accesses: "after each TX quadrature calibration (W 016 10, R 016 00): R 0a7, R 0a8 (both 03 under `settled`)",
+        reason: "the done bit says the calibration finished, not that it converged: 0x0A7 / 0x0A8 bits 1:0 do \
+                 (UG-671 via ADI's ad9361_regs.h Tx1/Tx2 LO Conv, SSB Conv), and ADI's ad9361_tx_quad_calib reads them, \
+                 searching the 32 RX NCO phases on a failure. UHD never reads them. The search itself never runs under \
+                 `settled` (converged at once). Test: ad9361 tx_quadrature_convergence_is_read_and_searched_for.",
+        matches: |c, _, o| {
+            let done = [Line::W(0x016, 0x10), Line::R(0x016, 0x00)];
+            (c.last == done && o.starts_with(&[Line::R(0x0A7, 0x03), Line::R(0x0A8, 0x03)])).then_some((0, 2))
         },
     },
 ];
