@@ -35,3 +35,15 @@ fn usage_runs_the_suite_on_fresh_binaries() {
     assert!(body.contains("cargo build") && body.contains("--release") && body.contains("scripts/usage.sh"), "{body}");
     assert!(doc.contains("--tx"), "{doc}");
 }
+
+/// F14: without systemd-logind (no seat), access goes by a group; the
+/// README said to edit the rule in the justfile. It is a parameter:
+/// `just udev GROUP`.
+#[test]
+fn udev_takes_a_group_instead_of_an_edit() {
+    let text = justfile();
+    let line = text.lines().find(|l| l.starts_with("udev")).expect("a udev recipe");
+    assert!(line.contains("group="), "{line}");
+    let (doc, body) = recipe(&text, "udev").unwrap();
+    assert!(body.contains("{{ group }}") && body.contains("uaccess") && doc.contains("just udev GROUP"), "{doc}\n{body}");
+}

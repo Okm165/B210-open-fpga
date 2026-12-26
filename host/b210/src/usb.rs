@@ -183,10 +183,15 @@ pub enum Error {
     FirmwareTimeout(Duration),
     #[error("USB: {0}")]
     Usb(#[from] nusb::Error),
-    /// Claiming the board's interface failed, for another reason than
-    /// another program holding it.
+    /// Opening the board or claiming its interface failed, for another
+    /// reason than another program holding it or a missing permission.
     #[error("USB: {0}")]
-    Claim(String),
+    Device(String),
+    /// The board's device node may not be opened by this user: no udev
+    /// rule grants it.
+    #[error("no access to the board ({node}: permission denied): `just udev` installs the udev rule that grants \
+             it, once (`just udev GROUP` for a group's members where no login seat grants it); then try again")]
+    NoAccess { node: String },
     /// Another program holds the board's interface (EBUSY): the processes
     /// found holding its device node open, pid and command line.
     #[error("the board is in use by another program{}: wait for it to end, or stop it{}", holders_text(.holders, .node),
@@ -398,11 +403,11 @@ fn open_here(depth_ms: f64) -> Result<Link<Nusb>> {
     if !firmware_running(&info) {
         return Err(Error::Bootloader);
     }
-    let device = info.open().wait()?;
+    let device = open_device(&info)?;
     check_usbfs(plan)?;
-    let node = PathBuf::from(format!("/dev/bus/usb/{:03}/{:03}", info.busnum(), info.device_address()));
+    let node = node(&info);
     let ep = |n: u8| device.detach_and_claim_interface(n).wait()
-        .map_err(|e| claim_failed(e.kind(), e.to_string(), &node, Path::new("/proc")));
+        .map_err(|e| device_failed(e.kind(), e.to_string(), &node, Path::new("/proc")));
     let (i1, i2, i3, i4) = (ep(1)?, ep(2)?, ep(3)?, ep(4)?);
     let cmd = i3.endpoint::<Bulk, Out>(0x04)?;
     // every buffer is mapped the same way: one tells whether all are
@@ -418,15 +423,28 @@ fn open_here(depth_ms: f64) -> Result<Link<Nusb>> {
     })
 }
 
-/// A failed claim of the board's interface, the one place every claim's
-/// error goes through: EBUSY is another program holding the board, named
-/// from the processes under `proc_root` (/proc) that hold its device
-/// `node` open; any other failure keeps nusb's text.
-pub fn claim_failed(kind: nusb::ErrorKind, text: String, node: &Path, proc_root: &Path) -> Error {
-    if kind != nusb::ErrorKind::Busy {
-        return Error::Claim(text);
+/// A failed open of the board or claim of its interface, the one place
+/// every such error goes through: EBUSY is another program holding the
+/// board, named from the processes under `proc_root` (/proc) that hold its
+/// device `node` open; EACCES is no udev rule (`just udev`); any other
+/// failure keeps nusb's text.
+pub fn device_failed(kind: nusb::ErrorKind, text: String, node: &Path, proc_root: &Path) -> Error {
+    let node_text = node.display().to_string();
+    match kind {
+        nusb::ErrorKind::Busy => Error::Busy { holders: holders(node, proc_root), node: node_text },
+        nusb::ErrorKind::PermissionDenied => Error::NoAccess { node: node_text },
+        _ => Error::Device(text),
     }
-    Error::Busy { node: node.display().to_string(), holders: holders(node, proc_root) }
+}
+
+/// The device node of a listed device: /dev/bus/usb/BBB/DDD.
+fn node(info: &nusb::DeviceInfo) -> PathBuf {
+    PathBuf::from(format!("/dev/bus/usb/{:03}/{:03}", info.busnum(), info.device_address()))
+}
+
+/// Open a listed device, its failure through `device_failed`.
+fn open_device(info: &nusb::DeviceInfo) -> Result<nusb::Device> {
+    info.open().wait().map_err(|e| device_failed(e.kind(), e.to_string(), &node(info), Path::new("/proc")))
 }
 
 /// The processes (pid, command line) with a file descriptor on `node`,
@@ -1088,7 +1106,7 @@ fn boot_write(device: &nusb::Device, addr: u32, data: &[u8]) -> Result<()> {
 /// jump is sent; the firmware is not up yet (see [`wait_firmware`]).
 pub fn download_firmware(image: &FirmwareImage) -> Result<()> {
     let info = nusb::list_devices().wait()?.find(in_bootloader).ok_or(Error::NoBootloader)?;
-    let device = info.open().wait()?;
+    let device = open_device(&info)?;
     for (addr, data) in &image.chunks {
         boot_write(&device, *addr, data)?;
     }
@@ -1128,6 +1146,18 @@ pub fn load_firmware(hex: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// F14: without the udev rule, opening the board failed with nusb's
+    /// text behind "USB: ", no pointer to the remedy. A permission error,
+    /// on the open or the claim, names the device node and `just udev`.
+    #[test]
+    fn no_access_names_just_udev() {
+        let node = Path::new("/dev/bus/usb/002/005");
+        let e = device_failed(nusb::ErrorKind::PermissionDenied, "permission denied (os error 13)".into(), node,
+                             Path::new("/proc")).to_string();
+        assert!(e.contains("no access to the board") && e.contains("/dev/bus/usb/002/005") && e.contains("just udev"),
+                "{e}");
+    }
+
     /// U39: with another program holding the board every command failed
     /// with "USB: interface is busy (errno 16)". The error says another
     /// program uses the board, which (pid and command line, from the
@@ -1145,14 +1175,14 @@ mod tests {
             std::fs::write(proc_root.join(pid.to_string()).join("cmdline"), cmdline).unwrap();
             std::os::unix::fs::symlink(if holds { node.clone() } else { root.join("elsewhere") }, fd.join("5")).unwrap();
         }
-        let e = claim_failed(nusb::ErrorKind::Busy, "interface is busy (errno 16)".into(), &node, &proc_root).to_string();
+        let e = device_failed(nusb::ErrorKind::Busy, "interface is busy (errno 16)".into(), &node, &proc_root).to_string();
         assert!(e.contains("another program") && e.contains("pid 4242") && e.contains("b210 capture --seconds 10"), "{e}");
         assert!(!e.contains("pid 77") && e.contains("wait") && e.contains("kill 4242"), "{e}");
         // none found (another user's process cannot be read): said so
-        let e = claim_failed(nusb::ErrorKind::Busy, "busy".into(), &root.join("dev/bus/usb/002/006"), &proc_root).to_string();
+        let e = device_failed(nusb::ErrorKind::Busy, "busy".into(), &root.join("dev/bus/usb/002/006"), &proc_root).to_string();
         assert!(e.contains("another program") && e.contains("not found"), "{e}");
         // another failure keeps its own text
-        let e = claim_failed(nusb::ErrorKind::Other, "something else".into(), &node, &proc_root).to_string();
+        let e = device_failed(nusb::ErrorKind::Other, "something else".into(), &node, &proc_root).to_string();
         assert_eq!(e, "USB: something else");
         std::fs::remove_dir_all(&root).unwrap();
     }

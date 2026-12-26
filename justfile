@@ -16,14 +16,15 @@ env:
 setup:
     scripts/toolchain.sh
 
-# Give the user at the seat USB access to the board (once; writes a udev rule with sudo)
-udev:
+# USB access to the board, once (a udev rule, with sudo): `just udev` for the user at the seat; `just udev GROUP` for GROUP's members where no login seat grants it
+udev group="":
     # 2500:0020 the board running its FX3 firmware; 04b4:00f3 the FX3's ROM
     # bootloader after power-up, which `b210 load` downloads the firmware to.
-    # uaccess: systemd-logind grants the logged-in user access, nobody else.
-    printf '%s\n' \
-      'SUBSYSTEMS=="usb", ATTRS{idVendor}=="2500", ATTRS{idProduct}=="0020", TAG+="uaccess"' \
-      'SUBSYSTEMS=="usb", ATTRS{idVendor}=="04b4", ATTRS{idProduct}=="00f3", TAG+="uaccess"' \
+    # uaccess: systemd-logind grants the logged-in user access, nobody else;
+    # a group: its members, read and write (mode 0660).
+    access='TAG+="uaccess"'; [ -z '{{ group }}' ] || access='GROUP="{{ group }}", MODE="0660"'; \
+    printf 'SUBSYSTEMS=="usb", ATTRS{idVendor}=="%s", ATTRS{idProduct}=="%s", %s\n' \
+      2500 0020 "$access" 04b4 00f3 "$access" \
       | sudo tee /etc/udev/rules.d/10-b210.rules > /dev/null
     sudo udevadm control --reload-rules && sudo udevadm trigger
 
