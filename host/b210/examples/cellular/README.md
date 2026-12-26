@@ -126,6 +126,7 @@ UMTS's, 8 s four GSM cycles, 1 s every beam's MIB.
 | UMTS | P-SCH, S-SCH, CPICH: scrambling code | BCH: MIB and SIBs | P-CCPCH, the whole carrier |
 | LTE | PSS, SSS: cell id; PBCH: MIB (width, frame number) | SIB1: network, tracking area, cell id; SIB2 ..: access, neighbours | MIB: the centre 1.08 MHz; SIBs: the whole carrier, SI-RNTI FFFF |
 | NR | SSB: PSS, SSS, PBCH: MIB | SIB1 | SSB: 240 subcarriers on the sync raster |
+| NB-IoT | NPSS (one for every cell): timing; NSSS: cell id; NPBCH: MIB-NB (mode, SIB1-NB's schedule) | SIB1-NB: network, tracking area, cell id; SIB2-NB, SIB3-NB: access, reselection | one 180 kHz block: in a GSM channel (stand-alone, its own timing), just past an LTE carrier's edge (guard band) or inside it |
 
 One band capture holds every carrier in the window. A decoder cuts its
 carrier out (mix to DC, low-pass, resample to the standard's rate), so the
@@ -188,6 +189,14 @@ sight (18 windows over six bands, each captured three times):
 - **An LTE MIB says whether LTE-M is served:** `schedulingInfoSIB1-BR-r13`
   non-zero schedules a SIB1 for LTE-M devices (36.213 Tables 7.1.6-1,
   7.1.7.2.7-1). Here only the 800 and 900 MHz cells did.
+- **NB-IoT sits at the edges.** One 180 kHz block, stand-alone in a GSM
+  channel or in an LTE carrier's guard band, megahertz from that carrier's
+  centre: search its NPSS at every 100 kHz raster point of the window, not
+  near LTE centres only. A guard-band block keeps the LTE grid, so its
+  centre is the LTE carrier's plus (j + 1/2) x 15 kHz. Everything up to
+  SIB3-NB uses LTE's PBCH convolutional code, no turbo code; on stand-alone
+  and guard-band carriers data starts at symbol 0 (in-band: 3). Trust the
+  NSSS id once the NPBCH's CRC, scrambled by it, passes.
 - **An NR MIB says whether there is more.** A cell that only serves as an
   LTE cell's second carrier says so (k_SSB 31: no SIB1 to look for); one
   that points at a CORESET 0 sends SIB1 there, even when it bars phones
