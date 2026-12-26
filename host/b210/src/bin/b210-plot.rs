@@ -233,7 +233,7 @@ fn main() -> Result<()> {
         println!();
         let r = quality::analyze_file_range(&cli.file, rate, n, i0, i1 - i0)?
             .context("too short to analyse")?;
-        return report_of(&r, origin);
+        return report_of(&r, origin, (lo, hi));
     }
     // every other view needs its interval; read only that, not the channel
     let x = capture::read_range(&cli.file, i0, i1 - i0).with_context(|| cli.file.display().to_string())?;
@@ -243,7 +243,7 @@ fn main() -> Result<()> {
     for v in &a.views {
         println!();
         match v {
-            View::Report => report(&x, rate, n, origin)?,
+            View::Report => report(&x, rate, n, origin, (lo, hi))?,
             View::Spectrum => spectrum(&x, rate, n, &g)?,
             View::Waterfall => waterfall(&x, rate, n, &g),
             View::Time => time(shown, rate, &g, note.as_deref()),
@@ -281,9 +281,9 @@ fn mhz(f: f64) -> String { format!("{:+.4} MHz", f / 1e6) }
 
 // -- report --------------------------------------------------------------------------------
 
-fn report(x: &[i16], rate: f64, n: usize, origin: quality::Origin) -> Result<()> {
+fn report(x: &[i16], rate: f64, n: usize, origin: quality::Origin, band: (f64, f64)) -> Result<()> {
     let r = quality::analyze(x, rate, n).context("too short to analyse")?;
-    report_of(&r, origin)
+    report_of(&r, origin, band)
 }
 
 /// The clipped fraction as a percentage that never rounds a real value to
@@ -294,11 +294,25 @@ fn clipped_pct(fraction: f64) -> String {
     if pct > 0.0 && pct < 1e-4 * 0.999 { format!("{pct:.1e}%") } else { format!("{pct:.4}%") }
 }
 
+/// The report's first line: the band its numbers cover, the whole band
+/// the rate gives (the level is the time domain's, of every frequency), and
+/// when --lo/--hi narrow the spectrum and waterfall views, that they do not
+/// narrow this.
+fn report_header(r: &quality::Report, (lo, hi): (f64, f64)) -> String {
+    let half = r.rate / 2.0;
+    let narrowed = lo > -half + 1.0 || hi < half - 1.0;
+    format!("REPORT  ({} sample times, {}-point spectrum) of the whole band {:+.3} .. {:+.3} MHz{}",
+            r.frames, r.fft, -half / 1e6, half / 1e6,
+            if narrowed { format!("; --lo/--hi ({:+.3} .. {:+.3} MHz) narrow the spectrum and waterfall views, \
+                                   not this report", lo / 1e6, hi / 1e6) } else { String::new() })
+}
+
 /// Print a `Report`; the report view and the streamed file path share it.
-fn report_of(r: &quality::Report, origin: quality::Origin) -> Result<()> {
+/// `band`: --lo/--hi, which the spectrum and waterfall views draw.
+fn report_of(r: &quality::Report, origin: quality::Origin, band: (f64, f64)) -> Result<()> {
     let l = &r.level;
     let b = &r.balance;
-    println!("REPORT  ({} sample times, {}-point spectrum)", r.frames, r.fft);
+    println!("{}", report_header(r, band));
     if r.floor == quality::Floor::AllZero {
         println!("  {}", quality::ALL_ZERO);
         return Ok(());
@@ -848,6 +862,22 @@ mod tests {
         assert!(cycles >= 4.0 && cycles <= dot_cols as f64 / 4.0, "{cycles:.1}");
         // nothing but zeros: no content, the old default
         assert_eq!(content_hz(&vec![0; 1 << 14], rate), None);
+    }
+
+    /// U42: with --lo/--hi the report listed spurs at +0.77 and +2.23 MHz
+    /// outside a 4.05 .. 4.15 MHz window and did not say its numbers cover
+    /// the whole band. Its header says which band they cover, and that
+    /// --lo/--hi narrow the other views only.
+    #[test]
+    fn the_report_says_which_band_its_numbers_cover() {
+        let t = dsp::TestTone::new(1e6, 30.72e6, -6.0);
+        let x: Vec<i16> = (0..1u64 << 15).flat_map(|i| [t.value(i, 0), t.value(i, 1)]).collect();
+        let r = quality::analyze(&x, 30.72e6, 4096).unwrap();
+        let whole = report_header(&r, (-15.36e6, 15.36e6));
+        assert!(whole.contains("-15.360 .. +15.360 MHz"), "{whole}");
+        assert!(!whole.contains("--lo"), "{whole}");
+        let window = report_header(&r, (4.05e6, 4.15e6));
+        assert!(window.contains("-15.360 .. +15.360 MHz") && window.contains("--lo/--hi"), "{window}");
     }
 
     #[test]
