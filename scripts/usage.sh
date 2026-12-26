@@ -48,7 +48,7 @@ step() {
 for b in b210 b210-radio b210-live b210-plot; do
     [ -x "$BIN/$b" ] || { echo "usage.sh: $BIN/$b missing (cargo build --release in host/)"; exit 64; }
 done
-b210 state 2>/dev/null | grep -qx 4 || { echo "usage.sh: the board is not running an image (just load)"; exit 64; }
+b210 state 2>/dev/null | grep -q '^4:' || { echo "usage.sh: the board is not running an image (just load)"; exit 64; }
 
 # the bus and the FPGA, on one channel then two
 step apply-b20            'every poll succeeded'           b210-radio apply "$EX/cellular/b20.toml"
