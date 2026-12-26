@@ -128,7 +128,10 @@ impl View {
         (self.center - self.lo()).abs() + self.span / 2.0 <= band / 2.0 + 1.0
     }
 
-    /// Centre the view on `hz`; the LO moves only if it must.
+    /// Centre the view on `hz`; the LO moves only if it must, and then
+    /// never onto the view's centre: the chip's DC removal takes out what
+    /// lies on the LO, and the centre is what is looked at (`p` puts the
+    /// strongest signal there).
     fn to(&mut self, hz: f64) {
         self.center = hz.round().clamp(MIN_LO, MAX_LO);
         let rate = self.cfg.rate_hz;
@@ -136,8 +139,11 @@ impl View {
         let band = if self.span <= filter { filter } else { rate };
         if !self.within(band) {
             // a quarter of the room left: off the view's centre, inside the
-            // band, and with room to move on either way
-            let aside = (band - self.span) / 4.0;
+            // band, and with room to move on either way; at least an eighth
+            // of the view, so a view as wide as the band (no room) does not
+            // put the LO on its centre (it then reaches past the band's edge
+            // by as much)
+            let aside = ((band - self.span) / 4.0).max(self.span / 8.0);
             let lo = (self.center - aside).clamp(MIN_LO, MAX_LO);
             if let Some(rx) = &mut self.cfg.rx { rx.lo_hz = lo.round(); }
         }
@@ -904,7 +910,10 @@ mod tests {
                    [Key::Gain(1.0), Key::Tune(-1.0), Key::Zoom(0.5), Key::Zoom(2.0), Key::Channel, Key::Quit]);
         assert_eq!(keys(b"\x1b["), [], "a cut sequence is no key");
         let v = view(TWO);
-        assert_eq!(v.key(Key::Tune(1.0)).unwrap().lo(), 148.072e6);
+        // the whole band in view: a step retunes, the LO an eighth of the view
+        // off the new centre 148.072 MHz (U22: not on it)
+        let step = v.key(Key::Tune(1.0)).unwrap();
+        assert_eq!((step.center, step.lo()), (148.072e6, 148.072e6 - 30.72e6 / 8.0));
         assert_eq!(v.key(Key::Gain(-1.0)).unwrap().gain().unwrap().gain_db, 34.0);
         assert!(v.key(Key::Zoom(2.0)).is_none(), "the rate is the widest span");
         let mut ch1 = v.key(Key::Channel).unwrap();
@@ -971,6 +980,28 @@ mod tests {
         for (key, times, want) in [(1, 9, 1 << 19), (-1, 1, 1 << 18), (-1, 20, 1 << 10), (1, 1, 1 << 11)] {
             for _ in 0..times { if let Some(n) = v.key(Key::Fft(key)) { v = n } v.set_fft(None, 100); }
             assert_eq!(v.fft, want);
+        }
+    }
+
+    /// U22: `p` on the whole band put the LO on the strongest signal
+    /// (iss-2m: lo_hz 150000915), where the chip's DC removal takes it out:
+    /// a view as wide as the band left no room, so the LO went to the
+    /// view's centre. Wherever the LO must move, it stays off the centre by
+    /// at least an eighth of the view, and the view is centred as asked.
+    #[test]
+    fn the_lo_never_lands_on_the_centre_of_the_view() {
+        let v = view(TWO);
+        let filter = v.cfg.rx.as_ref().unwrap().bandwidth_hz;
+        for span in [v.cfg.rate_hz, filter, filter / 2.0, 2e6] {
+            let mut w = v.clone();
+            w.span = span;
+            let peak = v.lo() + span / 2.0 + 915.0; // past the band's edge for the widest
+            w.to(peak);
+            assert_eq!(w.center, peak.round(), "span {span}");
+            assert!((w.lo() - w.center).abs() >= span / 8.0 - 1.0, "span {span}: LO {} for a view at {}", w.lo(), w.center);
+            // drawn whole, though part of the widest lies past the band
+            let p = picture(&w, columns(100));
+            assert!(!p.draw(&w, &Shared::default(), (106, 30), false, true).is_empty());
         }
     }
 
