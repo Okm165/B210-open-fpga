@@ -209,8 +209,8 @@ pub enum Error {
     /// An image of another version can ignore registers this host writes
     /// (an address it does not decode ignores writes and reads 0), so it
     /// is not used at all.
-    #[error("the FPGA image speaks protocol {image} (build {build}, commit {commit:08x}); this host speaks \
-             protocol {host}: load an image built from the same source as this host (`b210 load IMAGE`)")]
+    #[error("the FPGA image speaks protocol {image}, this host speaks {host}: load the matching image with \
+             `b210 load IMAGE` (image build {build}, commit {commit:08x})")]
     Protocol { image: u16, build: u16, commit: u32, host: u16 },
     #[error("command {sequence} returned {got} results for {want} operations")]
     ReplyCount { sequence: u16, got: usize, want: usize },

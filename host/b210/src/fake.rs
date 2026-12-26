@@ -208,7 +208,7 @@ impl Default for Faults {
             ignore_start: false,
             refuse_start: false,
             id: map::ID_VALUE,
-            version: 1 << 16 | 9,
+            version: (crate::regs::PROTOCOL_VERSION as u32) << 16 | 9,
             stuck: Vec::new(),
             ring: usize::MAX,
             first_packet_late: false,

@@ -53,9 +53,11 @@ pub const RX_SOURCE: u16 = 0x0F0;
 /// `id`: "B210".
 pub const ID_VALUE: u32 = 0x4232_3130;
 
-/// The protocol version this host speaks: `version` [31:16]
-/// (PROTOCOL.md 6, regs.v PROTOCOL_VERSION).
-pub const PROTOCOL: u16 = 1;
+/// The protocol version this host speaks, and the only one `Board::open`
+/// accepts: register `VERSION` (0x001) [31:16] (PROTOCOL.md 6, protocol.vh
+/// `PROTOCOL_VERSION`). 2: rx_ctrl bit 2 (a refused start) and its
+/// refusal rules. Not the packet header's version (`proto::HEADER_VERSION`).
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// rx_ctrl bits.
 pub mod rx {

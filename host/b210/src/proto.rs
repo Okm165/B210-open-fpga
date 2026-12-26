@@ -28,7 +28,11 @@ pub const HEADER: usize = 16;
 pub const PAYLOAD: usize = DATA_BUFFER - HEADER;
 /// Operations per command packet: (1024 - 16) / 8.
 pub const MAX_OPS: usize = (CONTROL_BUFFER - HEADER) / 8;
-pub const VERSION: u8 = 1;
+/// The packet header's version: word 0 [31:28] of every packet, the packet
+/// layout (PROTOCOL.md 2, protocol.vh `VERSION`). Not the protocol version
+/// an image reports in register 0x001, which covers registers and rules
+/// too: that is `regs::PROTOCOL_VERSION`.
+pub const HEADER_VERSION: u8 = 1;
 /// The bus's data ceiling, bytes/s (section 3: 32 bits x 100 MHz): the
 /// stream rate x bytes per sample time, rx and tx summed, must stay below it.
 pub const BUS_BYTES_PER_SEC: f64 = 4.0 * 100e6;
@@ -307,8 +311,8 @@ pub enum Error {
     /// Fewer than `HEADER` bytes: how many.
     #[error("{0} bytes, shorter than the {HEADER}-byte header")]
     Short(usize),
-    /// Word 0 [31:28] is not `VERSION`.
-    #[error("header version {0} (word 0 bits 31:28), expected {VERSION}")]
+    /// Word 0 [31:28] is not `HEADER_VERSION`.
+    #[error("header version {0} (word 0 bits 31:28), expected {HEADER_VERSION}")]
     Version(u8),
     /// Word 0 [19:16] is no type code.
     #[error("header type {0} (word 0 bits 19:16), expected 0 rx, 1 tx, 2 command, 3 result or 4 event")]
@@ -359,7 +363,7 @@ impl Header {
             | field::KIND.put(self.kind as u32)
             | field::FORMAT.put(self.format.map_or(0, |f| f as u32))
             | field::CHANNELS.put(self.channels.0 as u32)
-            | field::VERSION.put(VERSION as u32);
+            | field::VERSION.put(HEADER_VERSION as u32);
         let w1 = field::SEQUENCE.put(self.sequence as u32) | field::FLAGS.put(self.flags.0 as u32);
         let mut b = [0; HEADER];
         b[0..4].copy_from_slice(&w0.to_le_bytes());
@@ -378,7 +382,7 @@ impl Header {
         let word = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
         let (w0, w1) = (word(0), word(1));
         let version = field::VERSION.get(w0) as u8;
-        if version != VERSION {
+        if version != HEADER_VERSION {
             return Err(Error::Version(version));
         }
         let code = field::KIND.get(w0) as u8;

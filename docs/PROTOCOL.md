@@ -1,4 +1,4 @@
-# Protocol v1 (FPGA <-> Rust driver)
+# Protocol v2 (FPGA <-> Rust driver)
 
 The one definition both sides implement, as built in `fpga/rtl/` (the RTL
 is the truth; this file states it). All words are 32-bit little-endian, as
@@ -245,7 +245,7 @@ returns every writable register to the value given.
 | Address | Name | Access | Content |
 | --- | --- | --- | --- |
 | 0x000 | id | r | 0x42323130 ("B210") |
-| 0x001 | version | r | protocol version [31:16] (1), build number [15:0] |
+| 0x001 | version | r | protocol version [31:16] (2), build number [15:0] |
 | 0x002 | build | r | first 32 bits of the source commit |
 | 0x003 | scratch | rw | free, for bus tests |
 | 0x004 | status | r | clocks locked [0]; sample clock running [1] (the AD9361's DATA_CLK toggled within the last 10.24 us); input delays calibrated [2] (IDELAYCTRL ready); sample path out of reset [3]: streams and bursts can run (DATA_CLK has run for 10.2 us with RESETB high and the delays calibrated; a stream ended by losing the clock has closed) |

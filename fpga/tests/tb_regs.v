@@ -92,7 +92,7 @@ module tb_regs;
   function [31:0] expect(input [15:0] a, input [63:0] t, input [31:0] hi);
     case (a)
       16'h000: expect = 32'h4232_3130;
-      16'h001: expect = 32'h0001_1234;
+      16'h001: expect = 32'h0002_1234;            // protocol version 2 (protocol.vh)
       16'h002: expect = 32'hC0FFEE01;
       16'h004: expect = {28'd0, st_p, 1'b1};
       16'h005: expect = sample_ksps;

@@ -113,7 +113,7 @@ module regs #(
   // rx sample source
   output reg  [1:0]   rx_source = 0
 );
-  localparam [15:0] PROTOCOL_VERSION = 1;
+  `include "protocol.vh"                 // PROTOCOL_VERSION (0x001)
   reg [31:0] scratch = 0, time_hi = 0;
   reg [63:0] time_set_w = 0;             // 0x012 / 0x013, the host's copy
   // the set handshake: idle (time_req == time_ack) and a sample path to set

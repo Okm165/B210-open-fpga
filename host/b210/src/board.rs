@@ -99,7 +99,7 @@ impl<T: Transport> Board<T> {
 
     /// Read id, version and build in one command and refuse an image that
     /// is not this project's ([`usb::Error::NotOurImage`]) or speaks a
-    /// protocol other than [`regs::PROTOCOL`] ([`usb::Error::Protocol`]).
+    /// protocol other than [`regs::PROTOCOL_VERSION`] ([`usb::Error::Protocol`]).
     /// An FPGA that does not answer is [`usb::Error::NoImage`].
     fn identify(&mut self) -> usb::Result<Image> {
         let r = match self.ctrl.read_all(&[regs::ID, regs::VERSION, regs::BUILD]) {
@@ -111,8 +111,8 @@ impl<T: Transport> Board<T> {
             return Err(usb::Error::NotOurImage(r[0]));
         }
         let image = Image { protocol: (r[1] >> 16) as u16, build: r[1] as u16, commit: r[2] };
-        if image.protocol != regs::PROTOCOL {
-            return Err(usb::Error::Protocol { image: image.protocol, build: image.build, commit: image.commit, host: regs::PROTOCOL });
+        if image.protocol != regs::PROTOCOL_VERSION {
+            return Err(usb::Error::Protocol { image: image.protocol, build: image.build, commit: image.commit, host: regs::PROTOCOL_VERSION });
         }
         self.image = Some(image);
         Ok(image)
@@ -836,12 +836,14 @@ mod tests {
         let (link, h) = fake::link(Faults::default(), DEPTH);
         let b = Board::new(link).unwrap();
         let i = b.image().expect("identified");
-        assert_eq!((i.protocol, i.build, i.commit), (1, 9, 0x744_100E));
+        assert_eq!((i.protocol, i.build, i.commit), (2, 9, 0x744_100E));
         assert!(m(&h).writes.is_empty(), "identifying writes nothing");
         for (id, version, want) in [
-            (regs::ID_VALUE, 2 << 16 | 3, "speaks protocol 2 (build 3, commit 0744100e); this host speaks protocol 1"),
-            (regs::ID_VALUE, 0, "speaks protocol 0 (build 0, commit 0744100e); this host speaks protocol 1"),
-            (0xFFFF_FFFF, 1 << 16, "id 0xffffffff, not 0x42323130 (\"B210\")"),
+            // protocol 1: an image from before rx_ctrl bit 2; no v1 path
+            (regs::ID_VALUE, 1 << 16 | 3, "the FPGA image speaks protocol 1, this host speaks 2: load the matching image with `b210 load IMAGE` (image build 3, commit 0744100e)"),
+            (regs::ID_VALUE, 3 << 16, "the FPGA image speaks protocol 3, this host speaks 2"),
+            (regs::ID_VALUE, 0, "the FPGA image speaks protocol 0, this host speaks 2"),
+            (0xFFFF_FFFF, 2 << 16, "id 0xffffffff, not 0x42323130 (\"B210\")"),
         ] {
             let (link, h) = fake::link(Faults { id, version, ..Faults::default() }, DEPTH);
             let Err(e) = Board::new(link) else { panic!("{version:#x} accepted") };
@@ -849,11 +851,11 @@ mod tests {
             assert!(m(&h).writes.is_empty(), "nothing written to a refused image");
         }
         // loading an image identifies the one loaded
-        let (link, _) = fake::link(Faults { version: 2 << 16, ..Faults::default() }, DEPTH);
+        let (link, _) = fake::link(Faults { version: 1 << 16, ..Faults::default() }, DEPTH);
         let mut b = Board::unloaded(link).unwrap();
         assert!(b.image().is_none());
-        let Err(e) = b.load_fpga(&[0; 64]) else { panic!("a protocol-2 image accepted after its load") };
-        assert!(e.to_string().contains("speaks protocol 2"), "{e}");
+        let Err(e) = b.load_fpga(&[0; 64]) else { panic!("a protocol-1 image accepted after its load") };
+        assert!(e.to_string().contains("speaks protocol 1, this host speaks 2"), "{e}");
     }
 
     /// Phase 2c: rx_ctrl bit 2, read after every START in the same command:
@@ -885,7 +887,7 @@ mod tests {
         // the first three commands after the load go unanswered
         let (link, h) = fake::link(Faults { drop_results: vec![1, 2, 3], ..Faults::default() }, DEPTH);
         let Ok(mut b) = Board::unloaded(link) else { panic!() };
-        assert_eq!(b.load_fpga(&[0; 1500]).unwrap().protocol, regs::PROTOCOL);
+        assert_eq!(b.load_fpga(&[0; 1500]).unwrap().protocol, regs::PROTOCOL_VERSION);
         let m = m(&h);
         assert_eq!(m.commands.len(), 5, "three tries unanswered, the fourth answered, then one identifying the image");
         assert_eq!(m.vendor.iter().filter(|&&r| r == 0x12).count(), 3, "1500 bytes in 512-byte requests");

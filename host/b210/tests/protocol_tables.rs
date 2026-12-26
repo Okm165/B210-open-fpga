@@ -176,7 +176,7 @@ fn protocol_md_section_2_is_proto() {
             }
             "version" => {
                 let v: u8 = text.rsplit(' ').next().unwrap().parse().expect("version number");
-                assert_eq!(v, proto::VERSION, "{row}");
+                assert_eq!(v, proto::HEADER_VERSION, "{row}");
             }
             _ => {}
         }
@@ -236,7 +236,7 @@ fn protocol_vh_is_proto() {
     let get = |name: &str| params.iter().find(|(n, ..)| n == name).unwrap_or_else(|| panic!("protocol.vh has no {name}"));
 
     let (_, version, comment) = get("VERSION");
-    assert_eq!(*version, proto::VERSION as u32, "VERSION");
+    assert_eq!(*version, proto::HEADER_VERSION as u32, "VERSION");
     assert_eq!(comment_field(comment), Some(field::VERSION), "VERSION's comment: {comment}");
 
     // every T_* is a Kind and every Kind a T_*
@@ -286,4 +286,40 @@ fn protocol_vh_header_comment_is_proto() {
         want.sort_by_key(key);
         assert_eq!(named, want, "protocol.vh's comment names every field of word {word}");
     }
+}
+
+/// The protocol version: PROTOCOL.md section 6's version row states the
+/// one the image reports, and `regs::PROTOCOL_VERSION` is the one the host accepts
+/// (and nothing else: `Board::open` refuses another). Version 2: rx_ctrl
+/// bit 2 (a refused start) and its refusal rules.
+#[test]
+fn protocol_md_version_row_is_the_hosts_protocol() {
+    let doc = read("../../docs/PROTOCOL.md");
+    let row = doc.lines().find(|l| l.starts_with("| 0x001 | version |")).expect("PROTOCOL.md version row");
+    let v: u16 = row.split("[31:16] (").nth(1).and_then(|r| r.split(')').next()).and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no '[31:16] (N)' in {row}"));
+    assert_eq!(v, b210::regs::PROTOCOL_VERSION, "{row}");
+    assert_eq!(b210::regs::PROTOCOL_VERSION, 2);
+    // version 2's content is in the rx_ctrl row
+    assert!(doc.contains("[2] = the last start was refused"));
+}
+
+/// The register protocol version has two definitions: protocol.vh's
+/// `PROTOCOL_VERSION` (what regs.v reports at 0x001 [31:16]) and
+/// `regs::PROTOCOL_VERSION` (the only one `Board::open` accepts). A change
+/// to one alone fails here. The packet header's version is another
+/// constant (`VERSION` / `proto::HEADER_VERSION`, `protocol_vh_is_proto`).
+#[test]
+fn protocol_vh_protocol_version_is_the_hosts() {
+    let vh = read("../../fpga/rtl/protocol.vh");
+    let params = localparams(&vh);
+    let get = |name: &str| params.iter().find(|(n, ..)| n == name).unwrap_or_else(|| panic!("protocol.vh has no {name}")).1;
+    assert_eq!(get("PROTOCOL_VERSION"), b210::regs::PROTOCOL_VERSION as u32, "protocol.vh vs regs::PROTOCOL_VERSION");
+    // regs.v reports protocol.vh's, not a value of its own
+    let regs_v = read("../../fpga/rtl/regs.v");
+    assert!(regs_v.contains("`include \"protocol.vh\""), "regs.v includes protocol.vh");
+    assert!(regs_v.contains("16'h001: reg_rdata <= {PROTOCOL_VERSION, BUILD_NUMBER};"));
+    assert!(!regs_v.contains("localparam [15:0] PROTOCOL_VERSION"), "regs.v defines its own PROTOCOL_VERSION");
+    // the two versions are distinct constants
+    assert_eq!(get("VERSION"), proto::HEADER_VERSION as u32);
 }

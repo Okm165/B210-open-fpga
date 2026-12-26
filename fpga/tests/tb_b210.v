@@ -322,7 +322,7 @@ module tb_b210;
     if (resetb !== 1'b0) fail("AD9361 out of reset at power-up");
     rd(16'h030); if (res !== 0) fail("radio register after power-up");
     rd(16'h000); if (res !== 32'h42323130) fail("id");
-    rd(16'h001); if (res !== 32'h0001_0000) fail("version");
+    rd(16'h001); if (res !== 32'h0002_0000) fail("version");     // protocol version 2
     wait_status(4'hF, 4'b0101, 200, "status without a sample clock");
     rd(16'h005); if (res !== 0) fail("sample rate without a sample clock");
     wr(16'h0F0, 1);

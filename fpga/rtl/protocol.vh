@@ -2,14 +2,20 @@
 //
 // protocol.vh - the packet constants of docs/PROTOCOL.md 2, shared by every
 // block that builds or checks a packet header (command, events, rx_framer,
-// tx_deframer). Included inside a module body: `include "protocol.vh".
+// tx_deframer), and the protocol version regs.v reports. Included inside a
+// module body: `include "protocol.vh".
 //
 // Header word 0: version [31:28], [27:26] zero, channels [25:24],
 // format [23:20], type [19:16], length [15:0]. Header word 1: [31:20] zero,
 // flags [19:16], sequence [15:0].
 
-// protocol version, header word 0 bits 31:28
+// packet header version, header word 0 bits 31:28 (the packet layout)
 localparam [3:0] VERSION   = 4'd1;
+// The protocol's version as a whole (registers, rules), register 0x001
+// [31:16] (regs.v): what a host checks before it uses an image.
+//   2: rx_ctrl bit 2 reads "the last start was refused", and a start of
+//      sc16 with two channels in 1R1T is refused (PROTOCOL.md 6)
+localparam [15:0] PROTOCOL_VERSION = 16'd2;
 // packet types, header word 0 bits 19:16
 localparam [3:0] T_RX      = 4'd0;
 localparam [3:0] T_TX      = 4'd1;
