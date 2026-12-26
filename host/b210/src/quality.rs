@@ -266,47 +266,58 @@ const TONE_DB: f64 = 30.0;
 /// stationary noise at the floor - the receiver's own, when nothing above
 /// it is received. Of a Welch spectrum of `n` bins, the mean of K
 /// windowed segments, the part outside DC's main lobe (the receiver's own
-/// offset and LO leakage) is compared with the floor (the median bin, made
-/// the mean as `report` does) three ways:
-///   excess  the bins' mean over the floor: 0 dB when nothing but the
-///           floor's noise is there; a signal narrower than the band adds
-///           its power (a 10 MHz block 10 dB up in 61.44 MHz: +3.9 dB)
-///   peak    the largest bin over the floor: a narrow signal adds little
-///           power but stands out
+/// offset and LO leakage) is judged two ways:
+///   local   each window of `WINDOW_BINS` bins, at every position, against
+///           its neighbours (`NEIGHBOUR_BINS` on each side; next to DC's
+///           lobe as many on each side as the cut side keeps, at least a
+///           quarter window, so the receiver's skirt around DC - +12 dB
+///           at 5 kHz, +2 dB at 200 kHz, convex - cancels instead of
+///           reading as a step): the largest mean over theirs. The
+///           receiver's noise is not
+///           flat: on the board (61.44 MS/s, 56 MHz) it rises 3 dB toward
+///           the band's edges and 2 dB beside DC, the same at every LO, so
+///           a floor of the whole band (the median, as before) put noise
+///           alone 0.3 .. 0.4 dB over it, and it was never called noise.
+///           Against its neighbours the shape's slow rise cancels; a
+///           carrier is a step over them (a step of A reads up to 2A /
+///           (1 + A): +3 dB reads +1.8, +10 dB +2.6)
 ///   swing   the largest segment's power over the smallest's: noise is
 ///           steady, a burst (a TDD downlink) is not. A carrier filling the
-///           whole band is as flat as noise in frequency (n78 at gain 76:
-///           excess -0.05 dB) and is told apart only here, by its bursts;
-///           one that is continuous too cannot be told from noise at all
+///           whole band with no edge in it is told apart only here, by its
+///           bursts; one that is continuous too cannot be told from noise
+///           at all
+/// A single bin is not judged by itself: the receiver's own spurs stand
+/// up to +3.1 dB over their neighbours at 16384 points, while white
+/// noise reaches +2.5. A bin counts within its window. Spurs grow with
+/// the resolution, so at an fft above 16384 noise may no longer be
+/// called noise (the label is withheld, never given wrongly).
 /// Noise alone stays within limits that follow from the estimators'
 /// spread at this n and K, each set at a false alarm of about 1e-3 or
-/// below. Bins are correlated over the window's noise bandwidth
-/// B = 2.6 bins (`dsp::peak_bin_db`), so of N bins M = N / B are
-/// independent, each a Gamma(K) draw of relative spread 1/sqrt(K):
-///   excess  the median of M draws has relative spread sqrt(pi/(2 M K))
-///           (1/(2 sqrt(M) f(median)), f a normal's density for K >> 1),
-///           the mean sqrt(1/(M K)); their ratio at most the sum in
-///           quadrature, sigma = sqrt((1 + pi/2) / (M K)); the limit is 4
-///           sigma: 0.09 dB at 4096 x 64, 0.66 dB at 4096 x 1
-///   peak    the largest of M draws exceeds the Gamma(K) quantile at
-///           1 - p/M with probability p (Wilson-Hilferty): +2.4 dB at 4096
-///           x 64, +12.0 dB at 4096 x 1
+/// below:
+///   local   a bin is a Gamma(K) draw of relative variance 1/K, its
+///           neighbours correlated at lag m by |DFT(w^2)(m) / DFT(w^2)(0)|^2,
+///           which sums to B = n sum w^4 / (sum w^2)^2 = 3.67 bins, so a
+///           mean of m bins has relative variance B / (m K). A window of W
+///           over m disjoint neighbours: B / K x (1/W + 1/m); one-sided, z
+///           the normal quantile at 1 - p / (the positions judged): +1.01
+///           dB at 4096 x 64, +1.05 dB at 16384 x 64 (100 white draws at
+///           each stayed below). Next to DC, with fewer neighbours, the
+///           limit is wider
 ///   swing   a segment's power is a sum of n samples' powers weighted by
 ///           the window's squares, (sum w^2)^2 / sum w^4 = 0.27 n degrees
 ///           of freedom, relative spread s = 1/sqrt(0.27 n); the K
 ///           segments lie within 1 +- z s, z the normal quantile at
 ///           1 - p/(2K), the largest over the smallest below
 ///           (1 + z s)/(1 - z s): 1.1 dB at 4096 x 64
-/// The receiver's filters shape its noise; four n78 captures (61.44 and
-/// 30.72 MS/s), whose band a carrier fills through the same filters, put
-/// that shape's excess at -0.05 .. -0.08 dB: inside the excess limit.
+/// Segments that overlap (a record shorter than n x K) are correlated:
+/// their spread is larger than these limits assume.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Band {
-    pub excess_db: f64,
-    pub peak_db: f64,
+    /// The window that stands most over its neighbours (relative to its
+    /// limit): its mean over theirs, and that limit.
+    pub local_db: f64,
+    pub local_limit_db: f64,
     pub swing_db: f64,
-    pub excess_limit_db: f64,
-    pub peak_limit_db: f64,
     pub swing_limit_db: f64,
 }
 
@@ -325,47 +336,78 @@ pub fn receiver_noise_only(r: &Report, origin: Origin) -> bool {
 /// A false alarm's probability for each limit, per band.
 const NOISE_FALSE_ALARM: f64 = 1e-3;
 
+/// The window judged, and the neighbours it is judged against on each
+/// side, in bins: wider than the receiver's own spurs (a few bins), and
+/// narrower than its shape's slow rise (3 dB over 400 bins at 4096).
+const WINDOW_BINS: usize = 32;
+const NEIGHBOUR_BINS: usize = 32;
+
 impl Band {
     /// Of `sp` (bin n/2 = DC); None without a floor (all zero, too few
     /// bins or segments).
     pub fn of(sp: &Spectrum) -> Option<Band> {
         let n = sp.n();
         let dc = n / 2;
-        let bins: Vec<f64> = (0..n).filter(|k| apart(*k, dc, n) > LOBE).map(|k| sp.power[k]).collect();
         let segments = &sp.segment_power;
-        if bins.len() < 16 || segments.is_empty() { return None; }
+        let (w, m) = (WINDOW_BINS, NEIGHBOUR_BINS);
+        if n < 4 * (w + 2 * m) || segments.is_empty() { return None; }
+        let kept: Vec<bool> = (0..n).map(|k| apart(k, dc, n) > LOBE).collect();
+        // the kept bins' power and count summed over three turns of the
+        // circle: the bins from a to b (any of them, b - a <= n) are the
+        // middle turn's, sum(n + a, n + b)
+        let mut sum = vec![(0.0, 0usize); 3 * n + 1];
+        for j in 0..3 * n {
+            let k = j % n;
+            let (p, c) = if kept[k] { (sp.power[k], 1) } else { (0.0, 0) };
+            sum[j + 1] = (sum[j].0 + p, sum[j].1 + c);
+        }
+        let range = |a: usize, b: usize| (sum[b].0 - sum[a].0, sum[b].1 - sum[a].1);
         let k = segments.len() as f64;
-        let mut sorted = bins.clone();
-        let mid = sorted.len() / 2;
-        let median = *sorted.select_nth_unstable_by(mid, f64::total_cmp).1;
-        let floor = median / (1.0 - 1.0 / (9.0 * k)).powi(3);
+        let b = dsp::noise_bins(n);
+        let positions = (0..n).filter(|&s| range(n + s, n + s + w).1 == w).count();
+        if positions == 0 { return None; }
+        let z = normal_quantile(1.0 - NOISE_FALSE_ALARM / positions as f64);
+        // the window with the largest (mean - 1) / sigma, sigma its own
+        let mut worst: Option<(f64, f64, f64)> = None;
+        for s in 0..n {
+            let (p, c) = range(n + s, n + s + w);
+            if c != w { continue; }
+            // as many neighbours on each side, the nearest kept ones: next
+            // to DC's lobe one side is cut short, and the other is cut to
+            // match, so a slope (the receiver's skirt around DC) cancels
+            let run = |step: isize| (1..=m as isize).take_while(|j| {
+                let k = if step < 0 { s as isize - j } else { (s + w - 1) as isize + j };
+                kept[k.rem_euclid(n as isize) as usize]
+            }).count();
+            let side = run(-1).min(run(1));
+            if side < w / 4 { continue; }
+            let (left, right) = (range(n + s - side, n + s), range(n + s + w, n + s + w + side));
+            let (q, d) = (left.0 + right.0, left.1 + right.1);
+            if q <= 0.0 { continue; }
+            let ratio = (p / w as f64) / (q / d as f64);
+            let sigma = (b / k * (1.0 / w as f64 + 1.0 / d as f64)).sqrt();
+            let t = (ratio - 1.0) / sigma;
+            if worst.is_none_or(|(t0, _, _)| t > t0) { worst = Some((t, ratio, sigma)); }
+        }
+        let (_, ratio, sigma) = worst?;
         let (lowest, highest) = segments.iter().fold((f64::MAX, 0f64), |(l, h), p| (l.min(*p), h.max(*p)));
-        if floor <= 0.0 || lowest <= 0.0 { return None; }
-        let mean = bins.iter().sum::<f64>() / bins.len() as f64;
-        let peak = bins.iter().copied().fold(0.0, f64::max);
-        let m = bins.len() as f64 / 10f64.powf(-dsp::peak_bin_db() / 10.0);
-        let sigma = ((1.0 + std::f64::consts::FRAC_PI_2) / (m * k)).sqrt();
-        let z = normal_quantile(1.0 - NOISE_FALSE_ALARM / m);
-        let quantile = (1.0 - 1.0 / (9.0 * k) + z / (9.0 * k).sqrt()).powi(3);
-        let w = dsp::window(n);
-        let (w2, w4) = w.iter().fold((0.0, 0.0), |(a, b), v| (a + (*v as f64).powi(2), b + (*v as f64).powi(4)));
+        if lowest <= 0.0 { return None; }
+        let win = dsp::window(n);
+        let (w2, w4) = win.iter().fold((0.0, 0.0), |(a, b), v| (a + (*v as f64).powi(2), b + (*v as f64).powi(4)));
         let s = (w4 / (w2 * w2)).sqrt();
         let zs = normal_quantile(1.0 - NOISE_FALSE_ALARM / (2.0 * k)) * s;
         Some(Band {
-            excess_db: 10.0 * (mean / floor).log10(),
-            peak_db: 10.0 * (peak / floor).log10(),
+            local_db: 10.0 * ratio.log10(),
+            local_limit_db: 10.0 * (1.0 + z * sigma).log10(),
             swing_db: 10.0 * (highest / lowest).log10(),
-            excess_limit_db: 10.0 * (1.0 + 4.0 * sigma).log10(),
-            peak_limit_db: 10.0 * quantile.log10(),
             swing_limit_db: 10.0 * ((1.0 + zs) / (1.0 - zs).max(1e-3)).log10(),
         })
     }
 
-    /// Nothing above the floor: the band's power is the floor's, no bin
-    /// stands out, and the power holds still, each to its limit.
+    /// Nothing above the floor: no part of the band stands over its
+    /// neighbours, and the power holds still, each to its limit.
     pub fn noise_only(&self) -> bool {
-        self.excess_db.abs() <= self.excess_limit_db && self.peak_db <= self.peak_limit_db
-            && self.swing_db <= self.swing_limit_db
+        self.local_db <= self.local_limit_db && self.swing_db <= self.swing_limit_db
     }
 }
 
@@ -816,10 +858,10 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
         }
     } else if receiver_noise_only(r, origin) {
         let b = r.band.expect("receiver_noise_only has a band");
-        out.push(format!("RECEIVER NOISE ONLY: nothing above the floor ({:.1} dBFS/Hz): the band's power is the floor's \
-            ({:+.2} dB), no bin stands out ({:+.1} dB) and the power holds still ({:.2} dB from segment to segment), as \
-            the receiver's own noise does; raise the gain (CLIPPING is the limit).",
-            r.floor.dbfs_hz().unwrap_or(f64::NAN), b.excess_db, b.peak_db, b.swing_db));
+        out.push(format!("RECEIVER NOISE ONLY: nothing above the floor ({:.1} dBFS/Hz): no part of the band stands \
+            over its neighbours ({:+.2} dB, the most) and the power holds still ({:.2} dB from segment to segment), \
+            as the receiver's own noise does; raise the gain (CLIPPING is the limit).",
+            r.floor.dbfs_hz().unwrap_or(f64::NAN), b.local_db, b.swing_db));
     } else {
         out.push(match r.floor.dbfs_hz() {
             Some(hz) => format!("NO TONE: no bin stands {TONE_DB:.0} dB above the floor ({hz:.1} dBFS/Hz); a noise-like \
@@ -1352,6 +1394,90 @@ mod tests {
         }
     }
 
+    /// The board's receiver noise at 61.44 MS/s, rx bandwidth 56 MHz, gain
+    /// 60, LO 4.4 GHz: dB over the median of 64 windows of 0.96 MHz, -30.72
+    /// MHz first (Welch 4096 x 1024, a 0.5 s capture). The same at 4.7 and
+    /// 5.0 GHz (window profiles correlated +0.97 .. +0.98). The two windows
+    /// beside DC (+1.56, +1.96: the skirt's power) hold their neighbours'
+    /// values; the skirt is `DC_SKIRT`.
+    const BOARD_NOISE_DB: [f64; 64] = [
+        2.00, 2.89, 2.83, 2.16, 1.71, 1.21, 0.82, 0.44, 0.22, 0.00, -0.09, -0.19, -0.21, -0.28, -0.29, -0.29,
+        -0.24, -0.21, -0.20, -0.17, -0.11, -0.06, -0.02, -0.01, -0.04, -0.00, -0.01, 0.08, 0.16, 0.19, 0.28, 0.28,
+        0.27, 0.27, 0.17, 0.07, 0.12, 0.11, 0.07, -0.02, 0.00, -0.10, -0.15, -0.14, -0.15, -0.15, -0.26, -0.26,
+        -0.35, -0.29, -0.40, -0.30, -0.27, -0.17, -0.02, 0.14, 0.42, 0.74, 1.18, 1.72, 2.16, 2.77, 2.99, 2.00,
+    ];
+
+    /// The receiver's skirt around DC, as a power factor 1 + (f0 / |f|)^a:
+    /// (f0 Hz, a), through the board's +12 dB at 5 kHz and +2 dB at 200 kHz
+    /// (4.4 and 4.1 GHz, 16384 and 65536 points; the same in Hz at each).
+    const DC_SKIRT: (f64, f64) = (108e3, 0.88);
+
+    /// `gaussian` shaped by `BOARD_NOISE_DB` (linear between the windows'
+    /// centres, around the band) and `DC_SKIRT` at `rate`: one transform of
+    /// the whole record, so the noise is stationary. `frames` a power of
+    /// two.
+    fn board_noise(frames: usize, sigma: f64, seed: u64, rate: f64) -> Vec<f64> {
+        let x = gaussian(frames, sigma, seed);
+        let (mut re, mut im): (Vec<f32>, Vec<f32>) = x.as_chunks::<2>().0.iter().map(|p| (p[0] as f32, p[1] as f32)).unzip();
+        dsp::fft(&mut re, &mut im);
+        let w = BOARD_NOISE_DB.len();
+        for k in 0..frames {
+            let f = if k < frames / 2 { k as f64 } else { k as f64 - frames as f64 } / frames as f64;
+            let p = (f + 0.5) * w as f64 - 0.5;
+            let (j, a) = (p.floor(), p - p.floor());
+            let at = |j: f64| BOARD_NOISE_DB[(j as isize).rem_euclid(w as isize) as usize];
+            let skirt = if k == 0 { 1.0 } else { 1.0 + (DC_SKIRT.0 / (f.abs() * rate)).powf(DC_SKIRT.1) };
+            let g = (10f64.powf(((1.0 - a) * at(j) + a * at(j + 1.0)) / 20.0) * skirt.sqrt()) as f32;
+            re[k] *= g;
+            im[k] *= g;
+        }
+        // the inverse by the forward transform: x = conj(FFT(conj(X))) / n
+        im.iter_mut().for_each(|v| *v = -*v);
+        dsp::fft(&mut re, &mut im);
+        re.iter().zip(&im).flat_map(|(r, i)| [*r as f64 / frames as f64, -*i as f64 / frames as f64]).collect()
+    }
+
+    /// U51 on the board: receiver noise alone (4.4, 4.7 and 5.0 GHz, gain
+    /// 60, nothing received) was never called that. The rule compared
+    /// the band with its median: the receiver's own shape (3 dB up at the
+    /// edges, 2 dB at DC's sides) put its power 0.3 .. 0.4 dB over that,
+    /// above a white-noise limit of 0.09 dB. Judged against the band's
+    /// local shape, the same noise is noise, at the report's 4096 points
+    /// and the capture's 16384.
+    #[test]
+    fn the_receivers_shaped_noise_is_called_receiver_noise() {
+        // 64 segments of 16384 points
+        let (rate, frames) = (61.44e6, 1 << 20);
+        for seed in 1..6 {
+            let x = codes(&board_noise(frames, 20.0, seed, rate));
+            for fft in [4096, 16384] {
+                let r = analyze(&x, rate, fft).unwrap();
+                assert!(noise_finding(&findings(&r, Origin::Adc)), "seed {seed}, {fft} points: {:?}", r.band);
+            }
+        }
+        // at 30.72 MS/s, 16384 points (1.9 kHz bins) the skirt around DC
+        // spans more bins than DC's lobe: a window beside it against the
+        // neighbours on its far side alone read it as a step (+1.27 dB on
+        // the board, over the limit)
+        for seed in 1..3 {
+            let r = analyze(&codes(&board_noise(frames, 20.0, seed, 30.72e6)), 30.72e6, 16384).unwrap();
+            assert!(noise_finding(&findings(&r, Origin::Adc)), "seed {seed}, 30.72 MS/s: {:?}", r.band);
+        }
+        // negative control: a 10 MHz block 10 dB over it is a signal, and
+        // so is one only 3 dB over it (its edges a step against their
+        // neighbours; a window against a running mean that holds it read
+        // +0.5 dB, under the limit)
+        let noise_power = 2.0 * 20.0 * 20.0;
+        for db in [10.0, 3.0] {
+            let block = ofdm(frames, rate, 12e6, 10e6, (10f64.powf(db / 10.0) - 1.0) * noise_power * 10e6 / rate);
+            let x: Vec<f64> = board_noise(frames, 20.0, 1, rate).iter().zip(&block).map(|(a, b)| a + b).collect();
+            for fft in [4096, 16384] {
+                let r = analyze(&codes(&x), rate, fft).unwrap();
+                assert!(!noise_finding(&findings(&r, Origin::Adc)), "+{db} dB, {fft} points: {:?}", r.band);
+            }
+        }
+    }
+
     /// U51: a 10 MHz OFDM-like block 10 dB above the floor's density is a
     /// signal over the noise, not noise alone; so is a burst that fills
     /// the band (a TDD downlink) - as flat as noise in frequency, it is
@@ -1364,7 +1490,8 @@ mod tests {
         let x: Vec<f64> = gaussian(frames, sigma, 1).iter().zip(&block).map(|(a, b)| a + b).collect();
         let r = analyze(&codes(&x), rate, 4096).unwrap();
         assert!(!noise_finding(&findings(&r, Origin::Adc)), "{:?}", r.band);
-        assert!(r.band.unwrap().excess_db > 3.0, "{:?}", r.band);
+        let b = r.band.unwrap();
+        assert!(b.local_db > b.local_limit_db, "{b:?}");
         // noise 6 dB up for a third of the time, in bursts of 1 ms
         let burst = gaussian(frames, sigma, 2);
         let x: Vec<f64> = gaussian(frames, sigma, 1).iter().zip(&burst).enumerate()

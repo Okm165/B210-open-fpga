@@ -372,9 +372,8 @@ fn report_of(r: &quality::Report, origin: quality::Origin, band: (f64, f64)) -> 
         println!("  spur      none above the floor + {:.0} dB", quality::SPUR_DB);
     }
     if let Some(b) = r.band {
-        println!("  band      power {:+.2} dB over the floor's (noise alone: within {:.2}), strongest bin {:+.1} dB (below \
-                  {:+.1}), segments' power swing {:.2} dB (below {:.2})", b.excess_db, b.excess_limit_db, b.peak_db,
-                 b.peak_limit_db, b.swing_db, b.swing_limit_db);
+        println!("  band      a part over its neighbours by {:+.2} dB, the most (noise alone: below {:+.2}), segments' \
+                  power swing {:.2} dB (below {:.2})", b.local_db, b.local_limit_db, b.swing_db, b.swing_limit_db);
     }
     println!("FINDINGS");
     for (k, f) in quality::findings(r, origin).iter().enumerate() {

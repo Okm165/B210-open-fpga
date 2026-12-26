@@ -109,6 +109,16 @@ pub fn peak_bin_db() -> f64 {
     10.0 * (BH7[0] * BH7[0] / (BH7[0] * BH7[0] + rest)).log10()
 }
 
+/// How many bins of an `n`-point spectrum of noise one independent power
+/// estimate spans: bins m apart are correlated by
+/// |DFT(w^2)(m) / DFT(w^2)(0)|^2, which sums over m to
+/// n sum w^4 / (sum w^2)^2 = 3.67 for this window. A mean of M bins has
+/// the variance of M / that independent ones.
+pub fn noise_bins(n: usize) -> f64 {
+    let (w2, w4) = window(n).iter().fold((0.0, 0.0), |(a, b), v| (a + (*v as f64).powi(2), b + (*v as f64).powi(4)));
+    n as f64 * w4 / (w2 * w2)
+}
+
 /// A two-sided power spectrum in codes^2 per bin (see the module header).
 #[derive(Clone, Debug)]
 pub struct Spectrum {
@@ -428,6 +438,21 @@ mod tests {
         let sw2: f64 = w.iter().map(|v| (*v as f64).powi(2)).sum();
         let peak_db = 10.0 * (((re[100] as f64).powi(2) + (im[100] as f64).powi(2)) / (n as f64 * sw2)).log10();
         assert!((peak_db - peak_bin_db()).abs() < 1e-3, "{peak_db} vs {}", peak_bin_db());
+    }
+
+    /// U51's limits: the bins' correlations in power, summed, are
+    /// `noise_bins` (3.67), not 1 / the peak bin's share (2.63, which the
+    /// first rule used).
+    #[test]
+    fn noise_bins_is_the_sum_of_the_bins_power_correlations() {
+        let n = 4096;
+        let (mut re, mut im): (Vec<f32>, Vec<f32>) = window(n).iter().map(|v| (v * v, 0.0)).unzip();
+        fft(&mut re, &mut im);
+        let at = |m: usize| (re[m] as f64).powi(2) + (im[m] as f64).powi(2);
+        let sum: f64 = (0..n).map(|m| at(m) / at(0)).sum();
+        assert!((sum - noise_bins(n)).abs() < 1e-4, "{sum} vs {}", noise_bins(n));
+        assert!((noise_bins(n) - 3.6728).abs() < 1e-3, "{}", noise_bins(n));
+        assert!((1.0 / 10f64.powf(peak_bin_db() / 10.0) - 2.632).abs() < 1e-3);
     }
 
     #[test]
