@@ -164,8 +164,8 @@
 //! `set_channels` then runs at maximum attenuation, as every later one does
 //! in UHD (its tune() rewrites the stored gains, 0 dB by default, first).
 //!
-//! *RX data port delay.* 0x006 := `RX_DELAYS` (0x09, the measured eye's
-//! midpoint), not UHD's 0x0F.
+//! *RX data port delay.* 0x006 := `RX_DELAYS` (0x09, the midpoint of data
+//! line 0's measured eye), not UHD's 0x0F.
 //!
 //! *Rate bands within ADI's clock limits* (Clocks and rate). UHD's bands
 //! run the ADC above ADI's 640 MHz from 40 MS/s (decimation 16 below 41
@@ -318,8 +318,9 @@ impl Test {
 // -- the B210 (b200_impl.cpp b200_ad9361_client_t) -------------------------------
 
 /// The board's data-port delays, `(clock << 4) | data` in the chip's 0.24 ns
-/// steps. Ours, not UHD's 0x0F: the measured eye (`b210-radio scan`, BIST
-/// PRBS at every clock/data delay, 0.2 s a point) is data 4 .. 15 at clock 0
+/// steps. Ours, not UHD's 0x0F: the measured eye of data line 0 (`b210-radio
+/// scan`, BIST PRBS at every clock/data delay, 0.2 s a point; the PRBS is
+/// checked on bit 0 of each word only) is data 4 .. 15 at clock 0
 /// in both modes, so UHD's 15 sits one step from the failing edge and 9 is
 /// the window's midpoint (ADI AN-1441: take the middle of the passing
 /// range), 1.44 ns to the near edge and 1.68 ns to the far one. Transmit

@@ -275,9 +275,10 @@ struct CaptureArgs {
     /// checked)
     #[arg(long, value_enum, default_value_t = Source::Radio)]
     source: Source,
-    /// radio only: check every word's bit 0 against the AD9361's BIST
-    /// pseudo-random sequence (`b210-radio test CONFIG prbs` first) instead
-    /// of keeping the sample times unchecked
+    /// radio only: check every word's bit 0 (data line 0) against the
+    /// AD9361's BIST pseudo-random sequence (`b210-radio test CONFIG prbs`
+    /// first) instead of keeping the sample times unchecked; lines 1..11
+    /// are measured and reported, not judged
     #[arg(long)]
     prbs: bool,
     /// tone frequency, Hz (channel 0 at +f, channel 1 at -f)
@@ -941,7 +942,9 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         }
     }
     if let Some(p) = &check.prbs {
-        println!("PRBS: {} bits, {} mismatches, {:.1}% ones", p.bits(), p.mismatches(), 100.0 * p.ones());
+        println!("PRBS: {} bits, {} mismatches, {:.1}% ones (data line 0, bit 0 of each word)", p.bits(), p.mismatches(),
+                 100.0 * p.ones());
+        println!("PRBS: {}", p.upper_lines_text());
     }
     // The first finding per channel (findings are ordered most serious
     // first): the same words b210-plot would give, so a capture's own summary

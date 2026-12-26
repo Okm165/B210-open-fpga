@@ -60,9 +60,11 @@ enum Cmd {
         #[arg(value_parser = ["none", "tone", "prbs", "loopback"])]
         mode: String,
     },
-    /// The rx data-port eye: the BIST PRBS at every clock and data delay of
-    /// the chip (0x006), `seconds` of streaming per point; the delays that
-    /// still give zero errors are the timing margin.
+    /// The rx data port's eye on data line 0: the BIST PRBS, bit 0 of each
+    /// word, at every clock and data delay of the chip (0x006), `seconds`
+    /// of streaming per point; the delays that still give zero errors are
+    /// line 0's timing margin (lines 1..11 are reported by `b210 capture
+    /// --prbs`, not judged)
     Scan {
         config: PathBuf,
         /// seconds of streaming at each delay point (greater than 0)
@@ -159,10 +161,10 @@ fn main() -> Result<()> {
             // Ctrl-C ends the point being streamed and the scan
             let interrupted = stream::sigint();
             let expect = |_t: u64| [0i16; 4];
-            // one PRBS bit per 16-bit word per data line: I and Q of every
-            // channel, so 2 x count words per sample time
+            // one PRBS bit (data line 0) per word: I and Q of every channel,
+            // so 2 x count words per sample time
             let bits = (seconds * cfg.rate_hz * (2 * s.count()) as f64).round() as u64;
-            println!("scanning rx clock 0..15 x data 0..15, {seconds:.3} s each ({bits} PRBS bits a point); o = 0 errors");
+            println!("scanning rx clock 0..15 x data 0..15, {seconds:.3} s each ({bits} PRBS bits of data line 0 a point); o = 0 errors");
             let mut pass = [[false; 16]; 16];
             'scan: for clock in 0..16u8 {
                 for data in 0..16u8 {
@@ -429,5 +431,15 @@ mod tests {
                      "tx ch1 gain 55.5 dB", "read back", "BBPLL locked", "rx PLL locked", "tx PLL locked"] {
             assert!(text.contains(want), "{want}: {text}");
         }
+    }
+
+    /// The scan judges the BIST PRBS on data line 0 (bit 0 of each word)
+    /// only: its help said "the rx data-port eye".
+    #[test]
+    fn the_scan_says_which_line_it_measures() {
+        use clap::CommandFactory;
+        let mut cli = Args::command();
+        let scan = cli.find_subcommand_mut("scan").expect("scan").render_long_help().to_string();
+        assert!(scan.contains("data line 0"), "{scan}");
     }
 }
