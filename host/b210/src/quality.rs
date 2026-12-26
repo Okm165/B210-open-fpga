@@ -146,6 +146,25 @@ impl Tone {
     }
 }
 
+/// The strongest component's frequency (Hz) and level (dBFS): there is
+/// one in every report, a TONE or not.
+pub fn strongest(r: &Report) -> (f64, f64) {
+    (r.strongest.freq, r.strongest.dbfs)
+}
+
+/// The strongest bin outside DC's main lobe, whether or not it stands
+/// `TONE_DB` over the floor (which makes it a `Tone`): where a known signal
+/// too weak for that is, and its level.
+#[derive(Clone, Copy, Debug)]
+pub struct Component {
+    /// Hz: the power-weighted centroid of its main lobe.
+    pub freq: f64,
+    /// dBFS: the power in its main lobe.
+    pub dbfs: f64,
+    /// dB its bin stands over the floor bin.
+    pub over_floor_db: f64,
+}
+
 /// The one-line summary of the strongest component: a dominant tone's
 /// figures, else its place, level and share only.
 pub fn tone_line(t: &Tone) -> String {
@@ -164,6 +183,9 @@ pub struct Report {
     pub level: Level,
     pub balance: Balance,
     pub tone: Option<Tone>,
+    /// The strongest component: the tone's place and level when there is
+    /// one, else the strongest bin's.
+    pub strongest: Component,
     pub spurs: Vec<Spur>,
     /// median bin, dBFS per bin, and the same as a density, dBFS/Hz
     pub floor_dbfs_bin: f64,
@@ -328,8 +350,13 @@ fn report(sp: Spectrum, frames: usize, rate: f64, level: Level, balance: Balance
     let peak = (0..n).filter(|&k| !near(k, dc)).max_by(|a, b| sp.power[*a].total_cmp(&sp.power[*b]))?;
     let has_tone = sp.power[peak] > median * 10f64.powf(TONE_DB / 10.0);
     let (tone, spurs) = if has_tone { tone(&sp, peak) } else { (None, spurs_of(&sp, None, floor_bin)) };
+    let strongest = Component {
+        freq: centroid(&sp, peak),
+        dbfs: dsp::dbfs(sp.band(peak, LOBE)),
+        over_floor_db: 10.0 * (sp.power[peak] / floor_bin).log10(),
+    };
     Some(Report {
-        frames, rate, level, balance, tone, spurs,
+        frames, rate, level, balance, tone, strongest, spurs,
         floor_dbfs_bin: dsp::dbfs(floor_bin),
         floor_dbfs_hz: dsp::dbfs(floor_bin / sp.df()),
         fft: n,
@@ -369,9 +396,10 @@ fn mirror_separated(sp: &Spectrum, k0: usize, km: usize) -> bool {
     apart(km, k0, sp.n()) > 2 * LOBE && apart(km, sp.n() / 2, sp.n()) > 2 * LOBE
 }
 
-fn tone(sp: &Spectrum, k0: usize) -> (Option<Tone>, Vec<Spur>) {
+/// The frequency of the component at bin k0: the power-weighted centroid
+/// of its main lobe.
+fn centroid(sp: &Spectrum, k0: usize) -> f64 {
     let n = sp.n();
-    // frequency: power-weighted centroid of the main lobe
     let (mut wsum, mut fsum) = (0.0, 0.0);
     for d in 0..=2 * LOBE {
         let k = (k0 + n + d - LOBE) % n;
@@ -379,7 +407,12 @@ fn tone(sp: &Spectrum, k0: usize) -> (Option<Tone>, Vec<Spur>) {
         wsum += sp.power[k];
         fsum += sp.power[k] * (sp.freq(k0) + off * sp.df());
     }
-    let f = fsum / wsum;
+    fsum / wsum.max(1e-30)
+}
+
+fn tone(sp: &Spectrum, k0: usize) -> (Option<Tone>, Vec<Spur>) {
+    let n = sp.n();
+    let f = centroid(sp, k0);
     let p_tone = sp.band(k0, LOBE);
     let mut mask = vec![false; n];
     let cover = |k: usize, mask: &mut Vec<bool>| for d in 0..=2 * LOBE { mask[(k + n + d - LOBE) % n] = true; };
@@ -944,6 +977,19 @@ mod tests {
         // negative control: one carrier alone gets them
         let one = signal(1 << 16, 0.05, 1200.0, 1.0, 0.0, (0.0, 0.0), 1.0);
         assert!(findings(&analyze(&one, 1e6, 4096).unwrap(), Origin::Adc).iter().any(|x| x.starts_with("TONE")));
+    }
+
+    /// U15: rf_tone's peak columns were NaN at every gain: a tone 20 dB
+    /// over the floor bin is no TONE (TONE_DB) but is still the strongest
+    /// component, at its frequency and level.
+    #[test]
+    fn a_weak_tone_is_the_strongest_component() {
+        let s = signal(1 << 16, 0.1, 30.0, 1.0, 0.0, (0.0, 0.0), 100.0);
+        let r = analyze(&s, 1e6, 4096).unwrap();
+        assert!(r.tone.is_none(), "below TONE_DB: no tone");
+        let (f, dbfs) = strongest(&r);
+        assert!((f - 0.1e6).abs() < 1e6 / 4096.0, "{f} Hz");
+        assert!((dbfs - dsp::dbfs(30.0 * 30.0)).abs() < 1.0, "{dbfs} dBFS, the tone {}", dsp::dbfs(900.0));
     }
 
     #[test]

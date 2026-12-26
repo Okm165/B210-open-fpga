@@ -95,8 +95,10 @@ fn main() -> Result<()> {
     }
     let mut radio = board.bring_up().map_err(|(e, _)| e)?;
     let s = Shape::new(Format::Sc12, Channels::CH0).expect("one channel");
-    println!("{:>6}  {:>10}  {:>9}  {:>7}   {:>9}  {:>9}", "rx dB", "+1MHz dBFS", "rms dBFS",
-             "clipped", "peak dBFS", "peak MHz");
+    // peak: the strongest component outside DC, a TONE (30 dB over the
+    // floor bin) or not; "over" is how far its bin stands over the floor
+    println!("{:>6}  {:>10}  {:>9}  {:>7}   {:>9}  {:>9}  {:>7}", "rx dB", "+1MHz dBFS", "rms dBFS",
+             "clipped", "peak dBFS", "peak MHz", "over dB");
     let mut tone_db: Vec<(f64, f64)> = Vec::new();
     let mut acks = 0;
     for (k, g) in gains.iter().copied().enumerate() {
@@ -160,9 +162,9 @@ fn main() -> Result<()> {
         let r = quality::analyze(&iq, rate, 16_384).context("empty capture")?;
         let l = &r.level;
         let tone = b210::dsp::dbfs(amplitude(&iq, rate, TONE_HZ).powi(2));
-        let peak = r.tone.as_ref().map_or((f64::NAN, f64::NAN), |t| (t.freq, t.dbfs));
-        println!("{:>6.0}  {:>10.2}  {:>9.2}  {:>7.4}%   {:>9.2}  {:>+9.3}",
-                 g, tone, l.rms_dbfs, 100.0 * l.clipped_fraction, peak.1, peak.0 / 1e6);
+        let peak = r.strongest;
+        println!("{:>6.0}  {:>10.2}  {:>9.2}  {:>7.4}%   {:>9.2}  {:>+9.3}  {:>7.1}",
+                 g, tone, l.rms_dbfs, 100.0 * l.clipped_fraction, peak.dbfs, peak.freq / 1e6, peak.over_floor_db);
         if !check.clean() {
             println!("  the rx stream was not clean: lost {}, bad values {}, bad headers {}, bad transfers {}",
                      check.lost, check.bad_values, check.bad_headers, check.bad_transfers);
