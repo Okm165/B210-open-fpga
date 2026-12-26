@@ -37,6 +37,8 @@ enum Cmd {
     /// outlive this process, so OLD has to be put on it first).
     Apply {
         config: PathBuf,
+        /// a configuration applied first, after the bring-up; then only its
+        /// differences to CONFIG are written (to see what a change writes)
         #[arg(long)]
         from: Option<PathBuf>,
     },
@@ -58,7 +60,8 @@ enum Cmd {
     /// still give zero errors are the timing margin.
     Scan {
         config: PathBuf,
-        #[arg(long, default_value_t = 0.05)]
+        /// seconds of streaming at each delay point (greater than 0)
+        #[arg(long, default_value_t = 0.05, allow_hyphen_values = true, value_parser = b210::stream::seconds)]
         seconds: f64,
     },
 }
@@ -291,4 +294,25 @@ fn apply(board: Board, old: Option<&Config>, new: &Config) -> Result<Radio> {
     let polls_ok = radio.take_polls().iter().all(|p| p.ok);
     println!("done: every poll {}", if polls_ok { "succeeded" } else { "did not succeed" });
     Ok(radio)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// U36: `apply --from` (and `scan --seconds`) had no help line.
+    #[test]
+    fn every_option_has_a_help_line() {
+        use clap::CommandFactory;
+        let c = Args::command();
+        let mut missing = Vec::new();
+        for sub in c.get_subcommands() {
+            for a in sub.get_arguments().filter(|a| !a.is_positional() && a.get_id() != "help") {
+                if a.get_help().is_none() {
+                    missing.push(format!("{} --{}", sub.get_name(), a.get_id()));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no help: {missing:?}");
+    }
 }

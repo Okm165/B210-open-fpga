@@ -774,6 +774,18 @@ pub fn burst(s: Shape, at: u64, n: u64, value: impl Fn(u64, usize) -> i16) -> im
     })
 }
 
+/// A stream's length as an option gives it (`--seconds`): finite and
+/// greater than 0, since a run of none records and checks nothing. The
+/// option takes hyphen values, so that "-1" reaches this and is told
+/// why, not taken for an option.
+pub fn seconds(s: &str) -> std::result::Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        Ok(_) => Err("a length of time, greater than 0".into()),
+        Err(e) => Err(format!("{e}; a length of time in seconds, greater than 0")),
+    }
+}
+
 /// The tx endpoint while a burst is being sent. Dropped before every
 /// transfer has completed (an error, a panic unwinding), it cancels and
 /// collects the transfers still queued; and unless the END_OF_BURST went

@@ -178,6 +178,44 @@ mod tests {
         assert!(e.contains("id") && e.contains("read-only"), "{e}");
     }
 
+    /// U26, U27, U36: --seconds 0 made an empty recording and analysed it,
+    /// -1 got clap's usage text with no word on what is wrong, and the
+    /// option had no help line.
+    #[test]
+    fn seconds_are_a_positive_length_said_in_the_help() {
+        use clap::CommandFactory;
+        for cmd in ["rx-test", "loop-test", "capture"] {
+            for bad in ["0", "-1", "nan", "inf"] {
+                let e = match Cli::try_parse_from(["b210", cmd, "--seconds", bad]) {
+                    Ok(_) => panic!("{cmd} --seconds {bad} taken"),
+                    Err(e) => e.to_string(),
+                };
+                assert!(e.contains("greater than 0"), "{cmd} --seconds {bad}: {e}");
+            }
+            assert!(Cli::try_parse_from(["b210", cmd, "--seconds", "0.5"]).is_ok());
+            let c = Cli::command();
+            let help = c.find_subcommand(cmd).unwrap().get_arguments().find(|a| a.get_id() == "seconds")
+                .and_then(|a| a.get_help()).map(|h| h.to_string());
+            assert!(help.is_some_and(|h| h.contains("seconds")), "{cmd}: no help for --seconds");
+        }
+    }
+
+    /// U36: every option says what it is.
+    #[test]
+    fn every_option_has_a_help_line() {
+        use clap::CommandFactory;
+        let c = Cli::command();
+        let mut missing = Vec::new();
+        for sub in c.get_subcommands() {
+            for a in sub.get_arguments().filter(|a| !a.is_positional() && a.get_id() != "help") {
+                if a.get_help().is_none() {
+                    missing.push(format!("{} --{}", sub.get_name(), a.get_id()));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no help: {missing:?}");
+    }
+
     #[test]
     fn a_register_address_is_16_bits_or_refused() {
         assert_eq!(super::number::<u16>("0x030").unwrap(), 0x030);
@@ -216,8 +254,12 @@ struct CaptureArgs {
 
 #[derive(Args)]
 struct StreamArgs {
-    #[arg(long, default_value_t = 10.0)]
+    /// seconds to stream, counted in sample times (a capture's length);
+    /// greater than 0
+    #[arg(long, default_value_t = 10.0, allow_hyphen_values = true, value_parser = stream::seconds)]
     seconds: f64,
+    /// sample format on the bus: sc12 (12-bit codes packed, 3 bytes per
+    /// I/Q pair) or sc16 (each code in 16 bits, 4 bytes)
     #[arg(long, value_enum, default_value_t = Format::Sc12)]
     format: Format,
     /// 1 or 2 (one channel is channel 0) [default: what the data port
