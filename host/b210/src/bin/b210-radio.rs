@@ -273,7 +273,7 @@ fn apply(board: Board, old: Option<&Config>, new: &Config) -> Result<Radio> {
     for (name, c) in &configs {
         println!("plan {name}:");
         for (k, change) in Config::changes(before, c).iter().enumerate() {
-            println!("  {:>2}. {change:?}", k + 1);
+            println!("  {:>2}. {change}", k + 1);
         }
         before = Some(*c);
     }
@@ -301,7 +301,7 @@ fn apply(board: Board, old: Option<&Config>, new: &Config) -> Result<Radio> {
         let r = radio.apply_with(c, |change, took, probe| {
             k += 1;
             let s = probe.stats();
-            println!("  {k:>2}. {change:?}: {:.1} ms, {} packets, {} operations", took.as_secs_f64() * 1e3,
+            println!("  {k:>2}. {change}: {:.1} ms, {} packets, {} operations", took.as_secs_f64() * 1e3,
                      s.packets - last.packets, s.ops - last.ops);
             print_polls(probe.take_polls());
             match probe.read(STATUS_REGS) {

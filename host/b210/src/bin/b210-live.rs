@@ -270,16 +270,16 @@ fn main() -> Result<()> {
         bail!("--channel {}: the configuration enables {channels} rx channel(s)", cli.channel);
     }
     if !(span >= cfg.rate_hz / 1024.0 && span <= cfg.rate_hz) {
-        bail!("--span-hz {span}: {} ..= {} Hz at this rate", cfg.rate_hz / 1024.0, cfg.rate_hz);
+        bail!("--span-hz {span}: from {} to {} at this rate", b210::units::hz(cfg.rate_hz / 1024.0), b210::units::hz(cfg.rate_hz));
     }
     if cli.fft.is_some_and(|n| !n.is_power_of_two() || !FFT.contains(&n)) {
-        bail!("--fft: a power of two, {} ..= {}", FFT.start(), FFT.end());
+        bail!("--fft: a power of two from {} to {}", FFT.start(), FFT.end());
     }
     if !(cli.fps >= 1.0 && cli.fps <= 60.0) {
-        bail!("--fps: 1 ..= 60");
+        bail!("--fps: from 1 to 60 pictures a second");
     }
     if cli.range_db.is_some_and(|r| !(10.0..=200.0).contains(&r)) {
-        bail!("--range-db: 10 ..= 200");
+        bail!("--range-db: from 10 to 200 dB");
     }
     if !(cli.seconds.is_finite() && cli.seconds >= 0.0) {
         bail!("--seconds: 0 or more");
@@ -829,7 +829,7 @@ fn axis(center: f64, span: f64, columns: usize) -> String {
     format!("  MHz {}\n", line.into_iter().collect::<String>())
 }
 
-/// Select the colour of level t (0 ..= 1) in 64 steps from black through
+/// Select the colour of level t (0 to 1) in 64 steps from black through
 /// purple and orange to pale yellow; `layer` 38 the foreground, 48 the background.
 fn paint(s: &mut String, layer: u8, t: f64) {
     const STOPS: [[f64; 3]; 6] = [[0., 0., 8.], [60., 15., 110.], [150., 40., 105.], [225., 85., 50.], [250., 175., 35.], [252., 255., 175.]];

@@ -16,6 +16,7 @@ pub mod prbs;
 pub mod proto;
 pub mod regs;
 pub mod stream;
+pub mod units;
 pub mod usb;
 #[cfg(test)]
 mod fake;

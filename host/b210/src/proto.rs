@@ -322,7 +322,7 @@ pub enum Error {
     Format(u8),
     /// Word 0 [15:0] is outside `HEADER ..= DATA_BUFFER`, or (`packets`)
     /// its transfer does not fit the endpoint's buffer.
-    #[error("header length {0} (word 0 bits 15:0), expected {HEADER} ..= {DATA_BUFFER} bytes whose transfer fits the endpoint's buffer")]
+    #[error("header length {0} (word 0 bits 15:0), expected {HEADER} to {DATA_BUFFER} bytes whose transfer fits the endpoint's buffer")]
     Length(u16),
     /// A packet whose wire size S(L) runs past the transfer (`packets`):
     /// its length L, S(L), the bytes the transfer holds from its header on.
@@ -354,7 +354,7 @@ pub enum Error {
     #[error("a packet of {bytes} bytes, expected at most {DATA_BUFFER} (one data buffer)")]
     TooLong { bytes: usize },
     /// A value that is no 12-bit code: the first, and its index.
-    #[error("value {value} at index {index} is no 12-bit code, expected {} ..= {}", CODES.start(), CODES.end())]
+    #[error("value {value} at index {index} is no 12-bit code, expected {} to {}", CODES.start(), CODES.end())]
     NotACode { index: usize, value: i16 },
 }
 
@@ -717,6 +717,22 @@ pub enum EventCode {
     BurstAck,
     BadPacket,
     Other(u8),
+}
+
+/// PROTOCOL.md section 5's names: OVERFLOW, ..., BAD_PACKET; another code
+/// as its number.
+impl std::fmt::Display for EventCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            EventCode::Overflow => write!(f, "OVERFLOW"),
+            EventCode::Underflow => write!(f, "UNDERFLOW"),
+            EventCode::Late => write!(f, "LATE"),
+            EventCode::SeqError => write!(f, "SEQ_ERROR"),
+            EventCode::BurstAck => write!(f, "BURST_ACK"),
+            EventCode::BadPacket => write!(f, "BAD_PACKET"),
+            EventCode::Other(n) => write!(f, "code {n}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1333,7 +1349,7 @@ mod tests {
         assert_eq!(tx_packet(h, &[0; 6], &mut out), Err(Error::PartialTime { values: 6, per_time: 4 }));
         let e = tx_packet(h, &[0, 0, 3000, 0], &mut out).unwrap_err();
         assert_eq!(e, Error::NotACode { index: 2, value: 3000 });
-        assert_eq!(e.to_string(), "value 3000 at index 2 is no 12-bit code, expected -2048 ..= 2047");
+        assert_eq!(e.to_string(), "value 3000 at index 2 is no 12-bit code, expected -2048 to 2047");
         let e = tx_packet(h, &[0; 4 * 2729], &mut out).unwrap_err();
         assert_eq!(e, Error::TooLong { bytes: HEADER + 2729 * 6 });
         assert!(e.to_string().contains("expected at most 16384"), "{e}");

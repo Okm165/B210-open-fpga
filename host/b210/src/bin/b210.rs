@@ -608,7 +608,7 @@ fn monitor(board: &mut Board, interval_ms: u64) -> Result<()> {
             println!("  the sample tick did not advance ({} -> {}) with the clock reported running", last.time, h.time);
         }
         for e in ctrl.drain_events() {
-            println!("  event {:?} +{} at tick {}", e.code, e.count, e.time);
+            println!("  event {} +{} at tick {}", e.code, e.count, e.time);
         }
         last = h;
     }

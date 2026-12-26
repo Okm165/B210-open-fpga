@@ -151,6 +151,7 @@ use crate::ad9361::{
     MIN_RX_BANDWIDTH, MIN_TX_BANDWIDTH, RX_GAIN_STEP, TX_GAIN_STEP,
 };
 use crate::proto::Channels;
+use crate::units;
 
 // -- the file ---------------------------------------------------------------
 
@@ -283,8 +284,9 @@ pub enum Error {
     /// Not TOML, or not this schema (unknown key, wrong type, missing key).
     #[error("configuration: {0}")]
     Toml(String),
-    /// `key` = `value` lies outside `min ..= max`, in `unit`.
-    #[error("{key} = {value}: outside {min} ..= {max} {unit}")]
+    /// `key` = `value` lies outside `min` to `max` (inclusive), in `unit`.
+    #[error("{key} = {}: outside {} to {}", units::quantity(*.value, .unit), units::quantity(*.min, .unit),
+            units::quantity(*.max, .unit))]
     Range { key: String, value: f64, min: f64, max: f64, unit: &'static str },
     /// `key` = `value` dB is not a multiple of `step` dB.
     #[error("{key} = {value}: not a multiple of {step} dB")]
@@ -484,6 +486,27 @@ pub enum Change {
     Chains(Chains),
     /// A channel's gain, dB (tx: 89.75 dB minus the attenuation).
     Gain { direction: Dir, channel: usize, db: f64 },
+}
+
+/// A change as a reader says it: "rx LO 2.45 GHz", "tx ch1 gain 55.5 dB",
+/// "chains: rx ch0+ch1, tx off".
+impl std::fmt::Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let dir = |d: Dir| match d { Dir::Rx => "rx", Dir::Tx => "tx" };
+        let channels = |c: Channels| match (c.contains(0), c.contains(1)) {
+            (false, false) => "off", (true, false) => "ch0", (false, true) => "ch1", (true, true) => "ch0+ch1",
+        };
+        match self {
+            Change::Reference(Reference::Internal) => write!(f, "reference internal (the TCXO, free-running)"),
+            Change::Reference(Reference::External) => write!(f, "reference external (10 MHz at REF)"),
+            Change::Rate { hz } => write!(f, "rate {}", units::hz(*hz)),
+            Change::Bandwidth { direction, hz } => write!(f, "{} bandwidth {}", dir(*direction), units::hz(*hz)),
+            Change::Lo { direction, hz } => write!(f, "{} LO {}", dir(*direction), units::hz(*hz)),
+            Change::Chains(c) => write!(f, "chains: rx {}, tx {}", channels(c.rx), channels(c.tx)),
+            Change::Gain { direction, channel, db } =>
+                write!(f, "{} ch{channel} gain {}", dir(*direction), units::quantity(*db, "dB")),
+        }
+    }
 }
 
 /// What the radio holds; None: unknown (or, for a target, left as it is).
@@ -801,7 +824,7 @@ mod tests {
     #[test]
     fn messages_name_the_key_the_value_and_the_way_out() {
         let text = |r: Result<(), Error>| r.unwrap_err().to_string();
-        assert_eq!(text(with(|c| rx(c).lo_hz = 6_000_000_001.0)), "rx.lo_hz = 6000000001: outside 70000000 ..= 6000000000 Hz");
+        assert_eq!(text(with(|c| rx(c).lo_hz = 6_000_000_001.0)), "rx.lo_hz = 6.000000001 GHz: outside 70 MHz to 6 GHz");
         assert_eq!(text(with(|c| tx(c).ch0.as_mut().unwrap().gain_db = 0.1)), "tx.ch0.gain_db = 0.1: not a multiple of 0.25 dB");
         assert_eq!(text(with(|c| rx(c).ch0 = None)), "[rx] has no channel: add ch0 and/or ch1, or remove the section");
     }
@@ -1353,5 +1376,25 @@ mod tests {
         p.insert(0, mute(0));
         p.push(C::Gain { direction: DTx, channel: 0, db: 60.0 });
         assert!(check_plan(Some(&old), &g, &p).unwrap_err().contains("without a reason"));
+    }
+
+    /// U24: apply's plan printed Rust's Debug ("Chains(Chains { rx:
+    /// Channels(0), tx: Channels(0) })") and a range error raw Hz in range
+    /// syntax ("outside 70000000 ..= 6000000000 Hz"): both in words and
+    /// units a reader uses.
+    #[test]
+    fn changes_and_ranges_read_as_words() {
+        use crate::ad9361::Dir;
+        let plan = Config::changes(None, &Config::parse(include_str!("../examples/config.toml")).unwrap());
+        let words: Vec<String> = plan.iter().map(|c| c.to_string()).collect();
+        for w in &words {
+            assert!(!w.contains('{') && !w.contains("Channels(") && !w.contains("hz:"), "{w}");
+        }
+        assert!(words.contains(&"rx LO 2.45 GHz".to_string()), "{words:?}");
+        assert!(words.contains(&"rate 30.72 MHz".to_string()), "{words:?}");
+        assert_eq!(Change::Chains(Chains::NONE).to_string(), "chains: rx off, tx off");
+        assert_eq!(Change::Gain { direction: Dir::Tx, channel: 1, db: 55.5 }.to_string(), "tx ch1 gain 55.5 dB");
+        let e = Config::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 1e3\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n").unwrap_err();
+        assert_eq!(e.to_string(), "rx.lo_hz = 1 kHz: outside 70 MHz to 6 GHz");
     }
 }

@@ -100,6 +100,7 @@ pub struct Balance {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpurKind {
+    /// The tone's n-th harmonic.
     Harmonic(u32),
     /// A component at the tone's mirror frequency (an I/Q image or a real
     /// signal there - one capture cannot tell them apart).
@@ -113,6 +114,17 @@ pub struct Spur {
     /// relative to the tone (dBc) when there is one, else dBFS per bin
     pub db: f64,
     pub kind: SpurKind,
+}
+
+/// "harmonic 3", "mirror", "other".
+impl std::fmt::Display for SpurKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            SpurKind::Harmonic(n) => write!(f, "harmonic {n}"),
+            SpurKind::Mirror => write!(f, "mirror"),
+            SpurKind::Other => write!(f, "other"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -662,7 +674,7 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
         }
         let harmonic = r.spurs.iter().find(|s| matches!(s.kind, SpurKind::Harmonic(_)) && s.db > -60.0);
         if let Some(s) = harmonic {
-            out.push(format!("HARMONIC {:?} at {:.3} kHz, {:.1} dBc: nonlinearity - an overdriven stage (too much \
+            out.push(format!("HARMONIC ({}) at {:.3} kHz, {:.1} dBc: nonlinearity - an overdriven stage (too much \
                 gain before the ADC) or a test signal that is itself not a sine.", s.kind, s.freq / 1e3, s.db));
         }
         if let Some(s) = r.spurs.iter().find(|s| s.kind == SpurKind::Other && s.db > -60.0) {

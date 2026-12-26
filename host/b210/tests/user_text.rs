@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What the tools print is English, not the code's identifiers (U37: the
-//! messages and help said "sample_times" where they mean sample times).
+//! messages and help said "sample_times" where they mean sample times) or
+//! its syntax (U24: ranges as "70000000 ..= 6000000000 Hz").
 //! Read here: every string literal of the crate, the examples and the
 //! binaries, and the `///` lines of the binaries (clap prints them as
 //! help). An identifier in backticks in a doc line names code and is
@@ -80,7 +81,7 @@ fn no_identifier_reaches_a_reader() {
             }
             continued = !t.starts_with("//") && t.ends_with('\\') && t.matches('"').count() % 2 == 1 || continued && !t.contains('"');
             for s in texts {
-                for id in IDENTIFIERS {
+                for id in IDENTIFIERS.iter().chain(&[" ..= "]) {
                     if s.contains(id) {
                         found.push(format!("{}:{}: {}", f.strip_prefix(root).unwrap().display(), k + 1, line.trim()));
                     }

@@ -347,7 +347,7 @@ fn report_of(r: &quality::Report, origin: quality::Origin, band: (f64, f64)) -> 
     }
     for s in &r.spurs {
         let unit = if r.tone.is_some() { "dBc" } else { "dBFS/bin" };
-        println!("  spur      {} {:7.1} {unit}  {:?}", mhz(s.freq), s.db, s.kind);
+        println!("  spur      {} {:7.1} {unit}  {}", mhz(s.freq), s.db, s.kind);
     }
     if r.spurs.is_empty() {
         println!("  spur      none above the floor + {:.0} dB", quality::SPUR_DB);
