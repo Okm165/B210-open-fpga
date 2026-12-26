@@ -147,6 +147,8 @@ python3 -c 'import numpy as n,sys; (n.fromfile(sys.argv[1],"<i2").astype("f4")/2
   ports from the MIB. In file mode it does not search for the frame (the
   file must begin on a frame boundary) and assumes a PHICH resource of one
   where the MIB may say otherwise; the control channel then decodes nothing.
+  It reads SIB1's subframe only (5 of even frames): the SI messages need
+  SIB1's schedule (36.331 5.2.3), each in its own window.
 - GSM: gr-gsm's `grgsm_decode`.
 
 What these windows taught a decoder, on this board with base stations in
@@ -174,7 +176,10 @@ sight (18 windows over six bands, each captured three times):
   were each other's noise floor (SINR 0 .. -6 dB whatever the gain) and
   send SIB1 in the same subframe. A cell repeats its SIB1 unchanged every
   20 ms, so the repeats add: a cell that gave no SIB1 from single blocks
-  gave one every 100 ms once they were combined.
+  gave one every 100 ms once they were combined. Combine one message only:
+  two SI messages often share a size and a grant, and a buffer keyed by
+  those mixes them for good. SIB1's grant also repeats, so it serves the
+  transmissions whose control channel did not decode.
 - **How strong is enough.** LTE: the MIB in 98 .. 100 % of frames and SIB1
   every 20 ms from each carrier's strongest cell; a second cell 6 dB under
   it still names itself. GSM: every block from 6 dB SNR up. UMTS: every
