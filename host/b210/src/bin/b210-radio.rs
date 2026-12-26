@@ -101,7 +101,7 @@ fn main() -> Result<()> {
         Cmd::Apply { config, from } => {
             let new = load(&config)?;
             let old = from.as_deref().map(load).transpose()?;
-            apply(board, old.as_ref(), &new)?;
+            apply(board, old.as_ref(), &new)?.close()?;
         }
         Cmd::Scan { config, seconds } => {
             let cfg = load(&config)?;
@@ -148,6 +148,7 @@ fn main() -> Result<()> {
             let ok = pass.iter().flatten().filter(|p| **p).count();
             println!("{ok} of 256 points pass ({bits} bits each; a point at the window edge can pass or fail \
                       between runs); the chip's delays restored to {:#04x}", ad9361::RX_DELAYS);
+            radio.close()?;
             if ok == 0 { bail!("no delay pair carries the PRBS: the port is not working"); }
         }
         Cmd::Test { config, mode } => {
@@ -161,6 +162,7 @@ fn main() -> Result<()> {
             radio.set_test(test)?;
             println!("digital test mode {mode}: the AD9361 now drives its data port with it");
             println!("capture it with: b210 capture --source radio ...; any `apply` clears it");
+            radio.close()?;
         }
     }
     Ok(())
@@ -228,7 +230,7 @@ fn print_polls(polls: Vec<PollRecord>) {
 }
 
 /// Bring the chip up and apply `old` (if given), then `new`, every step
-/// printed; the radio. Dropping it mutes the transmitter.
+/// printed; the radio. `close` (or dropping it) mutes the transmitter.
 fn apply(board: Board, old: Option<&Config>, new: &Config) -> Result<Radio> {
     let mut configs = Vec::new();
     if let Some(old) = old {

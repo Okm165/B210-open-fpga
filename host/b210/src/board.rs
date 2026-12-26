@@ -10,8 +10,9 @@
 //!     .bring_up()  ->  Radio: the AD9361 reset, identified, initialised
 //!       .apply(cfg)    only the differences; any AD9361 error leaves the
 //!                      chip down and the next apply starts from reset
-//!       drop           the transmitter muted (a chip that is down: held
-//!                      in reset)
+//!       .close() / drop  the transmitter muted, or, if the chip is down
+//!                      or the mute fails, the chip held in reset;
+//!                      close reports a failure, drop cannot
 //!     .rx() / .split() Rx (and Tx), from a Board or a Radio
 //!       Rx::stream ->  RxStream: START .. END_OF_BURST, closed on drop
 //!       Tx::send       a tx burst, closed on any error
@@ -167,7 +168,7 @@ impl<T: Transport> Board<T> {
         }
         let Board { ctrl, rx, tx, depth, warnings, .. } = self;
         match Device::bring_up(ctrl) {
-            Ok(dev) => Ok(Radio { dev, rx, tx, depth }),
+            Ok(dev) => Ok(Radio { dev, rx, tx, depth, closed: false }),
             Err((e, ctrl)) => Err((e, Box::new(Board { image: None, ctrl, rx, tx, depth, warnings }))),
         }
     }
@@ -181,6 +182,8 @@ pub struct Radio<T: Transport = Nusb> {
     rx: T::In,
     tx: T::Out,
     depth: usize,
+    /// `close` ran: Drop does not quiesce again.
+    closed: bool,
 }
 
 impl<T: Transport> Radio<T> {
@@ -240,9 +243,17 @@ impl<T: Transport> Radio<T> {
     }
 
     /// Mute the transmitter (both tx gains to 0 dB, the maximum
-    /// attenuation); a chip that is down is held in reset. Dropping the
-    /// radio does this.
+    /// attenuation); a chip that is down, or whose mute fails, is held in
+    /// reset (`device::Error::QuiesceFailed` says which). Dropping the
+    /// radio does this; `close` does it and reports the outcome.
     pub fn quiesce(&mut self) -> Result<(), device::Error> {
+        self.dev.quiesce()
+    }
+
+    /// The checked way out: `quiesce`, its error returned (Drop can only
+    /// ignore it). The endpoints are released as on a drop.
+    pub fn close(mut self) -> Result<(), device::Error> {
+        self.closed = true;
         self.dev.quiesce()
     }
 
@@ -264,8 +275,11 @@ impl<T: Transport> Radio<T> {
 
 impl<T: Transport> Drop for Radio<T> {
     fn drop(&mut self) {
-        // best effort: nothing to report to on the way out
-        let _ = self.dev.quiesce();
+        // nothing to report to on the way out (`close` reports); a failed
+        // mute still ends with the chip held in reset (`quiesce`)
+        if !self.closed {
+            let _ = self.dev.quiesce();
+        }
     }
 }
 
@@ -746,6 +760,51 @@ mod tests {
         assert!(!model.commands[n + 5].starts_with(&lost));
         drop(model);
         assert_eq!(r.config(), Some(&cfg));
+    }
+
+    /// D2: a dropped radio leaves the transmitter muted or the chip held
+    /// in reset, never neither. Here the result of the first mute (tx
+    /// channel 0) never comes: the mute of channel 1 is not sent, and
+    /// channel 1 stays at its configured gain unless RESETB is held low.
+    #[test]
+    fn a_mute_that_fails_on_drop_holds_the_chip_in_reset() {
+        let cfg = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let (mut r, h) = radio(Faults::default());
+        r.apply(&cfg).unwrap();
+        let n = m(&h).commands.len();
+        m(&h).faults.drop_results = vec![n + 1];
+        drop(r);
+        let model = m(&h);
+        // the property: muted (359 = 0x167 on both channels) or in reset
+        let muted = [0x073, 0x074, 0x075, 0x076].map(|a| model.ad(a)) == [0x67, 0x01, 0x67, 0x01];
+        assert!(muted || model.radio == 0, "tx attenuations {:?}, radio {}", [0x073, 0x074, 0x075, 0x076].map(|a| model.ad(a)), model.radio);
+        assert_eq!(model.radio, 0, "the chip held in reset");
+        assert_eq!(model.commands.last().unwrap(), &[Op::Write { addr: regs::RADIO, data: 0 }]);
+        drop(model);
+        // close: the same, and the failure reported; Drop adds nothing
+        let (mut r, h) = radio(Faults::default());
+        r.apply(&cfg).unwrap();
+        let n = m(&h).commands.len();
+        m(&h).faults.drop_results = vec![n + 1];
+        let e = r.close().unwrap_err();
+        assert!(matches!(e, device::Error::QuiesceFailed { reset: None, .. }), "{e}");
+        assert!(e.to_string().contains("held in reset instead"), "{e}");
+        let model = m(&h);
+        assert_eq!(model.radio, 0);
+        assert_eq!(model.commands.len(), n + 2, "the lost mute, the reset; nothing on drop");
+        drop(model);
+        // negative control: no fault, both channels muted (359 = 0x167),
+        // the chip left running
+        let (mut r, h) = radio(Faults::default());
+        r.apply(&cfg).unwrap();
+        drop(r);
+        let model = m(&h);
+        assert_eq!([0x073, 0x074, 0x075, 0x076].map(|a| model.ad(a)), [0x67, 0x01, 0x67, 0x01]);
+        assert_eq!(model.radio, device::RUN);
+        drop(model);
+        let (mut r, _h) = radio(Faults::default());
+        r.apply(&cfg).unwrap();
+        r.close().unwrap();
     }
 
     /// Finding 5 through the fake FPGA: the frames reach SPI device 1 in

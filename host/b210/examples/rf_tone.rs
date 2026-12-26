@@ -161,6 +161,8 @@ fn main() -> Result<()> {
         println!("  {packets} tx packets, {:.0} ms", 1e3 * begin.elapsed().as_secs_f64());
         tone_db.push((g, tone));
     }
+    // the transmitter muted, or the chip held in reset; a failure said
+    radio.close()?;
     // A known tone steps with the gain (about 1 dB per dB, the gain table's
     // calibration); a flat column means the tone never reached the ADC (no
     // coupling, wrong port, or TX off). Only levels above -100 dBFS are the

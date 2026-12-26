@@ -14,8 +14,9 @@
 //! its memo are dropped, the configuration is unknown, and the next
 //! `apply` starts from the RESETB pulse (reset, id, init) instead of
 //! trusting a state half written. `quiesce` mutes the transmitter (both tx
-//! gains to 0 dB, the maximum attenuation; a chip that is down is held in
-//! reset instead): what `board::Radio` does when dropped.
+//! gains to 0 dB, the maximum attenuation; a chip that is down, or whose
+//! mute fails at any step, is held in reset instead): what `board::Radio`
+//! does when dropped or closed.
 //!
 //! # The bus
 //!
@@ -376,6 +377,17 @@ pub enum Error {
     ProductId(u8),
     #[error("the AD9361 is not configured after an earlier error or a reset; `apply` a configuration (it brings the chip up again) first")]
     Down,
+    /// Muting the transmitter failed; `reset` None: the chip is held in
+    /// reset instead (the transmitter off), else that failed too.
+    #[error("muting the transmitter failed ({mute}); {}", held(.reset.as_deref()))]
+    QuiesceFailed { mute: Box<Error>, reset: Option<Box<Error>> },
+}
+
+fn held(reset: Option<&Error>) -> String {
+    match reset {
+        None => "the AD9361 is held in reset instead".into(),
+        Some(e) => format!("holding the AD9361 in reset failed too ({e}): the transmitter may be on"),
+    }
 }
 
 /// `regs::RADIO` or `regs::BANDS` as not known: no value the FPGA holds,
@@ -686,11 +698,22 @@ impl<E: Exec> Device<E> {
     /// Mute the transmitter: both tx gains to 0 dB, the maximum attenuation
     /// (89.75 dB), the chip's state after bring-up; the configuration
     /// remembered says so. A chip that is down (its state unknown) is held
-    /// in reset instead: then nothing of it runs.
+    /// in reset instead: then nothing of it runs. A mute that fails at any
+    /// step (a channel may be left at its gain) also holds the chip in
+    /// reset, and is reported as `Error::QuiesceFailed`: the transmitter
+    /// ends muted or in reset, never neither, unless the reset fails too.
     pub fn quiesce(&mut self) -> Result<(), Error> {
         if let Chip::Down(_) = self.chip {
             return self.hold_reset();
         }
+        let Err(mute) = self.mute() else { return Ok(()) };
+        let reset = self.hold_reset().err();
+        Err(Error::QuiesceFailed { mute: Box::new(mute), reset: reset.map(Box::new) })
+    }
+
+    /// Both tx attenuations to the maximum, the configuration remembered
+    /// updated; on an error the chip is down (`on_chip`).
+    fn mute(&mut self) -> Result<(), Error> {
         for channel in 0..2 {
             self.on_chip(|ad| ad.set_gain(Dir::Tx, channel, 0.0))?;
         }

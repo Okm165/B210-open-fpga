@@ -434,6 +434,7 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
     }
     if bad_headers > 0 { let _ = write!(counters, ", {bad_headers} bad headers"); }
     if bad_transfers > 0 { let _ = write!(counters, ", {bad_transfers} bad transfers"); }
+    radio.close()?;
     Ok(Done { seconds, counters })
 }
 
