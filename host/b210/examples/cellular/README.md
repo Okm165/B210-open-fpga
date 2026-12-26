@@ -100,8 +100,9 @@ b210-plot /tmp/b20_ch0.raw --view spectrum --lo -15e6 --hi -5e6            # 791
 ```
 
 The file is little-endian i16 I, Q pairs, codes -2048 .. 2047; its `.toml`
-sidecar has the rate. The LO is not in it: keep the configuration with the
-capture. `b210 capture` refuses a clipped ADC and a stream that lost sample
+sidecar has the rate and `start_unix_s`, the UTC of the first sample by the
+host clock (from the first packet's arrival: milliseconds late). The LO is
+not in it: keep the configuration with the capture. `b210 capture` refuses a clipped ADC and a stream that lost sample
 times (exit 1), so a capture that exists is whole. On a host loaded with
 other work a stream can still lose sample times now and then: take it
 again.
@@ -144,11 +145,10 @@ python3 -c 'import numpy as n,sys; (n.fromfile(sys.argv[1],"<i2").astype("f4")/2
 - Messages, any standard: [pycrate](https://github.com/pycrate-org/pycrate)
   holds 3GPP's RRC grammars and GSM layer 3, bytes to named fields.
 - LTE SIBs: srsRAN 4G's `pdsch_ue -i FILE`, given the cell id, width and
-  ports from the MIB. In file mode it does not search for the frame (the
-  file must begin on a frame boundary) and assumes a PHICH resource of one
-  where the MIB may say otherwise; the control channel then decodes nothing.
-  It reads SIB1's subframe only (5 of even frames): the SI messages need
-  SIB1's schedule (36.331 5.2.3), each in its own window.
+  ports from the MIB. In file mode the file must begin on a frame boundary
+  and the PHICH resource is assumed to be one, and it reads SIB1's subframe
+  only: the SI messages need SIB1's schedule (36.331 5.2.3), each in its own
+  window.
 - GSM: gr-gsm's `grgsm_decode`.
 
 What these windows taught a decoder, on this board with base stations in
@@ -200,6 +200,11 @@ sight (18 windows over six bands, each captured three times):
   schedules the SI messages in the same way. Two traps: an SI message keeps
   one scrambling sequence for 4 subframes (FDD; SIB1-BR for 1), and
   `si-Narrowband` counts from 1. Both need the turbo code.
+- **The network keeps time for you.** SIB1-BR carries the hyper frame
+  number, so (H-SFN x 1024 + SFN) x 10 ms is the network's clock mod
+  10485.76 s. Every cell here counted GPS time (frame 0 at the GPS epoch,
+  GPS = UTC + 18 s): a check of a capture's own timestamp to the
+  millisecond, and of the host clock with it.
 - **NB-IoT sits at the edges.** One 180 kHz block, stand-alone in a GSM
   channel or in an LTE carrier's guard band, megahertz from that carrier's
   centre: search its NPSS at every 100 kHz raster point of the window, not
@@ -213,7 +218,12 @@ sight (18 windows over six bands, each captured three times):
   that points at a CORESET 0 sends SIB1 there, even when it bars phones
   from camping. Every such SIB1 here decoded but one, whose cell sat 15 dB
   under a co-channel neighbour. Every SIB1 on the air came as RV 0, the
-  redundancy version that decodes alone.
+  redundancy version that decodes alone. A SIB1 without a tracking area
+  code says the same as k_SSB 31: "the cell only supports PSCell/SCell
+  functionality" (38.331, PLMN-IdentityInfo), a carrier to add under LTE,
+  never one to camp on. From the LTE side, SIB2's optional
+  `upperLayerIndication-r15` marks the cells NR may be added under; a
+  network may leave it out and still run NR.
 
 Stay with what a cell says of itself. Paging and dedicated channels carry
 subscribers' identities, which telecommunications secrecy protects
