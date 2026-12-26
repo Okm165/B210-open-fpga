@@ -27,7 +27,9 @@
 //!
 //! Units: each column is the strongest of its bins, dBFS per bin (0 dBFS: a
 //! full-scale complex tone), so a narrow carrier shows at any zoom and the
-//! trace, peak and floor compare directly. The line over the trace is the
+//! trace, peak and floor compare directly. The peak is the strongest bin
+//! outside the window's main lobe around the LO, which holds the receiver's
+//! own DC. The line over the trace is the
 //! recent maximum, falling HOLD dB a second: a short transmission stays visible. The floor is the median bin; rms is
 //! the sum of every bin (Parseval), the whole band whatever the zoom.
 
@@ -653,7 +655,13 @@ impl Picture {
         }).collect();
         let first = edge(0).min(n - 1);
         let shown = first..edge(columns).max(first + 1);
-        let peak = shown.clone().max_by(|a, b| sum.power[*a].total_cmp(&sum.power[*b])).unwrap_or(n / 2);
+        // The bins in the window's main lobe around the LO (bin n/2) hold the
+        // receiver's own DC (offset, LO leakage; the chip's DC tracking
+        // removes any signal there): no received signal, so never the peak.
+        let louder = |a: &usize, b: &usize| sum.power[*a].total_cmp(&sum.power[*b]);
+        let loudest = shown.clone().max_by(louder).unwrap_or(n / 2);
+        let signal = shown.clone().filter(|k| k.abs_diff(n / 2) > dsp::LOBE).max_by(louder);
+        let peak = signal.unwrap_or(loudest);
         let mut sorted = sum.power[shown].to_vec();
         let middle = sorted.len() / 2;
         let floor = mean(*sorted.select_nth_unstable_by(middle, f64::total_cmp).1);
@@ -665,14 +673,21 @@ impl Picture {
         let between = if curve < 0.0 { (0.5 * (l - r) / curve).clamp(-0.5, 0.5) } else { 0.0 };
         self.peak = v.lo() + (peak as f64 - (n / 2) as f64 + between) * df;
         let digits = (7.0 - df.log10()).ceil().clamp(3.0, 6.0) as usize; // a tenth of a bin
+        let peak_text = if signal.is_some() {
+            format!("peak {:.digits$} MHz {top:.1}", self.peak / 1e6)
+        } else {
+            format!("no signal outside the LO's own DC ({top:.1})")
+        };
         self.numbers = format!(
-            "{}peak {:.digits$} MHz {top:.1}  floor {floor:.1} dBFS  bin {}  RBW {}  rms {:.1} dBFS",
+            "{}{peak_text}  floor {floor:.1} dBFS  bin {}  RBW {}  rms {:.1} dBFS",
             if sum.clipped == 0 { String::new() }
             else { format!("CLIPPING {:.4}%: lower the gain   ", 100.0 * sum.clipped as f64 / sum.values as f64) },
-            self.peak / 1e6, hz(df), hz(df * 10f64.powf(-dsp::peak_bin_db() / 10.0)), mean(sum.power.iter().sum())
+            hz(df), hz(df * 10f64.powf(-dsp::peak_bin_db() / 10.0)), mean(sum.power.iter().sum())
         );
-        // multiples of 5 dB around floor and peak, at least 20 dB apart
-        let (lo, hi) = (((floor - 3.0) / 5.0).floor() * 5.0, ((top + 3.0) / 5.0).ceil() * 5.0);
+        // multiples of 5 dB around floor and the strongest bin shown (the DC
+        // included: the trace is drawn whole), at least 20 dB apart
+        let top_shown = mean(sum.power[loudest]);
+        let (lo, hi) = (((floor - 3.0) / 5.0).floor() * 5.0, ((top_shown + 3.0) / 5.0).ceil() * 5.0);
         let (lo, hi) = self.axis.map_or((lo, hi), |(l, h)| (lo.min(l), hi.max(h)));
         self.axis = Some((lo, hi.max(lo + 20.0)));
         self.hold.iter_mut().zip(&row).for_each(|(h, r)| *h = r.max(*h - self.fall));
@@ -945,6 +960,34 @@ mod tests {
         assert!((p.hold[at] - (burst - HOLD)).abs() < 1e-6, "{} after {burst}", p.hold[at]);
         assert!(p.rows[0][at] < burst - 50.0);
         assert!(p.draw(&v, &Shared::default(), (106, 30), false, true).contains('─'));
+    }
+
+    /// U5: the bins around the LO hold the receiver's own DC (offset, LO
+    /// leakage; the chip's DC tracking removes any signal there): no
+    /// received signal, so not the peak, which is what `p` centres. Here
+    /// a DC spike 20 dB over a tone 100 bins up: the tone is the peak.
+    #[test]
+    fn the_los_own_dc_is_not_the_peak() {
+        let v = view(TWO);
+        let n = 1 << 14;
+        let df = v.cfg.rate_hz / n as f64;
+        let mut power = vec![1e-3; n];
+        power[n / 2] = 1e3;
+        power[n / 2 + 1] = 1e2;
+        power[n / 2 + 100] = 10.0;
+        let mut p = Picture::new(&cli(&[]));
+        p.add(&Sum { view: v.id, power, blocks: 1, clipped: 0, values: 2 }, &v, 100);
+        assert!((p.peak - (v.lo() + 100.0 * df)).abs() < df, "peak {} MHz, the LO {} MHz", p.peak / 1e6, v.lo() / 1e6);
+        // the axis still holds the DC: the trace is not cut off
+        assert!(p.axis.unwrap().1 >= dsp::dbfs(1e3));
+        // negative control: a view of nothing but the LO's DC says so
+        let mut power = vec![0.0; n];
+        power[n / 2] = 1e3;
+        let mut narrow = v.clone();
+        narrow.span = 8.0 * df;
+        let mut p = Picture::new(&cli(&[]));
+        p.add(&Sum { view: v.id, power, blocks: 1, clipped: 0, values: 2 }, &narrow, 100);
+        assert!(p.numbers.contains("the LO's own DC"), "{}", p.numbers);
     }
 
     /// U4: without a terminal nothing wraps a line, so the header is printed
