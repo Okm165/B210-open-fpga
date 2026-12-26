@@ -119,6 +119,15 @@ segments every 0.64 .. 1.28 s; GSM cycles its System Information in 1.9 s
 repeats its SSB every 20 ms. 3 s holds an LTE band's broadcast, 4 s
 UMTS's, 8 s four GSM cycles, 1 s every beam's MIB.
 
+Except the slow lists. GSM's SI2quater (where a phone goes next: the UMTS
+scrambling codes and LTE carriers with their priorities and thresholds)
+comes in up to 16 parts, one per 1.9 .. 3.8 s as it takes turns in its
+slot: a cell sending 10 parts needs about 40 s. A weak UMTS cell's 13
+segment neighbour list completes only over many repetitions. For those,
+record long but narrow: a rate that covers just the carriers wanted
+(15.36 MS/s holds 75 GSM channels at 61 MB/s; 7.68 MS/s one UMTS carrier),
+so 40 s stays a few GB and within what the writer keeps up with.
+
 ## Decode
 
 | | Finding the cell | What it says of itself | Where |
