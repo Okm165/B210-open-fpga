@@ -823,12 +823,12 @@ impl<B: Bus> Ad9361<B> {
         self.reprogram_gains()?;
         if (last_cal - f).abs() > CAL_WINDOW {
             match dir {
-                Dir::Rx => {
+                Dir::Rx => self.with_chains_on(Dir::Rx, |d| {
                     // the single-shot rx quadrature calibration is left out
                     // while IQ tracking runs (always, here)
-                    self.calibrate_rf_dc()?;
-                    self.w(0x18B, 0xAD)?; // rx BB DC tracking on
-                }
+                    d.calibrate_rf_dc()?;
+                    d.w(0x18B, 0xAD) // rx BB DC tracking on
+                })?,
                 Dir::Tx => self.calibrate_tx_quadrature()?,
             }
             self.cal_lo[d] = f;
@@ -850,11 +850,18 @@ impl<B: Bus> Ad9361<B> {
                 Ok(index as f64)
             }
             Dir::Tx => {
-                // bit 6 of 0x077 / 0x07C: the attenuation word takes effect at once
-                self.writes(&[(0x077, 0x40), (0x07C, 0x40)])?;
+                // The word is two registers: applied one write at a time it
+                // passes through a mix of old and new (0x0EF -> 0x100 through
+                // 0x000, 0 dB). So it is latched and applied whole (ADI
+                // ad9361_set_tx_atten; UHD after 3.15, 6c8f24a9ca): the clear
+                // of "Mask Clr Atten Update" (0x077 bit 6) lets the chip end
+                // an update, "Immediately Update TPC Atten" (0x07C bit 6) is
+                // cleared so that the two writes only latch, and set to apply
+                // them (UG-570 p. 55; module header, changes from UHD).
+                self.writes(&[(0x077, 0x00), (0x07C, 0x00)])?;
                 let a = atten_word(value);
                 let reg = [0x073, 0x075][channel];
-                self.writes(&[(reg, a as u8), (reg + 1, (a >> 8) as u8 & 1)])?;
+                self.writes(&[(reg, a as u8), (reg + 1, (a >> 8) as u8 & 1), (0x07C, 0x40)])?;
                 Ok(MAX_TX_GAIN - a as f64 / 4.0)
             }
         }
@@ -1344,19 +1351,49 @@ impl<B: Bus> Ad9361<B> {
         Ok(())
     }
 
+    /// Run `f`, a calibration observing through the receive path, with
+    /// both rx chains on (0x003 bits 7:6), and for `Dir::Tx` both tx chains
+    /// too (0x002 bits 7:6); the chains as they were afterwards. A chain
+    /// that is off calibrates nothing: UHD's init and rate change run every
+    /// calibration with the four chains on (setup_rates), UHD after 3.15
+    /// enables the rx chains around tune()'s RF DC calibration
+    /// (2e56d3f858), and the TX quadrature calibration measures its tone
+    /// through the rx path (UG-570 p. 13: the tone must lie in the rx
+    /// filter). On an error nothing is restored: the chip is then reset
+    /// before its next use (`device`).
+    /// Only a register with a chain off is written.
+    fn with_chains_on(&mut self, dir: Dir, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let all = CHAIN1 | CHAIN2;
+        let mut off: Vec<(u16, u8)> = Vec::with_capacity(2);
+        if dir == Dir::Tx && self.txfilt & all != all {
+            off.push((0x002, self.txfilt));
+        }
+        if self.rxfilt & all != all {
+            off.push((0x003, self.rxfilt));
+        }
+        for &(reg, filt) in &off {
+            self.w(reg, filt | all)?;
+        }
+        f(self)?;
+        self.writes(&off)
+    }
+
     /// UHD _calibrate_tx_quadrature(), in ALERT: tracking off, then TX A and
-    /// TX B (0x004 bit 6) each calibrated, the port restored.
+    /// TX B (0x004 bit 6) each calibrated, the port restored; with every
+    /// chain on (`with_chains_on`).
     fn calibrate_tx_quadrature(&mut self) -> Result<()> {
         self.check(ENSM_STATE, 0x0F, STATE_ALERT)?;
-        self.w(0x169, 0xC0)?;
-        let inputsel = self.inputsel;
-        for port in [self.inputsel & 0xBF, self.inputsel | 0x40] {
-            self.inputsel = port;
-            self.w(0x004, port)?;
-            self.tx_quadrature_routine()?;
-        }
-        self.inputsel = inputsel;
-        self.w(0x004, inputsel)
+        self.with_chains_on(Dir::Tx, |d| {
+            d.w(0x169, 0xC0)?;
+            let inputsel = d.inputsel;
+            for port in [d.inputsel & 0xBF, d.inputsel | 0x40] {
+                d.inputsel = port;
+                d.w(0x004, port)?;
+                d.tx_quadrature_routine()?;
+            }
+            d.inputsel = inputsel;
+            d.w(0x004, inputsel)
+        })
     }
 
     /// UHD _tx_quadrature_cal_routine(): the calibrated NCO frequency bits
@@ -1639,6 +1676,101 @@ mod tests {
             d.enable_rx_iq_tracking().unwrap();
         }
         assert_eq!(m.regs[0x169], 0xCF);
+    }
+
+    /// The transmit attenuation the chip applies, per channel, as a write
+    /// log drives it, under the worst reading of UG-570 p. 55 and UG-671
+    /// (0x07C bit 6 "Immediately Update TPC Atten", 0x077 bit 6 "Mask Clr
+    /// Atten Update"):
+    /// - while 0x07C bit 6 is set, a write to an attenuation register
+    ///   (0x073 .. 0x076) takes effect at once: the word applied is then
+    ///   what the two registers hold, half old, half new;
+    /// - a write of 0x07C with bit 6 set applies both channels' words;
+    /// - the bit stays set until 0x07C is written with it clear (whether
+    ///   the chip clears it itself after an update is not relied on);
+    /// - a write sending the ENSM to FDD (0x014 bit 5) applies the words
+    ///   (the update "at the next ALERT cycle").
+    ///
+    /// The chip's reset state is taken at its worst too: immediate update on.
+    struct Tpc {
+        immediate: bool,
+        regs: [u8; 4],
+        applied: [u16; 2],
+    }
+
+    impl Tpc {
+        fn new() -> Tpc {
+            Tpc { immediate: true, regs: [0; 4], applied: [0; 2] }
+        }
+
+        fn words(&self) -> [u16; 2] {
+            [0, 1].map(|c| (self.regs[2 * c] as u16) | ((self.regs[2 * c + 1] as u16 & 1) << 8))
+        }
+
+        /// One access; the words applied after it.
+        fn step(&mut self, a: &Access) -> [u16; 2] {
+            if let Access::Write { reg, value } = *a {
+                match reg {
+                    0x073..=0x076 => {
+                        self.regs[(reg - 0x073) as usize] = value;
+                        if self.immediate {
+                            self.applied = self.words();
+                        }
+                    }
+                    0x07C => {
+                        self.immediate = value & 0x40 != 0;
+                        if self.immediate {
+                            self.applied = self.words();
+                        }
+                    }
+                    ENSM_CTRL if value & 0x20 != 0 => self.applied = self.words(),
+                    _ => {}
+                }
+            }
+            self.applied
+        }
+    }
+
+    /// Finding 1 (theory-ad9361 P4, C3): a tx gain change never passes
+    /// through less attenuation than the lesser of the old and the new, on
+    /// either channel, for every (old, new) pair of attenuation words; and
+    /// it takes effect. UHD 3.15's order (0x077 = 0x07C = 0x40, then the low
+    /// byte, then bit 8) applied 0x0EF -> 0x100 as 0x000 on the way: 0 dB
+    /// attenuation, full power, for one SPI write.
+    #[test]
+    fn tx_attenuation_changes_are_monotone_safe() {
+        let mut m = Mock::settled();
+        let mut d = Ad9361::init(&mut m).unwrap();
+        let mut tpc = Tpc::new();
+        for a in &d.bus().log {
+            tpc.step(a);
+        }
+        d.bus().log.clear();
+        let gain = |word: u16| MAX_TX_GAIN - word as f64 / 4.0;
+        let mut now = tpc.applied;
+        for channel in 0..2 {
+            for old in 0..=359u16 {
+                for new in 0..=359u16 {
+                    for to in [old, new] {
+                        d.set_gain(Dir::Tx, channel, gain(to)).unwrap();
+                        let mut want = now;
+                        want[channel] = to;
+                        let log = std::mem::take(&mut d.bus().log);
+                        for a in &log {
+                            let applied = tpc.step(a);
+                            for c in 0..2 {
+                                let floor = now[c].min(want[c]);
+                                assert!(applied[c] >= floor,
+                                        "tx{c}: {:#05x} -> {:#05x} applied {:#05x} at {a:?} in {log:?}",
+                                        now[c], want[c], applied[c]);
+                            }
+                        }
+                        assert_eq!(tpc.applied, want, "the new attenuation applied: {log:?}");
+                        now = want;
+                    }
+                }
+            }
+        }
     }
 
     #[test]

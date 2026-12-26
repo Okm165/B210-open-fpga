@@ -935,6 +935,76 @@ mod tests {
         assert_eq!(spi_writes(&ops, 0x169).last(), Some(&0xCF));
     }
 
+    /// Where a calibration that observes through the receive path started
+    /// in a state it cannot calibrate: the chip not in ALERT, an rx chain
+    /// off (0x003 bits 7:6), and for the TX quadrature calibration a tx
+    /// chain off (0x002 bits 7:6). The register values are those written,
+    /// the ENSM state the one the last 0x014 write sent it to (as
+    /// `mock::settled` answers).
+    fn calibrations_out_of_state(ops: &[Op]) -> Vec<String> {
+        const CAL_CTRL: u16 = 0x016;
+        const OBSERVED: u8 = 0x01 | 0x02 | 0x10 | 0x20; // BB DC, RF DC, TX quad, RX quad
+        let mut regs = [0u8; 1024];
+        let mut out = Vec::new();
+        for op in ops {
+            let Op::Spi { device: 0, word } = *op else { continue };
+            if word & 0x80_0000 == 0 {
+                continue;
+            }
+            let (reg, value) = ((word >> 8 & 0x3FF) as u16, word as u8);
+            regs[reg as usize] = value;
+            if reg != CAL_CTRL || value & OBSERVED == 0 {
+                continue;
+            }
+            let ensm = mock::settled(0x017, &regs);
+            if ensm != 0x05 {
+                out.push(format!("calibration {value:#04x} in ENSM state {ensm:#x}"));
+            }
+            if regs[0x003] & 0xC0 != 0xC0 {
+                out.push(format!("calibration {value:#04x} with rx chains 0x003 = {:#04x}", regs[0x003]));
+            }
+            if value & 0x10 != 0 && regs[0x002] & 0xC0 != 0xC0 {
+                out.push(format!("calibration {value:#04x} with tx chains 0x002 = {:#04x}", regs[0x002]));
+            }
+        }
+        out
+    }
+
+    /// Finding 2 (theory-ad9361 P5, C4): the RF DC offset calibration
+    /// measures the receive path, and the TX quadrature calibration
+    /// observes its tone through it; with the chains off they calibrate
+    /// nothing. UHD's own init and rate change run every calibration with
+    /// all four chains on (setup_rates), and UHD after 3.15 enables the rx
+    /// chains around tune()'s RF DC calibration (2e56d3f858). Our plan
+    /// switches chains off before the LOs (config.rs step 2), so a retune
+    /// with chains off or partly off must still calibrate with them on.
+    #[test]
+    fn every_calibration_runs_in_alert_with_its_chains_on() {
+        let configs = [
+            // rx only, fresh: chains off (step 2), LO 800 -> 100 MHz recalibrates
+            "rate_hz = 30.72e6\n[rx]\nlo_hz = 100e6\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n",
+            // one rx chain kept on, LO moved by more than 100 MHz
+            "rate_hz = 30.72e6\n[rx]\nlo_hz = 2.4e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n",
+            // tx only: the tx quadrature calibration with no rx chain
+            "rate_hz = 30.72e6\n[tx]\nlo_hz = 900e6\nbandwidth_hz = 10e6\nch0 = { gain_db = 10 }\n",
+            "rate_hz = 30.72e6\n[tx]\nlo_hz = 2.4e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 10 }\n",
+            include_str!("../examples/config.toml"),
+            "rate_hz = 20e6\n[rx]\nlo_hz = 5.8e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 20 }\n[tx]\nlo_hz = 600e6\nbandwidth_hz = 10e6\nch0 = { gain_db = 0 }\n",
+        ];
+        let mut f = Fpga::new(mock::settled);
+        {
+            let mut d = Device::bring_up(&mut f).unwrap();
+            for cfg in configs {
+                d.apply(&Config::parse(cfg).unwrap()).unwrap();
+            }
+        }
+        let ops = f.ops();
+        let cals = ops.iter().filter(|op| matches!(op, Op::Spi { device: 0, word } if word >> 8 & 0x3FF == 0x016 && word & 0x80_0000 != 0)).count();
+        assert!(cals > 20, "{cals} calibrations: the sequence ran");
+        let bad = calibrations_out_of_state(&ops);
+        assert!(bad.is_empty(), "{} of {cals}:\n{}", bad.len(), bad.join("\n"));
+    }
+
     #[test]
     fn apply_runs_the_example_and_then_only_differences() {
         let example = Config::parse(include_str!("../examples/config.toml")).unwrap();

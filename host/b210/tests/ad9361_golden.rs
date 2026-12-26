@@ -183,78 +183,184 @@ fn rust_and_golden(name: &str) -> (Vec<Line>, Vec<Line>) {
     (actual, first_commands(&golden, n).to_vec())
 }
 
-fn rust(name: &str) -> Vec<Line> {
-    rust_and_golden(name).0
-}
-
 const UHD_ATTEN: [Line; 4] = [Line::W(0x073, 0), Line::W(0x074, 0), Line::W(0x075, 0), Line::W(0x076, 0)];
 const OUR_ATTEN: [Line; 4] = [Line::W(0x073, 0x67), Line::W(0x074, 0x01), Line::W(0x075, 0x67), Line::W(0x076, 0x01)];
-/// UHD writes the board's data-port delays 0x0F/0x0F in init; ours is the
-/// measured eye's midpoint (ad9361::RX_DELAYS): data 9, clock 0.
-const UHD_RX_DELAY: Line = Line::W(0x006, 0x0F);
-const OUR_RX_DELAY: Line = Line::W(0x006, 0x09);
 
-/// The lines of each `init` that ours replaces, with their length: one run
-/// of the four attenuation writes and one rx delay write per init.
-fn deviations(golden: &[Line]) -> Result<Vec<(usize, usize)>, String> {
-    let mut found = Vec::new();
-    let mut block = String::new();
-    let mut atten = 0;
-    let mut delay = 0;
-    for (i, l) in golden.iter().enumerate() {
-        if let Line::Cmd(c) = l {
-            if block == "init" && (atten != 1 || delay != 1) {
-                return Err(format!("init of {block}: {atten} attenuation runs, {delay} delay writes"));
+/// What the comparison knows at a difference: the command it is in, and
+/// what each driver has written to each register so far.
+struct Ctx {
+    cmd: String,
+    uhd: [Option<u8>; 1024],
+    ours: [Option<u8>; 1024],
+}
+
+impl Ctx {
+    fn new() -> Ctx {
+        Ctx { cmd: String::new(), uhd: [None; 1024], ours: [None; 1024] }
+    }
+
+    fn see(&mut self, uhd: &[Line], ours: &[Line]) {
+        for (lines, theirs) in [(uhd, false), (ours, true)] {
+            for l in lines {
+                match l {
+                    Line::Cmd(c) => self.cmd = c.clone(),
+                    Line::W(r, v) => {
+                        let regs = if theirs { &mut self.ours } else { &mut self.uhd };
+                        regs[*r as usize] = Some(*v);
+                    }
+                    _ => {}
+                }
             }
-            (block, atten, delay) = (c.clone(), 0, 0);
-        }
-        if block == "init" && golden[i..].starts_with(&UHD_ATTEN) {
-            found.push((i, 4));
-            atten += 1;
-        } else if block == "init" && *l == UHD_RX_DELAY {
-            found.push((i, 1));
-            delay += 1;
         }
     }
-    if block == "init" && (atten != 1 || delay != 1) {
-        return Err(format!("init of {block}: {atten} attenuation runs, {delay} delay writes"));
+
+    /// Our write of `reg` with UHD's value | `or`, if UHD wrote it.
+    fn w(&self, reg: u16, or: u8) -> Option<Line> {
+        self.uhd[reg as usize].map(|v| Line::W(reg, v | or))
     }
-    Ok(found)
+
+    /// Ours holds another value in `reg` than UHD's.
+    fn differs(&self, reg: u16) -> bool {
+        self.uhd[reg as usize] != self.ours[reg as usize]
+    }
 }
 
-/// UHD's trace with the allowed difference applied: what ours must equal.
-fn ours(golden: &[Line]) -> Vec<Line> {
-    let mut out = golden.to_vec();
-    for (i, n) in deviations(golden).unwrap() {
-        if n == 1 {
-            out[i] = OUR_RX_DELAY;
-        } else {
-            out[i..i + n].clone_from_slice(&OUR_ATTEN);
-        }
-    }
-    out
+/// One way ours may differ from UHD 3.15's trace, by design (the driver's
+/// module header, changes from UHD). `matches` is asked only where the two
+/// traces differ, with the rest of each; it accounts for the next `k` lines
+/// of UHD's and `m` lines of ours, or for nothing (None). Each one checks
+/// its lines exactly: a value it does not name must equal UHD's.
+struct Exception {
+    name: &'static str,
+    /// The accesses it changes.
+    accesses: &'static str,
+    /// Why, with the reference.
+    reason: &'static str,
+    matches: fn(&Ctx, &[Line], &[Line]) -> Option<(usize, usize)>,
 }
 
-/// Ok, or where the sequences first differ, with the command it belongs to.
-fn compare(expected: &[Line], actual: &[Line]) -> Result<(), String> {
-    let n = expected.iter().zip(actual).take_while(|(a, b)| a == b).count();
-    if n == expected.len() && n == actual.len() {
-        return Ok(());
+const EXCEPTIONS: &[Exception] = &[
+    Exception {
+        name: "init_tx_attenuation",
+        accesses: "init: W 073..076 = 00 00 00 00 -> 67 01 67 01",
+        reason: "UHD's initialize() writes 0 dB attenuation (its comment says 10 dB) and enters FDD with TX1 on: \
+                 full power until a gain is set. Ours: the maximum, 359 x 0.25 dB = 89.75 dB (the driver's tx gain 0).",
+        matches: |c, u, o| (c.cmd == "init" && u.starts_with(&UHD_ATTEN) && o.starts_with(&OUR_ATTEN)).then_some((4, 4)),
+    },
+    Exception {
+        name: "init_rx_delay",
+        accesses: "init: W 006 0f -> 09",
+        reason: "the data port's rx clock/data delay: the measured eye's midpoint, data 9 at clock 0 \
+                 (ad9361::RX_DELAYS), not UHD's 15, one step from the failing edge.",
+        matches: |c, u, o| (c.cmd == "init" && u.first() == Some(&Line::W(0x006, 0x0F)) && o.first() == Some(&Line::W(0x006, 0x09))).then_some((1, 1)),
+    },
+    Exception {
+        name: "tx_attenuation_latched",
+        accesses: "tx gain: W 077 40, W 07c 40, W r a, W r+1 b -> W 077 00, W 07c 00, W r a, W r+1 b, W 07c 40 (r = 073 tx1, 075 tx2)",
+        reason: "UHD 3.15 applies each byte of the 9-bit word as it is written (immediate update on): 0x0EF -> 0x100 \
+                 passes 0x000, 0 dB attenuation. Ours latches both bytes and applies them together (ADI ad9361_set_tx_atten; \
+                 UHD 6c8f24a9ca; UG-570 p. 55, UG-671 0x077[6], 0x07C[6]). Law: ad9361 tx_attenuation_changes_are_monotone_safe.",
+        matches: |_, u, o| {
+            let [Line::W(0x077, 0x40), Line::W(0x07C, 0x40), Line::W(r, a), Line::W(r1, b), ..] = *u else { return None };
+            let ours = [Line::W(0x077, 0x00), Line::W(0x07C, 0x00), Line::W(r, a), Line::W(r1, b), Line::W(0x07C, 0x40)];
+            ((r == 0x073 || r == 0x075) && r1 == r + 1 && o.starts_with(&ours)).then_some((4, 5))
+        },
+    },
+    Exception {
+        name: "calibration_chains_on",
+        accesses: "TX quadrature calibration: W 002 tx|c0, W 003 rx|c0 before its W 169 c0, W 002 tx, W 003 rx after; \
+                   tune()'s RF DC calibration: W 003 rx|c0 before its W 186, W 003 rx after its W 18b ad",
+        reason: "a calibration observing through a chain that is off calibrates nothing: UHD's init and rate change \
+                 calibrate with every chain on (setup_rates), UHD after 3.15 enables the rx chains around tune()'s RF DC \
+                 calibration (2e56d3f858), the TX quadrature tone is measured in the rx path (UG-570 p. 13). UHD 3.15 \
+                 runs init's TX quadrature calibration with the rx chains off, and our plan retunes with chains off \
+                 (config.rs step 2). Law: device every_calibration_runs_in_alert_with_its_chains_on.",
+        matches: |c, u, o| {
+            // the registers with a chain off, each written with both on
+            let on = |regs: &[u16]| -> Option<Vec<Line>> {
+                Some(regs.iter().filter(|&&r| c.uhd[r as usize].is_some_and(|v| v & 0xC0 != 0xC0)).map(|&r| c.w(r, 0xC0)).collect::<Option<_>>()?)
+            };
+            // before the TX quadrature calibration's first write
+            if u.first() == Some(&Line::W(0x169, 0xC0)) {
+                let lines = on(&[0x002, 0x003])?;
+                return (!lines.is_empty() && o.starts_with(&lines)).then_some((0, lines.len()));
+            }
+            // before tune()'s RF DC calibration's first write
+            if c.cmd.starts_with("freq rx ") && matches!(u.first(), Some(Line::W(0x186, _))) {
+                let lines = on(&[0x003])?;
+                return (!lines.is_empty() && o.starts_with(&lines)).then_some((0, lines.len()));
+            }
+            // back to UHD's values, where ours differs
+            let back: Vec<Line> = [0x002, 0x003].into_iter().filter(|&r| c.differs(r)).map(|r| c.w(r, 0)).collect::<Option<_>>()?;
+            (!back.is_empty() && o.starts_with(&back)).then_some((0, back.len()))
+        },
+    },
+];
+
+/// Where an exception was taken: its name and the lines of each trace.
+#[derive(Clone, Debug, PartialEq)]
+struct Use {
+    name: &'static str,
+    uhd: std::ops::Range<usize>,
+    ours: std::ops::Range<usize>,
+}
+
+/// UHD's trace against ours: equal line for line, except where one of
+/// `exceptions` accounts for a difference. The exceptions taken, or where
+/// the traces first differ unexplained (the line number is UHD's).
+fn compare_with(expected: &[Line], actual: &[Line], exceptions: &[Exception]) -> Result<Vec<Use>, String> {
+    let (mut i, mut j) = (0, 0);
+    let mut ctx = Ctx::new();
+    let mut uses = Vec::new();
+    while i < expected.len() || j < actual.len() {
+        if i < expected.len() && j < actual.len() && expected[i] == actual[j] {
+            ctx.see(&expected[i..=i], &actual[j..=j]);
+            (i, j) = (i + 1, j + 1);
+            continue;
+        }
+        let taken = exceptions.iter().find_map(|e| (e.matches)(&ctx, &expected[i..], &actual[j..]).filter(|&(k, m)| k + m > 0).map(|km| (e.name, km)));
+        let Some((name, (k, m))) = taken else {
+            let cmd = if ctx.cmd.is_empty() { "?" } else { ctx.cmd.as_str() };
+            let show = |s: &[Line], n: usize| s.get(n..(n + 3).min(s.len())).unwrap_or(&[]).iter().map(|l| l.to_string()).collect::<Vec<_>>().join(", ");
+            return Err(format!(
+                "line {i} (in `{cmd}`): expected [{}], got [{}] (lengths {} and {})",
+                show(expected, i),
+                show(actual, j),
+                expected.len(),
+                actual.len()
+            ));
+        };
+        ctx.see(&expected[i..i + k], &actual[j..j + m]);
+        uses.push(Use { name, uhd: i..i + k, ours: j..j + m });
+        (i, j) = (i + k, j + m);
     }
-    let cmd = expected[..n].iter().rev().find_map(|l| if let Line::Cmd(c) = l { Some(c.as_str()) } else { None });
-    let show = |s: &[Line]| s.get(n..(n + 3).min(s.len())).unwrap_or(&[]).iter().map(|l| l.to_string()).collect::<Vec<_>>().join(", ");
-    Err(format!(
-        "line {n} (in `{}`): expected [{}], got [{}] (lengths {} and {})",
-        cmd.unwrap_or("?"),
-        show(expected),
-        show(actual),
-        expected.len(),
-        actual.len()
-    ))
+    Ok(uses)
+}
+
+/// `compare_with` the full exception list.
+fn compare(expected: &[Line], actual: &[Line]) -> Result<Vec<Use>, String> {
+    compare_with(expected, actual, EXCEPTIONS)
 }
 
 fn count(trace: &[Line], f: fn(&Line) -> bool) -> usize {
     trace.iter().filter(|l| f(l)).count()
+}
+
+/// Every scenario: the Rust driver against UHD's trace (the compared part)
+/// and the exceptions taken, by name.
+fn all_uses(exceptions: &[Exception]) -> Vec<(String, Result<Vec<Use>, String>)> {
+    scenarios()
+        .into_iter()
+        .map(|(name, _)| {
+            let (actual, golden) = rust_and_golden(&name);
+            let r = compare_with(&golden, &actual, exceptions);
+            (name, r)
+        })
+        .collect()
+}
+
+fn uses_of(uses: &[Use], name: &str) -> usize {
+    uses.iter().filter(|u| u.name == name).count()
 }
 
 #[test]
@@ -271,7 +377,12 @@ fn rust_driver_does_what_uhd_does() {
     assert_eq!(traces, names, "traces and scenarios.txt differ: run generate.sh");
 
     let mut failures = Vec::new();
-    println!("{:<18} {:>5} {:>7} {:>6} {:>6} {:>5} {:>8}", "scenario", "cmds", "writes", "reads", "waits", "diff", "packets");
+    let mut totals = vec![0; EXCEPTIONS.len()];
+    print!("{:<18} {:>5} {:>7} {:>6} {:>6} {:>8}", "scenario", "cmds", "writes", "reads", "waits", "packets");
+    for e in EXCEPTIONS {
+        print!(" {}", e.name);
+    }
+    println!();
     for (name, cmds) in &scenarios {
         let golden = parse_trace(name);
         assert_eq!(&commands(&golden), cmds, "{name}: trace not current with scenarios.txt: run generate.sh");
@@ -284,35 +395,92 @@ fn rust_driver_does_what_uhd_does() {
         // command packets a binding sends (before splitting at 126 operations);
         // UHD's driver makes one bus round trip per access
         let packets = m.round_trips;
-        let diff: usize = deviations(&golden).unwrap().iter().map(|(_, n)| n).sum();
-        println!(
-            "{name:<18} {:>5} {writes:>7} {:>6} {:>6} {diff:>5} {packets:>8}",
+        print!(
+            "{name:<18} {:>5} {writes:>7} {:>6} {:>6} {packets:>8}",
             cmds.len(),
             count(&golden, |l| matches!(l, Line::R(..))),
             count(&golden, |l| matches!(l, Line::S(..)))
         );
-        match actual {
-            Ok(actual) => {
-                if let Err(e) = compare(&ours(&golden), &actual) {
-                    failures.push(format!("{name}: {e}"));
+        match actual.and_then(|actual| compare(&golden, &actual)) {
+            Ok(uses) => {
+                for (k, e) in EXCEPTIONS.iter().enumerate() {
+                    let n = uses_of(&uses, e.name);
+                    totals[k] += n;
+                    print!(" {n:>w$}", w = e.name.len());
+                }
+                // each init: its attenuation and its rx delay, once
+                for e in ["init_tx_attenuation", "init_rx_delay"] {
+                    if uses_of(&uses, e) != 1 {
+                        failures.push(format!("{name}: {e} taken {} times, not once (in init)", uses_of(&uses, e)));
+                    }
+                }
+                // every tx gain write of UHD's is latched in ours
+                let uhd_tx_gains = count(&golden, |l| *l == Line::W(0x07C, 0x40));
+                if uses_of(&uses, "tx_attenuation_latched") != uhd_tx_gains {
+                    failures.push(format!("{name}: {uhd_tx_gains} tx gain writes, {} latched", uses_of(&uses, "tx_attenuation_latched")));
                 }
             }
             Err(e) => failures.push(format!("{name}: {e}")),
         }
+        println!();
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    // no exception is dead weight: each is taken somewhere
+    for (e, n) in EXCEPTIONS.iter().zip(&totals) {
+        assert!(*n > 0, "exception {} is never taken", e.name);
+    }
 }
+
+#[test]
+fn the_exceptions_are_documented_and_each_is_needed() {
+    for e in EXCEPTIONS {
+        assert!(!e.accesses.is_empty() && e.reason.len() > 40, "{}: say which accesses and why", e.name);
+    }
+    let names: Vec<&str> = EXCEPTIONS.iter().map(|e| e.name).collect();
+    let mut unique = names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "{names:?}");
+    // with all of them every scenario matches; without any one, some
+    // scenario differs from UHD, at an access that exception names
+    assert!(all_uses(EXCEPTIONS).iter().all(|(_, r)| r.is_ok()));
+    for (k, e) in EXCEPTIONS.iter().enumerate() {
+        let without: Vec<Exception> = EXCEPTIONS
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != k)
+            .map(|(_, x)| Exception { name: x.name, accesses: x.accesses, reason: x.reason, matches: x.matches })
+            .collect();
+        let failed = all_uses(&without).into_iter().filter(|(_, r)| r.is_err()).count();
+        assert!(failed > 0, "without {} every scenario still matches: the exception is not needed", e.name);
+    }
+    // and with none at all, the first difference is the first exception's
+    let (actual, golden) = rust_and_golden("init");
+    let e = compare_with(&golden, &actual, &[]).unwrap_err();
+    assert!(e.contains("(in `init`)"), "{e}");
+}
+
+/// The UHD lines inside exceptions that accept a range of values (none
+/// yet but `rf_pll_rounded`): a change there may be accepted.
+fn tolerant(uses: &[Use]) -> Vec<std::ops::Range<usize>> {
+    uses.iter().filter(|u| TOLERANT.contains(&u.name)).map(|u| u.uhd.clone()).collect()
+}
+
+const TOLERANT: &[&str] = &["rf_pll_rounded"];
 
 #[test]
 fn every_changed_access_is_caught() {
     // a value changed in any line of the golden trace (write, read, wait,
-    // return) fails the comparison, at that line
-    let golden = parse_trace("b210_30m72_2r2t");
-    let expected = ours(&golden);
-    let actual = rust("b210_30m72_2r2t");
-    compare(&expected, &actual).unwrap();
+    // return) fails the comparison: at that line, or at the start of the
+    // exception that holds it
+    let (actual, expected) = rust_and_golden("b210_30m72_2r2t");
+    let uses = compare(&expected, &actual).unwrap();
+    let skip = tolerant(&uses);
     let mut tried = 0;
     for i in (0..expected.len()).step_by(37) {
+        if skip.iter().any(|r| r.contains(&i)) {
+            continue;
+        }
         let mut bad = expected.clone();
         bad[i] = match &bad[i] {
             Line::W(r, v) => Line::W(*r, v ^ 0x01),
@@ -321,8 +489,9 @@ fn every_changed_access_is_caught() {
             Line::Ret(v) => Line::Ret(v + 1e-6),
             Line::Cmd(_) => continue,
         };
+        let at = uses.iter().find(|u| u.uhd.contains(&i)).map_or(i, |u| u.uhd.start);
         let e = compare(&bad, &actual).expect_err("a changed line passed");
-        assert!(e.starts_with(&format!("line {i} ")), "{e}");
+        assert!(e.starts_with(&format!("line {at} ")), "{i}: {e}");
         tried += 1;
     }
     assert!(tried > 100);
@@ -330,8 +499,8 @@ fn every_changed_access_is_caught() {
 
 #[test]
 fn a_dropped_added_or_swapped_write_is_caught() {
-    let expected = ours(&parse_trace("b210_61m44_1r1t"));
-    let actual = rust("b210_61m44_1r1t");
+    let (actual, expected) = rust_and_golden("b210_61m44_1r1t");
+    compare(&expected, &actual).unwrap();
     let writes: Vec<usize> = (0..expected.len()).filter(|&i| matches!(expected[i], Line::W(..))).collect();
     for &i in writes.iter().step_by(211) {
         let mut dropped = expected.clone();
@@ -349,19 +518,6 @@ fn a_dropped_added_or_swapped_write_is_caught() {
 }
 
 #[test]
-fn uhd_unmodified_differs_only_in_the_tx_attenuation() {
-    // without the allowed difference applied, every scenario differs from
-    // ours exactly at the four attenuation writes (and the rx delay write)
-    // of its init, nowhere else
-    for (name, _) in scenarios() {
-        let (actual, golden) = rust_and_golden(&name);
-        assert_eq!(golden.len(), actual.len(), "{name}");
-        let allowed: Vec<usize> = deviations(&golden).unwrap().iter().flat_map(|&(i, n)| i..i + n).collect();
-        assert!(allowed.iter().all(|&i| [OUR_ATTEN.as_slice(), &[OUR_RX_DELAY]].concat().contains(&actual[i])), "{name}");
-    }
-}
-
-#[test]
 fn the_moved_rate_bands_are_compared_up_to_their_rate_command() {
     // which scenarios are cut, and where; init and the scenarios at 30.72 and
     // 61.44 MS/s are compared whole
@@ -374,7 +530,7 @@ fn the_moved_rate_bands_are_compared_up_to_their_rate_command() {
     // negative control: the full scenarios differ from UHD there, so the cut
     // is needed and not hiding anything before it
     let full = |name: &str| {
-        let golden = ours(&parse_trace(name));
+        let golden = parse_trace(name);
         run(&commands(&golden), &mut Mock::settled()).and_then(|actual| compare(&golden, &actual))
     };
     assert!(full("b210_1m").unwrap_err().contains("(in `rate 1e6`)"));
@@ -387,9 +543,12 @@ fn the_moved_rate_bands_are_compared_up_to_their_rate_command() {
 fn another_read_rule_changes_the_writes() {
     // the traces depend on what the reads return: the same scenario with the
     // rx filter's C read one higher no longer matches UHD's trace
-    let golden = ours(&parse_trace("bandwidths"));
+    let golden = parse_trace("bandwidths");
+    let cmds = commands(&golden);
+    let n = compared(&cmds);
+    let golden = first_commands(&golden, n);
     let mut shifted = Mock::new(|reg, regs| if reg == 0x1EC { mock::settled(reg, regs) + 1 } else { mock::settled(reg, regs) });
-    let actual = run(&commands(&golden), &mut shifted).unwrap();
-    let e = compare(&golden, &actual).expect_err("a different chip gave UHD's trace");
+    let actual = run(&cmds[..n], &mut shifted).unwrap();
+    let e = compare(golden, &actual).expect_err("a different chip gave UHD's trace");
     assert!(e.contains("R 1ec"), "{e}");
 }
