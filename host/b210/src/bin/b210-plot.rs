@@ -307,6 +307,7 @@ fn report_of(r: &quality::Report, origin: quality::Origin) -> Result<()> {
         println!("  balance   not measurable: I and Q correlation {:+.3} (a real-valued signal)", b.rho);
     }
     match &r.tone {
+        Some(t) if !t.dominates() => println!("  tone      none: {}", quality::tone_line(t)),
         Some(t) => {
             let mirror = match t.mirror_dbc {
                 Some(m) => format!("mirror {m:.1} dBc"),

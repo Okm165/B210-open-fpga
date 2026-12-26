@@ -768,15 +768,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         }
         print!("  ch{ch} {}: rms {:.1} dBFS, peak {:.1} dBFS, DC {:.1} dBFS", path.display(), l.rms_dbfs, l.peak_dbfs, l.dc_dbfs);
         match &r.tone {
-            Some(t) => {
-                print!(", tone {:+.4} MHz {:.2} dBFS, SNR {:.1} dB, SFDR {:.1} dBc, ENOB {:.2}",
-                       t.freq / 1e6, t.dbfs, t.snr_db, t.sfdr_dbc, t.enob);
-                if t.share < 0.9 {
-                    print!(" [largest of several components, {:.0}% of the power; SNR/SFDR/ENOB describe it only - \
-                            b210-plot's report has the findings]", 100.0 * t.share);
-                }
-                println!();
-            }
+            Some(t) => println!(", {}", quality::tone_line(t)),
             None => println!(", no tone"),
         }
     }

@@ -119,8 +119,9 @@ pub struct Tone {
     pub freq: f64,
     pub dbfs: f64,
     /// fraction of the signal's power (DC excluded) in the tone: near 1 for
-    /// a single tone; the SNR/SINAD/ENOB of a signal with several strong
-    /// components describe its largest one only
+    /// a single tone. The figures below are a converter's for one tone over
+    /// its noise: they mean something only when it dominates
+    /// (`Tone::dominates`); of several carriers they describe none.
     pub share: f64,
     pub snr_db: f64,
     pub sinad_db: f64,
@@ -129,6 +130,31 @@ pub struct Tone {
     /// Power at the mirror frequency relative to the tone; None when the
     /// mirror band is not disjoint from the tone's or DC's main lobe.
     pub mirror_dbc: Option<f64>,
+}
+
+/// The share of the power (DC excluded) a tone holds to be the signal, so
+/// that the rest is its noise and distortion: what SNR, SINAD, SFDR, ENOB
+/// and the dBc of spurs and the mirror assume.
+pub const SINGLE_TONE_SHARE: f64 = 0.9;
+
+impl Tone {
+    /// The signal is this one tone (`SINGLE_TONE_SHARE`): its converter
+    /// figures describe the receiver. Otherwise it is the strongest of
+    /// several components, and they describe nothing.
+    pub fn dominates(&self) -> bool {
+        self.share >= SINGLE_TONE_SHARE
+    }
+}
+
+/// The one-line summary of the strongest component: a dominant tone's
+/// figures, else its place, level and share only.
+pub fn tone_line(t: &Tone) -> String {
+    if t.dominates() {
+        format!("tone {:+.4} MHz {:.2} dBFS, SNR {:.1} dB, SFDR {:.1} dBc, ENOB {:.2}", t.freq / 1e6, t.dbfs, t.snr_db, t.sfdr_dbc, t.enob)
+    } else {
+        format!("strongest component {:+.4} MHz {:.2} dBFS, {:.0}% of the power: several components, no single-tone \
+                 figures (SNR, SFDR, ENOB)", t.freq / 1e6, t.dbfs, 100.0 * t.share)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -523,12 +549,13 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
         out.push(format!("I/Q IMBALANCE: gain {:+.2} dB, phase {:+.2} deg -> image rejection {:.1} dB; anything at +f \
             appears at -f only {:.1} dB down. The AD9361 RX quadrature tracking corrects it.", b.gain_db, b.phase_deg, b.irr_db, b.irr_db));
     }
-    if let Some(t) = r.tone.as_ref().filter(|t| t.share < 0.9) {
-        out.push(format!("SEVERAL COMPONENTS: the strongest one ({:.3} kHz) holds only {:.0}% of the power, so the \
-            signal is not a single tone and SNR/SINAD/ENOB below describe that component, not the receiver.",
-            t.freq / 1e3, 100.0 * t.share));
-    }
-    if let Some(t) = &r.tone {
+    if let Some(t) = r.tone.as_ref().filter(|t| !t.dominates()) {
+        // the converter figures and every dBc below are relative to one tone
+        // over its noise: of several components they describe none
+        out.push(format!("SEVERAL COMPONENTS: the strongest one ({:.3} kHz, {:.1} dBFS) holds only {:.0}% of the \
+            power, so the signal is not a single tone and has no SNR, SINAD, SFDR or ENOB; read the level, the \
+            floor and the spectrum.", t.freq / 1e3, t.dbfs, 100.0 * t.share));
+    } else if let Some(t) = &r.tone {
         // the quantisation limit of a 12-bit converter for a tone at this level
         let limit = 6.02 * 12.0 + 1.76 + t.dbfs;
         out.push(format!("TONE {:.3} kHz at {:.1} dBFS: SNR {:.1} dB, SINAD {:.1} dB, SFDR {:.1} dBc, ENOB {:.2} bits \
@@ -873,6 +900,14 @@ mod tests {
     }
 
     #[test]
+    fn the_one_line_summary_gives_figures_for_a_dominant_tone_only() {
+        let t = |share| Tone { freq: 1e6, dbfs: -6.0, share, snr_db: 60.0, sinad_db: 59.0, sfdr_dbc: 70.0, enob: 9.5, mirror_dbc: None };
+        assert!(tone_line(&t(0.95)).contains("ENOB 9.50"));
+        let l = tone_line(&t(0.25));
+        assert!(l.contains("25% of the power") && !l.contains("ENOB 9"), "{l}");
+    }
+
+    #[test]
     fn a_sawtooth_is_reported_as_several_components() {
         let s: Vec<i16> = (0..1u32 << 16).flat_map(|t| { let v = ((t & 0xFFF) as i16) << 4 >> 4; [v, v / 2] }).collect();
         let r = analyze(&s, 30.72e6, 16384).unwrap();
@@ -883,6 +918,32 @@ mod tests {
         // negative control: a clean tone is one component
         let r1 = analyze(&signal(1 << 16, 0.1, 1500.0, 1.0, 0.0, (0.0, 0.0), 1.0), 1e6, 4096).unwrap();
         assert!(r1.tone.unwrap().share > 0.99);
+    }
+
+    /// U11: SNR, SINAD, SFDR and ENOB are a converter's figures for one
+    /// tone over its noise; a signal of several carriers has none (a GSM
+    /// band read "ENOB 3.02"). Four equal carriers: their strongest holds a
+    /// quarter of the power, and no converter figure is given.
+    #[test]
+    fn several_carriers_get_no_converter_figures() {
+        let n = 1 << 16;
+        let s: Vec<i16> = (0..n).flat_map(|t| {
+            let (mut i, mut q) = (0.0, 0.0);
+            for (k, f) in [0.05, 0.13, -0.21, 0.31].into_iter().enumerate() {
+                let p = 2.0 * std::f64::consts::PI * f * t as f64 + k as f64;
+                (i, q) = (i + 300.0 * p.cos(), q + 300.0 * p.sin());
+            }
+            [i.round() as i16, q.round() as i16]
+        }).collect();
+        let r = analyze(&s, 1e6, 4096).unwrap();
+        assert!(r.tone.as_ref().unwrap().share < 0.3);
+        let f = findings(&r, Origin::Adc);
+        assert!(f.iter().any(|x| x.starts_with("SEVERAL COMPONENTS")), "{f:?}");
+        // no figure: no TONE line, nothing in dBc of a tone that is not the signal
+        assert!(f.iter().all(|x| !x.starts_with("TONE") && !x.contains("dBc")), "{f:?}");
+        // negative control: one carrier alone gets them
+        let one = signal(1 << 16, 0.05, 1200.0, 1.0, 0.0, (0.0, 0.0), 1.0);
+        assert!(findings(&analyze(&one, 1e6, 4096).unwrap(), Origin::Adc).iter().any(|x| x.starts_with("TONE")));
     }
 
     #[test]
