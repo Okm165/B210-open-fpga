@@ -212,6 +212,32 @@ pub fn now(ctrl: &mut impl Registers) -> Result<u64> {
     Ok(r[0] as u64 | (r[1] as u64) << 32)
 }
 
+/// Wait until the sample time has reached `tick`, the sample domain's
+/// clock running at `rate`: what was scheduled before it has played. A
+/// burst is handed over (`Tx::send` returns) while its last samples are
+/// still in the FPGA's and the FX3's buffers; it is acknowledged (BURST_ACK)
+/// only when they have played, and a reset of the sample path before that
+/// (an AD9361 restart) cuts it off with none. So a burst's counts are read
+/// after its end tick. Sleeps the time left, then reads again; an error if
+/// the time stops or goes back (the sample clock stopped, or a reset set it
+/// to 0), which no wait would end.
+pub fn wait_until(ctrl: &mut impl Registers, tick: u64, rate: f64) -> Result<()> {
+    const STALLS: usize = 3;
+    let mut last = now(ctrl)?;
+    let mut stalls = 0;
+    while last < tick {
+        let s = (tick - last) as f64 / rate;
+        std::thread::sleep(std::time::Duration::from_secs_f64(if s.is_finite() { s.clamp(0.0, 0.1) } else { 0.1 }));
+        let t = now(ctrl)?;
+        stalls = if t <= last { stalls + 1 } else { 0 };
+        if t < last || stalls >= STALLS {
+            return Err(Error::TimeStopped { at: t, want: tick });
+        }
+        last = t;
+    }
+    Ok(())
+}
+
 pub fn counters(ctrl: &mut impl Registers) -> Result<Counters> {
     let r = ctrl.read_all(&COUNTER_ADDRS)?;
     Ok(std::array::from_fn(|i| r[i]))

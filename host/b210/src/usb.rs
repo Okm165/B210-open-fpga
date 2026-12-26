@@ -226,6 +226,9 @@ pub enum Error {
     Rate { got: f64, want: f64 },
     #[error("no sample clock: the AD9361 is not running (`b210-radio apply CONFIG`)")]
     NoSampleClock,
+    #[error("the sample time stopped at {at}, short of {want}: the sample clock stopped, or a reset of the \
+             AD9361 set it to 0")]
+    TimeStopped { at: u64, want: u64 },
     #[error("an rx stream left running (by a process that ended without stopping it) did not end within {0:?} \
              of its STOP: the FPGA's rx path is not answering; `b210 load` the image again")]
     LeftRunning(Duration),

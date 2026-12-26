@@ -936,6 +936,58 @@ mod tests {
         assert_eq!(m(&h).radio, 0);
     }
 
+    /// U16: rf_tone sends one burst per gain, from a restart and an apply
+    /// each, and read the counters as soon as the burst was handed over;
+    /// "BURST_ACK +1" came after the first only. A burst is acknowledged
+    /// when its last sample plays, after its last transfer: read before
+    /// that, its ack is not in the burst's counts, and the next restart
+    /// (RESETB, sample_domain srst) cuts it off unacknowledged. Waiting for
+    /// the burst's end (`regs::wait_until`) gives each its ack.
+    #[test]
+    fn each_burst_is_acknowledged_when_it_has_played() {
+        const BURST_ACK: usize = 4;
+        let cfg = Config::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 2.45e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n\
+                                 [tx]\nlo_hz = 2.45e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 60 }\n").unwrap();
+        let s = Shape::new(Format::Sc12, Channels::CH0).unwrap();
+        let (mut r, h) = radio(Faults::default());
+        let start = m(&h).counters_now();
+        let mut acks = Vec::new();
+        for k in 0..3 {
+            if k > 0 {
+                r.restart().unwrap();
+            }
+            r.apply(&cfg).unwrap();
+            let (mut rx, mut tx) = r.split();
+            let at = regs::now(&mut rx).unwrap() + 3000;
+            let n = 20 * s.spp() as u64;
+            let before = regs::counters(&mut rx).unwrap();
+            tx.send(burst(s, at, n, |_, _| 100), Duration::ZERO).unwrap();
+            regs::wait_until(&mut rx, at + n, 30.72e6).unwrap();
+            let after = regs::counters(&mut rx).unwrap();
+            acks.push(after[BURST_ACK] - before[BURST_ACK]);
+            assert_eq!([after[1], after[2]], [before[1], before[2]], "no UNDERFLOW, no LATE");
+        }
+        assert_eq!(acks, [1, 1, 1], "each burst's ack in its own counts");
+        assert_eq!(m(&h).counters_now()[BURST_ACK] - start[BURST_ACK], 3);
+    }
+
+    /// The fake plays a burst as sample_domain.v: one whose time has passed
+    /// is LATE and never acknowledged; one in time is, at its end.
+    #[test]
+    fn a_late_burst_counts_late_and_no_ack() {
+        let (mut b, h) = board(Faults::default());
+        let (mut rx, mut tx) = b.split();
+        let t = regs::now(&mut rx).unwrap();
+        tx.send(burst(ONE, t - 1, 100, |_, _| 1), Duration::ZERO).unwrap();
+        regs::wait_until(&mut rx, t + 5000, 30.72e6).unwrap();
+        assert_eq!(regs::counters(&mut rx).unwrap()[1..5], [0, 1, 0, 0], "UNDERFLOW, LATE, SEQ_ERROR, BURST_ACK");
+        let t = regs::now(&mut rx).unwrap();
+        tx.send(burst(ONE, t + 3000, 100, |_, _| 1), Duration::ZERO).unwrap();
+        assert_eq!(m(&h).counters_now()[4], 0, "not yet played");
+        regs::wait_until(&mut rx, t + 3100, 30.72e6).unwrap();
+        assert_eq!(regs::counters(&mut rx).unwrap()[1..5], [0, 1, 0, 1]);
+    }
+
     #[test]
     fn a_broken_burst_is_closed() {
         let s = TWO;

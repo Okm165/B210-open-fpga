@@ -98,7 +98,8 @@ fn main() -> Result<()> {
     println!("{:>6}  {:>10}  {:>9}  {:>7}   {:>9}  {:>9}", "rx dB", "+1MHz dBFS", "rms dBFS",
              "clipped", "peak dBFS", "peak MHz");
     let mut tone_db: Vec<(f64, f64)> = Vec::new();
-    for (k, g) in gains.into_iter().enumerate() {
+    let mut acks = 0;
+    for (k, g) in gains.iter().copied().enumerate() {
         let mut cfg = base.clone();
         if let Some(ch) = cfg.rx.as_mut().and_then(|r| r.ch0.as_mut()) { ch.gain_db = g; }
         // every gain from a fresh bring-up, as the first
@@ -140,6 +141,10 @@ fn main() -> Result<()> {
         });
         rx_result?;
         let packets = tx_result?;
+        // the burst was handed over with its last samples still buffered: its
+        // ack comes when they have played (and the next restart would cut
+        // them off unacknowledged)
+        regs::wait_until(&mut rx, at + n, rate)?;
         if let Some(prefix) = &out {
             let path = b210::capture::channel_path(std::path::Path::new(prefix), 0);
             let bytes: Vec<u8> = iq.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -151,6 +156,7 @@ fn main() -> Result<()> {
         let moved: Vec<String> = b210::regs::COUNTER_NAMES.iter().zip(before.iter().zip(after.iter()))
             .filter(|(_, (a, b))| a != b).map(|(n, (a, b))| format!("{n} +{}", b.wrapping_sub(*a))).collect();
         if !moved.is_empty() { println!("  counters moved: {}", moved.join(", ")); }
+        acks += after[4].wrapping_sub(before[4]);
         let r = quality::analyze(&iq, rate, 16_384).context("empty capture")?;
         let l = &r.level;
         let tone = b210::dsp::dbfs(amplitude(&iq, rate, TONE_HZ).powi(2));
@@ -166,6 +172,8 @@ fn main() -> Result<()> {
     }
     // the transmitter muted, or the chip held in reset; a failure said
     radio.close()?;
+    // every burst played whole, or not: the counts above add up to this
+    println!("{acks} of {} bursts acknowledged (BURST_ACK: played to their end without a gap)", gains.len());
     // A known tone steps with the gain (about 1 dB per dB, the gain table's
     // calibration); a flat column means the tone never reached the ADC (no
     // coupling, wrong port, or TX off). Only levels above -100 dBFS are the

@@ -44,7 +44,15 @@
 //!   ring). While held, sample_rate reads 0 and status bit 3 is low; after
 //!   it, sample_rate reads 0 for `Faults::zero_rate_reads` reads (a window
 //!   the restart falls into).
-//! - EP2: tx packets are decoded and their headers kept.
+//! - EP2: tx packets are decoded and their headers kept, and played as
+//!   sample_domain.v plays them (PROTOCOL.md 5): a START_OF_BURST whose
+//!   time has passed is LATE (the burst discarded to its END_OF_BURST); a
+//!   packet that comes after its first sample's tick is a gap (UNDERFLOW,
+//!   once per gap; the burst plays on, shifted, and gets no BURST_ACK); a
+//!   burst's END_OF_BURST counts one BURST_ACK when the time passes its
+//!   last sample, unless the sample path was reset (RESETB low) before: a
+//!   reset ends the burst at once with no ack. A START_OF_BURST during a
+//!   burst ends the old one with no ack.
 //! - Time does not pass while the host waits: a transfer that has nothing
 //!   to complete with returns "no completion" at once, so a timeout costs
 //!   no wall time.
@@ -263,6 +271,14 @@ pub(crate) struct Model {
     rx_count: u32,
     scratch: u32,
     counters: [u32; 7],
+    /// The tx burst being received: where its next sample plays, and
+    /// whether it had a gap (sample_domain.v `gapped`).
+    tx_open: Option<(u64, bool)>,
+    /// A LATE burst being discarded up to its END_OF_BURST.
+    tx_discard: bool,
+    /// The bursts closed without a gap, by the tick after their last
+    /// sample: each a BURST_ACK once the time is there.
+    tx_acks: Vec<u64>,
     time: u64,
     /// The time just after the last sample sent (0 after configuration).
     t_end: u64,
@@ -323,6 +339,9 @@ impl Model {
             rx_count: 0,
             scratch: 0,
             counters: [0; 7],
+            tx_open: None,
+            tx_discard: false,
+            tx_acks: Vec::new(),
             time: 1_000,
             t_end: 0,
             x_rst: false,
@@ -399,7 +418,10 @@ impl Model {
             map::RADIO => self.radio,
             map::BANDS => self.bands,
             map::RX_SOURCE => self.rx_source,
-            a if (map::EVENTS..=map::RX_CDC_LOST).contains(&a) => self.counters[(a - map::EVENTS) as usize],
+            a if (map::EVENTS..=map::RX_CDC_LOST).contains(&a) => {
+                self.played();
+                self.counters[(a - map::EVENTS) as usize]
+            }
             _ => 0,
         }
     }
@@ -436,6 +458,12 @@ impl Model {
                     self.ad = AD_RESET;
                     self.unlocked = [false; 2];
                     self.x_rst = true;
+                    // sample_domain srst: what has played is counted, the
+                    // burst still playing ends with no ack
+                    self.played();
+                    self.tx_acks.clear();
+                    self.tx_open = None;
+                    self.tx_discard = false;
                     self.stop();
                 }
                 self.radio = data;
@@ -667,7 +695,58 @@ impl Model {
     fn tx_transfer(&mut self, bytes: &[u8]) {
         if let Ok(h) = Header::decode(bytes) {
             self.tx.push(h);
+            self.play(&h);
         }
+    }
+
+    /// One tx packet into the sample domain (the module comment, EP2).
+    fn play(&mut self, h: &Header) {
+        const UNDERFLOW: usize = 1;
+        const LATE: usize = 2;
+        let times = h.format.map_or(0, |f| (h.length.get() - proto::HEADER) / f.bytes_per_time(h.channels.count()).max(1)) as u64;
+        let (sob, eob) = (h.flags.contains(Flags::START_OF_BURST), h.flags.contains(Flags::END_OF_BURST));
+        if sob {
+            self.tx_open = None; // an open burst ends, no ack
+            self.tx_discard = false;
+            if h.time < self.time {
+                self.counters[LATE] += 1;
+                self.tx_discard = !eob;
+                return;
+            }
+            self.tx_open = Some((h.time, false));
+        } else if self.tx_discard {
+            self.tx_discard = !eob;
+            return;
+        }
+        let Some((next, gapped)) = self.tx_open else { return };
+        // its first sample's tick passed before it came: a gap
+        let gap = !sob && times > 0 && next < self.time;
+        if gap {
+            self.counters[UNDERFLOW] += 1; // once per gap: each late packet follows one
+        }
+        let next = if gap { self.time } else { next } + times;
+        self.tx_open = Some((next, gapped || gap));
+        if eob {
+            self.tx_open = None;
+            if !(gapped || gap) && (times > 0 || !sob) {
+                self.tx_acks.push(next);
+            }
+        }
+    }
+
+    /// The event counters as a read would give them now.
+    pub fn counters_now(&mut self) -> [u32; 7] {
+        self.played();
+        self.counters
+    }
+
+    /// The bursts whose last sample the time has passed: acknowledged.
+    fn played(&mut self) {
+        const BURST_ACK: usize = 4;
+        let time = self.time;
+        let before = self.tx_acks.len();
+        self.tx_acks.retain(|end| *end > time);
+        self.counters[BURST_ACK] += (before - self.tx_acks.len()) as u32;
     }
 }
 
