@@ -734,8 +734,8 @@ fn hist_image(count: &[Vec<u64>], w: u32, h: u32) -> png::Gray {
 }
 
 /// A minimal 8-bit grayscale PNG writer: signature, one IHDR, one IDAT
-/// (zlib with stored deflate blocks, so there is no compressor to depend
-/// on), IEND. No filters: the rows are the pixels.
+/// (zlib, deflated by miniz_oxide: a plot's runs of one grey compress
+/// tenfold and more), IEND. No filters: the rows are the pixels.
 mod png {
     /// An 8-bit grayscale image, one byte per pixel, 0 = black.
     pub struct Gray { pub w: u32, pub h: u32, pub(super) px: Vec<u8> }
@@ -762,19 +762,8 @@ mod png {
             chunk(&mut out, b"IHDR", &ihdr);
             let mut raw = Vec::with_capacity(self.px.len() + self.h as usize);
             for row in self.px.chunks(self.w as usize) { raw.push(0); raw.extend_from_slice(row); }
-            let mut idat = vec![0x78, 0x01]; // zlib header: deflate, no dictionary
-            let mut rest = &raw[..];
-            while !rest.is_empty() { // stored deflate blocks, at most 65 535 bytes each
-                let take = rest.len().min(65_535);
-                let (block, left) = rest.split_at(take);
-                idat.push(left.is_empty() as u8); // BFINAL, BTYPE 00 = stored
-                idat.extend_from_slice(&(take as u16).to_le_bytes());
-                idat.extend_from_slice(&(!(take as u16)).to_le_bytes());
-                idat.extend_from_slice(block);
-                rest = left;
-            }
-            idat.extend_from_slice(&adler32(&raw).to_be_bytes());
-            chunk(&mut out, b"IDAT", &idat);
+            // zlib's default level: within a few % of the best, in milliseconds
+            chunk(&mut out, b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
             chunk(&mut out, b"IEND", &[]);
             std::fs::write(path, out)
         }
@@ -801,13 +790,6 @@ mod png {
         let mut c = 0xFFFF_FFFF;
         for &b in data { c = table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8); }
         c ^ 0xFFFF_FFFF
-    }
-
-    /// Adler-32 (RFC 1950), the zlib stream's checksum.
-    pub(super) fn adler32(data: &[u8]) -> u32 {
-        let (mut a, mut b) = (1u32, 0u32);
-        for &x in data { a = (a + x as u32) % 65_521; b = (b + a) % 65_521; }
-        (b << 16) | a
     }
 }
 
@@ -970,13 +952,64 @@ mod tests {
     }
 
     #[test]
-    fn crc32_and_adler32_match_their_check_values() {
+    fn crc32_matches_its_check_value() {
         assert_eq!(png::crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(png::adler32(b"abc"), (589 << 16) | 295);
     }
 
-    /// Walk the chunks of a written file, inflate the stored blocks by hand
-    /// and compare every pixel: the writer's structure is the test.
+    /// The chunks of a PNG file, each CRC checked: (IHDR's data, IDAT's).
+    fn png_chunks(b: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        assert_eq!(&b[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let (mut at, mut ihdr, mut idat) = (8usize, Vec::new(), Vec::new());
+        while at < b.len() {
+            let len = u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+            let kind = &b[at + 4..at + 8];
+            let data = &b[at + 8..at + 8 + len];
+            let want = u32::from_be_bytes(b[at + 8 + len..at + 12 + len].try_into().unwrap());
+            let mut c = kind.to_vec();
+            c.extend_from_slice(data);
+            assert_eq!(png::crc32(&c), want, "{kind:?}");
+            match kind {
+                b"IHDR" => ihdr = data.to_vec(),
+                b"IDAT" => idat.extend_from_slice(data),
+                b"IEND" => return (ihdr, idat),
+                other => panic!("unexpected chunk {other:?}"),
+            }
+            at += 12 + len;
+        }
+        panic!("no IEND")
+    }
+
+    /// U38: every 800 x 224 view was 179 502 bytes, stored uncompressed.
+    /// A spectrum-like view compresses to under a quarter of that, and
+    /// inflates (miniz_oxide's inflater, zlib's format) to the same rows.
+    #[test]
+    fn a_png_view_is_compressed_and_its_pixels_are_kept() {
+        let (w, h) = (800u32, 224u32);
+        let mut g = png::Gray::new(w, h);
+        let mut seed = 3u64;
+        for x in 0..w {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let floor = 180 + (seed >> 60) as u32; // a noise floor's ragged top
+            let top = if (395..405).contains(&x) { 20 } else { floor };
+            g.stem(x, top, 255);
+        }
+        let p = std::env::temp_dir().join(format!("b210-plot-png-big-{}.png", std::process::id()));
+        g.write(&p).unwrap();
+        let b = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert!(b.len() < 179_502 / 4, "{} bytes", b.len());
+        let (ihdr, idat) = png_chunks(&b);
+        assert_eq!(&ihdr[..8], &[&w.to_be_bytes()[..], &h.to_be_bytes()[..]].concat()[..]);
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).expect("a zlib stream");
+        assert_eq!(raw.len(), (h * (w + 1)) as usize);
+        for y in 0..h as usize {
+            assert_eq!(raw[y * (w as usize + 1)], 0, "filter none");
+            assert_eq!(&raw[y * (w as usize + 1) + 1..(y + 1) * (w as usize + 1)], &g.px[y * w as usize..(y + 1) * w as usize]);
+        }
+    }
+
+    /// Walk the chunks of a written file, inflate its IDAT and compare
+    /// every pixel: the writer's structure is the test.
     #[test]
     fn a_written_png_parses_back_to_the_same_pixels() {
         let mut g = png::Gray::new(5, 3);
@@ -988,41 +1021,12 @@ mod tests {
         g.write(&p).unwrap();
         let b = std::fs::read(&p).unwrap();
         std::fs::remove_file(&p).ok();
-        assert_eq!(&b[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-        let (mut at, mut w, mut h, mut idat) = (8usize, 0u32, 0u32, Vec::new());
-        while at < b.len() {
-            let len = u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-            let kind = &b[at + 4..at + 8];
-            let data = &b[at + 8..at + 8 + len];
-            let want = u32::from_be_bytes(b[at + 8 + len..at + 12 + len].try_into().unwrap());
-            let mut c = kind.to_vec();
-            c.extend_from_slice(data);
-            assert_eq!(png::crc32(&c), want, "{kind:?}");
-            match kind {
-                b"IHDR" => {
-                    w = u32::from_be_bytes(data[0..4].try_into().unwrap());
-                    h = u32::from_be_bytes(data[4..8].try_into().unwrap());
-                    assert_eq!(&data[8..], &[8, 0, 0, 0, 0]);
-                }
-                b"IDAT" => idat.extend_from_slice(data),
-                b"IEND" => break,
-                other => panic!("unexpected chunk {other:?}"),
-            }
-            at += 12 + len;
-        }
+        let (ihdr, idat) = png_chunks(&b);
+        let (w, h) = (u32::from_be_bytes(ihdr[0..4].try_into().unwrap()), u32::from_be_bytes(ihdr[4..8].try_into().unwrap()));
         assert_eq!((w, h), (5, 3));
-        assert_eq!(&idat[..2], &[0x78, 0x01]);
-        let (mut i, mut raw) = (2usize, Vec::new());
-        loop {
-            let last = idat[i] & 1 != 0;
-            assert_eq!(idat[i] >> 1, 0, "stored blocks only");
-            let len = u16::from_le_bytes(idat[i + 1..i + 3].try_into().unwrap()) as usize;
-            assert_eq!(len as u16, !u16::from_le_bytes(idat[i + 3..i + 5].try_into().unwrap()));
-            raw.extend_from_slice(&idat[i + 5..i + 5 + len]);
-            i += 5 + len;
-            if last { break; }
-        }
-        assert_eq!(&idat[i..], &png::adler32(&raw).to_be_bytes());
+        assert_eq!(&ihdr[8..], &[8, 0, 0, 0, 0]);
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).expect("a zlib stream");
+        assert_eq!(raw.len(), (h * (w + 1)) as usize);
         for y in 0..h as usize {
             assert_eq!(raw[y * (w as usize + 1)], 0, "filter none");
             for x in 0..w as usize {

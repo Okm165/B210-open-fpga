@@ -10,6 +10,8 @@ description = "Driver for the B210 board running this repository's FPGA image"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
+# deflate for b210-plot's PNG files (pure Rust; U38: stored blocks made every 800 x 224 view 179 502 bytes)
+miniz_oxide = "0.9"
 nusb = "0.2"
 serde = { version = "1", features = ["derive"] }
 # SHA-256 of the FX3 firmware against the pin in scripts/toolchain.sh (usb.rs sha256_hex)
