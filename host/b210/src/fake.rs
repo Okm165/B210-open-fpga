@@ -20,7 +20,8 @@
 //!   for an EP8 transfer. Operations: WRITE and READ of the registers
 //!   below, SPI to the AD9361 (a register file with the status registers
 //!   the driver polls), WAIT, POLL (repeats the last READ or SPI).
-//! - registers: id, version, status (all ready), sample_rate, time, rx_ctrl
+//! - registers: id, version, status (all ready), sample_rate (whole kS/s
+//!   of the rate the AD9361's registers set, `Model::ad_rx_ksps`), time, rx_ctrl
 //!   (start, stop, config bits; read bit 0 = a stream runs), rx_count,
 //!   rx_spp, radio (RESETB low resets the AD9361's registers), bands, the
 //!   event counters, rx_source, scratch.
@@ -389,7 +390,7 @@ impl Model {
                 self.zero_reads -= 1;
                 0
             }
-            map::SAMPLE_RATE => 30_720,
+            map::SAMPLE_RATE => self.ad_rx_ksps().unwrap_or(30_720),
             map::TIME_LO => self.time as u32,
             map::TIME_HI => (self.time >> 32) as u32,
             map::RX_CTRL => self.rx_cfg | (self.rx_refused as u32) << 2 | self.running() as u32,
@@ -542,6 +543,27 @@ impl Model {
             }
         }
         self.ad_value(reg)
+    }
+
+    /// The rx sample rate the AD9361's registers set, as the FPGA's 1 ms
+    /// window counts its strobes: whole kS/s, rounded down. From the AD9361
+    /// register map: the BBPLL runs at 40 MHz x (0x044 + 0x041:0x043 /
+    /// 2088960) (the reference scaler 0x045 at 1), the ADC at that over
+    /// 2^(0x00A bits 2:0), the rx rate at that over the decimation of 0x003
+    /// (bits 5:4: 1, 2 (HB3), 3 (DEC3); bit 3 HB2 and bit 2 HB1: 2 each;
+    /// bits 1:0 the FIR: 1, 1, 2, 4). None: no BBPLL programmed (a test
+    /// streaming without a radio), when the register reads 30 720.
+    fn ad_rx_ksps(&self) -> Option<u32> {
+        let r = |a: usize| self.ad[a] as u128;
+        let (nint, nfrac) = (r(0x044), r(0x041) << 16 | r(0x042) << 8 | r(0x043));
+        let k = r(0x00A) & 0x7;
+        if nint == 0 || r(0x045) != 0 || k == 0 {
+            return None;
+        }
+        let f = r(0x003);
+        let d = [1, 2, 3, 1][(f >> 4 & 3) as usize] * if f & 8 != 0 { 2 } else { 1 } * if f & 4 != 0 { 2 } else { 1 }
+            * [1, 1, 2, 4][(f & 3) as usize];
+        Some((40_000_000 * (nint * 2_088_960 + nfrac) / (2_088_960 << k) / d / 1000) as u32)
     }
 
     /// What the chip answers for `reg`: its status registers as the

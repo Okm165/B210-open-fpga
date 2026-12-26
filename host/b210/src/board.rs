@@ -141,6 +141,14 @@ impl<T: Transport> Board<T> {
         &mut self.ctrl
     }
 
+    /// The rx sample rate the AD9361 runs at, read back from its registers
+    /// (`device::configured_rate`): what a capture records. The FPGA's rate
+    /// register (`regs::sample_rate`) counts whole kS/s; it is a check
+    /// that the clock runs, not the rate.
+    pub fn configured_rate(&mut self) -> Result<f64, device::Error> {
+        device::configured_rate(&mut self.ctrl)
+    }
+
     /// Transfers planned per data direction.
     pub fn depth(&self) -> usize {
         self.depth
@@ -255,6 +263,11 @@ impl<T: Transport> Radio<T> {
     pub fn close(mut self) -> Result<(), device::Error> {
         self.closed = true;
         self.dev.quiesce()
+    }
+
+    /// The rx sample rate the AD9361 runs at, read back (`Board::configured_rate`).
+    pub fn configured_rate(&mut self) -> Result<f64, device::Error> {
+        device::configured_rate(self.dev.ctrl())
     }
 
     /// Hold the chip in reset; the next `apply` brings it up.
@@ -760,6 +773,33 @@ mod tests {
         assert!(!model.commands[n + 5].starts_with(&lost));
         drop(model);
         assert_eq!(r.config(), Some(&cfg));
+    }
+
+    /// D3: the rate a capture records is the rate the AD9361 is configured
+    /// for, not the FPGA's count of strobes per 1 ms (whole kS/s: up to 1
+    /// kS/s off for any other rate). The fake counts as the FPGA does, from
+    /// the AD9361 registers it holds. The bound: the BBPLL's step (40 MHz /
+    /// 2088960 = 19.1 Hz at a VCO of at least 715 MHz) is under 2.7e-8 of the
+    /// rate, so the rate reached is within 1.4e-8 of the request.
+    #[test]
+    fn a_capture_records_the_configured_rate_not_the_ksps_count() {
+        let mut bad = Vec::new();
+        // non-whole kS/s, and whole ones (negative control: the count is
+        // right there either way)
+        for rate in [1_000_500.0, 7_654_321.0, 12.5e6 + 0.5e3 + 123.0, 30.72e6, 20e6] {
+            let (mut r, _h) = radio(Faults::default());
+            let cfg = format!("rate_hz = {rate}\n[rx]\nlo_hz = 915e6\nbandwidth_hz = 0.8e6\nch0 = {{ gain_db = 40 }}\n");
+            r.apply(&Config::parse(&cfg).unwrap()).unwrap();
+            let got = r.configured_rate().unwrap();
+            if ((got - rate) / rate).abs() > 1.4e-8 {
+                bad.push(format!("configured {rate} Hz, recorded {got} Hz ({:+.0} ppm)", (got / rate - 1.0) * 1e6));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        // a chip held in reset has no rate: an error, not a number
+        let (mut r, _h) = radio(Faults::default());
+        r.hold_reset().unwrap();
+        assert!(matches!(r.configured_rate(), Err(device::Error::NoRate([0, 0, 0, 0, 0, 0, 0]))));
     }
 
     /// D2: a dropped radio leaves the transmitter muted or the chip held

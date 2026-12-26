@@ -514,9 +514,14 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         Source::Loopback => rx_source::LOOPBACK,
         Source::Radio => rx_source::RADIO,
     };
+    // The rate the AD9361 runs at, read back from its registers: what the
+    // sidecar records and the analysis uses. The FPGA's count (whole kS/s,
+    // up to 1 kS/s off) must agree with it: the clock runs at that rate.
+    let rate = board.configured_rate()?;
     let (mut rx, mut tx) = board.split();
-    let rate = regs::sample_rate(&mut rx)?;
+    let measured = regs::settled_rate(&mut rx, rate)?;
     s.check_bus(rate)?;
+    println!("sample rate {rate:.3} Hz (the AD9361's registers); the FPGA counts {:.0} kS/s", measured / 1e3);
     if c.source == Source::Loopback && !(c.tone_hz.abs() < rate / 2.0 && c.tone_dbfs <= 0.0) {
         bail!("--tone-hz within +-rate/2 ({:.0} Hz), --tone-dbfs <= 0", rate / 2.0);
     }

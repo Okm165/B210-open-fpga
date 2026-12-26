@@ -525,6 +525,30 @@ fn nearly_equal(a: f64, b: f64) -> bool {
     (a - b).abs() < 1.0
 }
 
+/// The registers that set the rx sample rate, for `rate_from_registers`:
+/// the rx filter stages (0x003), the BBPLL divider (0x00A bits 2:0), the
+/// BBPLL words (0x041-0x044) and its reference scaler (0x045).
+pub const RATE_REGS: [u16; 7] = [0x003, 0x00A, 0x041, 0x042, 0x043, 0x044, 0x045];
+
+/// The rx sample rate the chip runs at, Hz, from the values of `RATE_REGS`
+/// read back: BB_REF (nint + nfrac / BB_MOD) / 2^k over the decimation, as
+/// `setup_rates` and `adc_clock` set it; computed from integers, so the
+/// only rounding is the final division's. For a process that streams from
+/// a chip another one configured (`b210 capture`): the FPGA's rate
+/// register counts whole kS/s. None: no rate set there (a chip held in
+/// reset reads 0, or a reference scaler this driver never writes).
+pub fn rate_from_registers(v: [u8; 7]) -> Option<f64> {
+    let [rxfilt, bbpll, f2, f1, f0, nint, scaler] = v;
+    let k = bbpll & 0x07;
+    if nint == 0 || scaler != 0 || !(1..=6).contains(&k) {
+        return None;
+    }
+    let n = nint as u64 * BB_MOD as u64 + ((f2 as u64) << 16 | (f1 as u64) << 8 | f0 as u64);
+    let num = BB_REF as u64 * n;
+    let den = BB_MOD as u64 * (1 << k) * rate_change(rxfilt) as u64;
+    Some(num as f64 / den as f64)
+}
+
 /// Decimation (or interpolation) of a 0x002/0x003 filter setting: the
 /// product of the enabled stages.
 fn rate_change(filt: u8) -> u32 {
@@ -2021,6 +2045,29 @@ mod tests {
             assert!((adc - words).abs() <= 1e-6, "{f}: reported {adc}, the words' {words}");
             d.bus().log.clear();
         }
+    }
+
+    /// D3: the rate read back from the registers is the rate `set_rate`
+    /// reached, over every rate band (edges included) and rates that are no
+    /// whole kS/s; and a chip that holds no rate gives none.
+    #[test]
+    fn the_rate_read_back_is_the_rate_reached() {
+        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let edges = [MIN_RATE, MIN_ADC_CLK / 32.0, MIN_ADC_CLK / 16.0, MAX_DAC_CLK / 16.0, 23e6, MAX_ADC_CLK / 16.0, MAX_ADC_CLK / 12.0, MAX_RATE];
+        let mut rates: Vec<f64> = (0..62).map(|k| MIN_RATE + k as f64 * 999_983.0).filter(|&r| r <= MAX_RATE).collect();
+        for e in edges {
+            rates.extend([e, e - 1.0, e + 1.0, e + 0.5].into_iter().filter(|r| (MIN_RATE..=MAX_RATE).contains(r)));
+        }
+        rates.extend([1_000_500.0, 7_654_321.0, 12_500_623.0, 30.72e6]);
+        for &rate in &rates {
+            let reached = d.set_rate(rate).unwrap();
+            let r = &d.bus().regs;
+            let back = rate_from_registers(RATE_REGS.map(|a| r[a as usize])).unwrap();
+            assert!((back - reached).abs() <= 1e-15 * reached, "{rate}: reached {reached}, read back {back}");
+            d.bus().log.clear();
+        }
+        assert!(rates.len() > 80, "{} rates", rates.len());
+        assert_eq!(rate_from_registers([0; 7]), None, "a chip in reset");
     }
 
     #[test]

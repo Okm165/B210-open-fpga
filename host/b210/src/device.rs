@@ -358,6 +358,15 @@ pub fn program_reference<E: Exec>(ctrl: &mut E) -> usb::Result<()> {
     check_all(&ctrl.exec(&ops)?)
 }
 
+/// The rx sample rate the AD9361 runs at, read back over SPI
+/// (`ad9361::rate_from_registers`): exact up to the f64, where the FPGA's
+/// rate register counts whole kS/s. Reads only; for a stream from a chip
+/// another process configured.
+pub fn configured_rate<E: Exec>(ctrl: &mut E) -> Result<f64, Error> {
+    let v = Spi::new(ctrl).read(ad9361::RATE_REGS)?;
+    ad9361::rate_from_registers(v).ok_or(Error::NoRate(v))
+}
+
 /// Hold the AD9361 in reset (regs::RADIO = 0).
 pub fn hold_reset<E: Exec>(ctrl: &mut E) -> usb::Result<()> {
     check_all(&ctrl.exec(&[Op::Write { addr: regs::RADIO, data: 0 }])?)
@@ -377,6 +386,9 @@ pub enum Error {
     ProductId(u8),
     #[error("the AD9361 is not configured after an earlier error or a reset; `apply` a configuration (it brings the chip up again) first")]
     Down,
+    #[error("the AD9361's rate registers {regs:03x?} = {0:02x?} set no sample rate: it is held in reset or not \
+             configured (b210-radio apply CONFIG)", regs = ad9361::RATE_REGS)]
+    NoRate([u8; 7]),
     /// Muting the transmitter failed; `reset` None: the chip is held in
     /// reset instead (the transmitter off), else that failed too.
     #[error("muting the transmitter failed ({mute}); {}", held(.reset.as_deref()))]

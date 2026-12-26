@@ -106,8 +106,11 @@ fn main() -> Result<()> {
             radio.restart()?;
         }
         radio.apply(&cfg)?;
+        // the rate reached, from the chip's registers (the FPGA's count is
+        // whole kS/s): what the sidecar records; the count checks the clock
+        let rate = radio.configured_rate()?;
         let (mut rx, mut tx) = radio.split();
-        let rate = regs::settled_rate(&mut rx, cfg.rate_hz)?;
+        regs::settled_rate(&mut rx, rate)?;
         s.check_bus_full_duplex(rate)?;
         let at = regs::now(&mut rx)? + (LEAD * rate) as u64;
         let n = (BURST_S * rate) as u64;
