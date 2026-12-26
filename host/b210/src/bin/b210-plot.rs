@@ -246,7 +246,7 @@ fn main() -> Result<()> {
             View::Report => report(&x, rate, n, origin, (lo, hi))?,
             View::Spectrum => spectrum(&x, rate, n, &g)?,
             View::Waterfall => waterfall(&x, rate, n, &g),
-            View::Time => time(shown, rate, &g, note.as_deref()),
+            View::Time => time(shown, i0 as f64 / rate, rate, &g, note.as_deref()),
             View::Hist => hist(&x, &g),
             View::Iq => constellation(&x, &g),
             View::All => unreachable!("expanded in Plot::from"),
@@ -479,7 +479,20 @@ fn time_note(span: f64, top_hz: Option<f64>, rate: f64, dot_cols: usize) -> Opti
         f / 1e6, 1.0 / dots, time_span(None, top_hz, rate, dot_cols)))
 }
 
-fn time(x: &[i16], rate: f64, g: &Geometry, note: Option<&str>) {
+/// The time axis's two end labels for a window of `span` s from `start` s
+/// into the capture: "0 us" .. "12.89 us" from the start, "0.5 s" ..
+/// "0.5 s + 12.89 us" from --t0 0.5.
+fn time_axis(start: f64, span: f64) -> (String, String) {
+    let span = format!("{:.2} us", span * 1e6);
+    if start == 0.0 {
+        ("0 us".into(), span)
+    } else {
+        let at = b210::units::quantity(start, "s");
+        (at.clone(), format!("{at} + {span}"))
+    }
+}
+
+fn time(x: &[i16], start: f64, rate: f64, g: &Geometry, note: Option<&str>) {
     let frames = x.len() / 2;
     let full = code_scale(x);
     println!("TIME  {:.3} us = {frames} sample times, scale +-{full:.0} codes (full scale +-2048)", frames as f64 / rate * 1e6);
@@ -494,8 +507,8 @@ fn time(x: &[i16], rate: f64, g: &Geometry, note: Option<&str>) {
             let (lo, hi) = (a..b).map(|k| x[2 * k + q]).fold((i16::MAX, i16::MIN), |(l, h), v| (l.min(v), h.max(v)));
             cv.vline(c, cv.row(hi as f64, -full, full), cv.row(lo as f64, -full, full));
         }
-        cv.print(&format!("{name} +{full:.0}"), "0", &format!("-{full:.0}"), "0 us",
-                 &format!("{:.2} us", frames as f64 / rate * 1e6), "time");
+        let (xl, xr) = time_axis(start, frames as f64 / rate);
+        cv.print(&format!("{name} +{full:.0}"), "0", &format!("-{full:.0}"), &xl, &xr, "time");
     }
     println!("  read: each column is the min..max of the samples under it, so nothing is lost to decimation.");
     println!("  A tone is a sine in both, Q a quarter period behind I for +f; flat tops at +-2048 are clipping.");
@@ -834,6 +847,15 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U54: the time view's axis read "0 us" at its start whatever --t0
+    /// was (a window at 0.5 s into the capture said 0 us); both ends are
+    /// labelled with the time into the capture.
+    #[test]
+    fn the_time_axis_labels_both_ends_from_the_capture_start() {
+        assert_eq!(time_axis(0.0, 12.891e-6), ("0 us".to_string(), "12.89 us".to_string()));
+        assert_eq!(time_axis(0.5, 12.891e-6), ("0.5 s".to_string(), "0.5 s + 12.89 us".to_string()));
+    }
 
     /// U13: the time view over 100 us of a 1.92 MHz tone drew 192 cycles in
     /// 200 dot columns, a solid block. Its span follows the content (a
