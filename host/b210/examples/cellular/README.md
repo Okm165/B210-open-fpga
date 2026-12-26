@@ -71,8 +71,10 @@ b210-live host/b210/examples/cellular/b8.toml --center-hz 950.0677e6 --span-hz 1
 The tone is the spike on the hump; `p` centres it and the header reads its
 frequency. (measured - f - 67 708 Hz) / f is the board's clock error. The
 TCXO runs free, so that one number, in ppm, holds on every band at one
-moment; it drifts by a few tenths of a ppm over minutes (and while the
-board warms up streaming), so a long decode tracks it rather than fixing it.
+moment. It is not fixed: while streaming it has moved 0.2 ppm within 17 s
+of one recording (cause not established), about 4 us of timing over
+20 s, so a decode longer than a few seconds tracks it rather than fixing
+it.
 
 **A TDD frame** is shorter than a waterfall line, so it needs a capture:
 
@@ -85,8 +87,11 @@ b210-plot /tmp/n78_ch0.raw --view report,time --span 20e-3 --width 200     # dow
 What to expect: Europe's 3.4 .. 3.8 GHz networks share one of two frames
 (ECC/REC/(20)03), in 0.5 ms slots: `DDDSU` every 2.5 ms or `DDDSUUDDDD`
 every 5 ms, the special slot S starting with downlink symbols (10, 6 or
-4 of 14). Every frame starts on the UTC second, so neighbouring networks
-switch together and their gaps line up. SIB1 of a non-standalone cell
+4 of 14). The recommendation puts every frame's start on the UTC second
+(+-1.5 us), so that neighbouring networks switch together and their gaps
+line up. A capture without a microsecond time reference sees only the
+second part: in one, two networks' carriers stopped and resumed in the
+same 18 us step. SIB1 of a non-standalone cell
 does not say which: the power does. An idle downlink slot is as empty as
 an uplink one (NR has no always-on reference signal), so look at the
 busiest of many frames, and date the slots by the SSB, not the capture's
@@ -170,9 +175,12 @@ read them as observations to check, not as results this repository
 reproduces.
 
 - **The clock first.** Every carrier of every standard shows the same
-  error: the board's free-running TCXO (a few ppm). At 2.6 GHz, 3 ppm is
-  7.8 kHz, over half an LTE subcarrier; measure it once on any carrier
-  (above) and give it to every decoder.
+  error at a given moment: the board's free-running TCXO (a few ppm). At
+  2.6 GHz, 3 ppm is 7.8 kHz, over half an LTE subcarrier; measure it on
+  any carrier (above) and give it to every decoder, and over a long
+  recording measure it again as it goes: it drifted 0.2 ppm in 17 s of
+  one recording, and read at one value that 20 s recording gave 57 % of
+  its LTE SIB1s where each 3 s slice gave all.
 - **A synchronisation match is not a cell, and its absence is no proof.**
   A bursty carrier correlates with LTE's PSS better than a weak real cell
   unless the correlation is divided by the energy under it, and a GSM
@@ -198,7 +206,10 @@ reproduces.
   transmissions whose control channel did not decode.
 - **How strong is enough.** LTE: the MIB in 98 .. 100 % of frames and SIB1
   every 20 ms from each carrier's strongest cell; a second cell 6 dB under
-  it still names itself. GSM: every block from 6 dB SNR up. UMTS: every
+  it still names itself. GSM: every block from about 3 dB SNR up with a
+  soft-output equaliser (log-likelihoods scaled by each burst's noise;
+  every block of 42 s on two carriers at 3.3 and 4.2 dB), about 7 dB with
+  hard decisions. UMTS: every
   BCH block down to -16 dB Ec/Io, a fifth at -20. NR: the MIB of every
   beam above -3 dB.
 - **Gain is forgiving.** Over 30 dB of gain no decode rate moved, even in
