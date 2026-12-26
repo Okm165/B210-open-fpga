@@ -214,6 +214,20 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// U29: rx-test stopped by Ctrl-C ended "rx-test PASSED": a shorter
+    /// run than asked is no pass. It says it was interrupted, after how
+    /// long of how long, and whether what ran was clean; it fails.
+    #[test]
+    fn an_interrupted_test_says_so_and_does_not_pass() {
+        let e = verdict("rx-test", true, true, 1.25, 10.0, "every sample time checked").unwrap_err().to_string();
+        assert!(e.contains("INTERRUPTED") && e.contains("1.25 s of 10 s") && e.contains("clean"), "{e}");
+        let e = verdict("rx-test", false, true, 1.25, 10.0, "x").unwrap_err().to_string();
+        assert!(e.contains("FAILED") && e.contains("interrupted"), "{e}");
+        assert_eq!(verdict("rx-test", true, false, 10.0, 10.0, "every sample time checked").unwrap(),
+                   "rx-test PASSED: every sample time checked");
+        assert!(verdict("loop-test", false, false, 10.0, 10.0, "x").unwrap_err().to_string().contains("loop-test FAILED"));
+    }
+
     /// U36: every option says what it is.
     #[test]
     fn every_option_has_a_help_line() {
@@ -514,6 +528,20 @@ fn report_mismatches(c: &Check) {
 }
 
 /// Say so when Ctrl-C ended the stream before its time.
+/// A test's verdict line, or its failure. A run stopped before the length
+/// asked (Ctrl-C) is no pass, clean or not: it says so, and how long it
+/// ran of how long.
+fn verdict(test: &str, ok: bool, interrupted: bool, ran_s: f64, asked_s: f64, passed: &str) -> Result<String> {
+    let ran = format!("after {ran_s:.2} s of {}", b210::units::quantity(asked_s, "s"));
+    match (ok, interrupted) {
+        (true, false) => Ok(format!("{test} PASSED: {passed}")),
+        (false, false) => bail!("{test} FAILED"),
+        (true, true) => bail!("{test} INTERRUPTED (Ctrl-C) {ran}: what ran was clean, but a shorter run than asked \
+                               is no pass"),
+        (false, true) => bail!("{test} FAILED (interrupted, Ctrl-C, {ran})"),
+    }
+}
+
 fn report_interrupted() {
     if stream::sigint().load(Relaxed) {
         println!("interrupted (Ctrl-C): the stream was stopped early, everything up to its end checked");
@@ -548,10 +576,8 @@ fn rx_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let counters_ok = check_counters(&before, &after, [0; 7]);
     report_counters(&before, &after);
     report_events(&mut rx);
-    if !(counters_ok & check.clean()) {
-        bail!("rx-test FAILED");
-    }
-    println!("rx-test PASSED: every sample time checked, none lost");
+    println!("{}", verdict("rx-test", counters_ok & check.clean(), stream::sigint().load(Relaxed), seconds, a.seconds,
+                           "every sample time checked, none lost")?);
     Ok(())
 }
 
@@ -605,10 +631,8 @@ fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let counters_ok = check_counters(&before, &after, BURST_COUNTERS);
     report_counters(&before, &after);
     report_events(&mut rx);
-    if !(counters_ok & check.clean() & covered) {
-        bail!("loop-test FAILED");
-    }
-    println!("loop-test PASSED: all {n} tx sample times back on rx at exactly their ticks, zeros around them");
+    println!("{}", verdict("loop-test", counters_ok & check.clean() & covered, stream::sigint().load(Relaxed), seconds,
+                           a.seconds, &format!("all {n} tx sample times back on rx at exactly their ticks, zeros around them"))?);
     Ok(())
 }
 
