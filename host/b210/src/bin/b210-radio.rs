@@ -131,7 +131,7 @@ fn main() -> Result<()> {
     match job {
         Job::Id => {
             let t = Instant::now();
-            let id = device::reset(board.ctrl())?;
+            let id = board.reset_chip()?;
             println!("reset + read: {:.3} ms", ms(t));
             println!("AD9361 product id {PRODUCT:#05x} = {id:#04x} (product {:#04x}, revision {})", id & 0xF8, id & 7,
                      PRODUCT = device::PRODUCT_ID);
@@ -147,7 +147,7 @@ fn main() -> Result<()> {
             }
         }
         Job::Reset => {
-            device::hold_reset(board.ctrl())?;
+            board.hold_chip_in_reset()?;
             println!("radio register {:#05x} = {:#x}: AD9361 held in reset", regs::RADIO, board.ctrl().read(regs::RADIO)?);
         }
         Job::Apply { new, old, verbose } => {

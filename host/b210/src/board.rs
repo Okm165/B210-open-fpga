@@ -179,6 +179,21 @@ impl<T: Transport> Board<T> {
         (Rx { ctrl: &mut self.ctrl, pipe: &mut self.rx, depth: self.depth }, Tx { pipe: &mut self.tx, depth: self.depth })
     }
 
+    /// Pulse the AD9361's reset and read its product id (`device::reset`),
+    /// an rx stream left running stopped and read out first, as before
+    /// every reset of the chip (`bring_up`).
+    pub fn reset_chip(&mut self) -> Result<u8, device::Error> {
+        stream::stop_left_running(&mut self.ctrl, &mut self.rx)?;
+        Ok(device::reset(&mut self.ctrl)?)
+    }
+
+    /// Hold the AD9361 in reset (`device::hold_reset`), an rx stream left
+    /// running stopped and read out first.
+    pub fn hold_chip_in_reset(&mut self) -> Result<(), device::Error> {
+        stream::stop_left_running(&mut self.ctrl, &mut self.rx)?;
+        Ok(device::hold_reset(&mut self.ctrl)?)
+    }
+
     /// Reset the AD9361, require its product id and run its initialisation
     /// (every calibration; FDD; TX1 on at maximum attenuation). An rx
     /// stream left running is stopped and read out first
@@ -290,8 +305,10 @@ impl<T: Transport> Radio<T> {
         device::test_mode(self.dev.ctrl())
     }
 
-    /// Hold the chip in reset; the next `apply` brings it up.
+    /// Hold the chip in reset; the next `apply` brings it up. An rx stream
+    /// left running is stopped and read out first.
     pub fn hold_reset(&mut self) -> Result<(), device::Error> {
+        stream::stop_left_running(self.dev.ctrl(), &mut self.rx)?;
         self.dev.hold_reset()
     }
 
@@ -655,6 +672,35 @@ mod tests {
         let mut check = Check::default();
         rx.stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
         assert!(check.clean(), "{check:?}");
+    }
+
+    /// b210-radio's id and reset pulsed or held RESETB straight away: a
+    /// stream left running with its ring full then held the sample path in
+    /// reset (the rate read 0) until the next bring-up. Every reset of the
+    /// chip goes through the board, which stops such a stream first.
+    #[test]
+    fn every_chip_reset_stops_a_stream_left_running_first() {
+        let stopped_first = |h: &Handle| {
+            let model = m(h);
+            let reset = model.writes.iter().rposition(|&(a, d)| a == regs::RADIO && d & 1 == 0).expect("the reset");
+            model.writes[..reset].iter().any(|&(a, d)| a == regs::RX_CTRL && d & regs::rx::STOP != 0)
+        };
+        let (link, h) = fake::link(Faults { ring: 8, ..Faults::default() }, DEPTH);
+        let Ok(mut b) = Board::new(link) else { panic!() };
+        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        m(&h).leave_running(8);
+        b.reset_chip().unwrap();
+        assert!(stopped_first(&h), "no STOP before the reset pulse");
+        assert!(!m(&h).sample_path_reset(), "the sample path is held in reset after the pulse");
+
+        let (link, h) = fake::link(Faults { ring: 8, ..Faults::default() }, DEPTH);
+        let Ok(mut b) = Board::new(link) else { panic!() };
+        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        m(&h).leave_running(8);
+        b.hold_chip_in_reset().unwrap();
+        assert!(stopped_first(&h), "no STOP before holding the reset");
+        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        assert!(!m(&h).sample_path_reset(), "released, the sample path stays in reset");
     }
 
     /// The rate register reads 0 for a few windows after a sample-path
