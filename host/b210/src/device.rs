@@ -325,6 +325,38 @@ pub fn reset<E: Exec>(ctrl: &mut E) -> usb::Result<u8> {
     Ok(r[4].data as u8)
 }
 
+/// The ADF4001 (the PLL that can lock the board's 40 MHz TCXO to 10 MHz at
+/// REF) as UHD programs it for the internal reference on every open
+/// (b200_impl.cpp update_clock_source("internal"), adf4001_ctrl.cpp): the
+/// latches in UHD's order, initialization (3), function (2), R counter (0),
+/// N counter (1), as UHD programs them without CE ("the initialization
+/// latch method"). Fields (ADF4001 data sheet; UHD adf4001_regs_t::get_reg),
+/// the rest 0: R = 1 and N = 4 (10 MHz x 4 = 40 MHz, for when it is
+/// locked); function and initialization latches: MUXOUT digital lock
+/// detect (bits 6:4 = 1), phase detector polarity positive (bit 7), charge
+/// pump three-state (bit 8), charge pump currents 1 and 2 = 7 (bits 17:15,
+/// 20:18). Three-state leaves the TCXO's tuning input undriven: it runs
+/// free, whatever state the ADF4001 held before (a measurement on one
+/// board found the clock error the same with and without these words: it
+/// is the TCXO's own, so this is state hygiene, not a frequency fix).
+pub const ADF4001_INTERNAL: [u32; 4] = {
+    const MUXOUT_DLD: u32 = 1 << 4;
+    const PD_POSITIVE: u32 = 1 << 7;
+    const CP_THREE_STATE: u32 = 1 << 8;
+    const CP_CURRENTS: u32 = 7 << 15 | 7 << 18;
+    const R: u32 = 1;
+    const N: u32 = 4;
+    let function = MUXOUT_DLD | PD_POSITIVE | CP_THREE_STATE | CP_CURRENTS;
+    [function | 3, function | 2, R << 2, N << 8 | 1]
+};
+
+/// Program the ADF4001 for the internal reference (`ADF4001_INTERNAL`), in
+/// one command packet (four 24-bit frames at 10 kHz: about 10 ms).
+pub fn program_reference<E: Exec>(ctrl: &mut E) -> usb::Result<()> {
+    let ops = ADF4001_INTERNAL.map(|word| Op::Spi { device: proto::SPI_ADF4001, word });
+    check_all(&ctrl.exec(&ops)?)
+}
+
 /// Hold the AD9361 in reset (regs::RADIO = 0).
 pub fn hold_reset<E: Exec>(ctrl: &mut E) -> usb::Result<()> {
     check_all(&ctrl.exec(&[Op::Write { addr: regs::RADIO, data: 0 }])?)
@@ -414,9 +446,10 @@ impl<E: Exec> Device<E> {
         !matches!(self.chip, Chip::Up(_))
     }
 
-    /// Bring the chip up from whatever state: the reset, the id, init, the
-    /// band switches for init's LOs (UHD sets them at open). Down on an
-    /// error.
+    /// Bring the chip up from whatever state: the reset, the id, the
+    /// ADF4001 for the internal reference (`ADF4001_INTERNAL`, as UHD on
+    /// every open), init, the band switches for init's LOs (UHD sets them
+    /// at open). Down on an error.
     pub fn restart(&mut self) -> Result<(), Error> {
         self.config = None;
         let mut spi = match std::mem::replace(&mut self.chip, Chip::Moving) {
@@ -438,6 +471,11 @@ impl<E: Exec> Device<E> {
         if id != PRODUCT_ID_VALUE {
             self.chip = Chip::Down(spi);
             return Err(Error::ProductId(id));
+        }
+        // the reference before the chip calibrates against it
+        if let Err(e) = program_reference(spi.ctrl()) {
+            self.chip = Chip::Down(spi);
+            return Err(e.into());
         }
         match Ad9361::try_init(spi) {
             Ok(ad) => self.chip = Chip::Up(ad),
@@ -575,9 +613,10 @@ impl<E: Exec> Device<E> {
     fn change(&mut self, c: &Change) -> Result<(), Error> {
         let ad = self.ad()?;
         Ok(match *c {
-            // ref_sel and the ADF4001 are not driven by this FPGA image: the
-            // TCXO runs free. The code that drives them reads the reference
-            // from `config()`.
+            // Internal, the only reference `validate` passes: the ADF4001 was
+            // programmed for it (charge pump three-state, the TCXO free) by
+            // the bring-up that always precedes this change (the reference
+            // is only unknown, and so changed, after one).
             Change::Reference(_) => Ok(()),
             // UHD set_clock_rate: the stored LOs retuned, the stored gains
             // reprogrammed, both filters set to the rate, every calibration
@@ -726,6 +765,8 @@ mod tests {
                         }
                         reply(3, Status::Ok, (self.rule)(reg, &self.regs) as u32)
                     }
+                    // the ADF4001: shifted out, nothing read (PROTOCOL.md 4)
+                    Op::Spi { device: proto::SPI_ADF4001, .. } => reply(3, Status::Ok, 0),
                     Op::Poll { mask, value, ms: _ } => {
                         let v = (self.rule)(self.last_read.expect("POLL after SPI"), &self.regs) as u16;
                         reply(5, if v & mask == value { Status::Ok } else { Status::Timeout }, v as u32)
@@ -878,6 +919,33 @@ mod tests {
         // the fake answers a register read as an unknown opcode
         b.push(Op::Read { addr: 0 }, Tag::Plain).unwrap();
         assert!(matches!(b.flush(), Err(ad9361::Error::Bus(_))));
+    }
+
+    /// Finding 5: every bring-up programs the ADF4001 as UHD does on every
+    /// open for the internal reference (b200_impl.cpp update_clock_source,
+    /// adf4001_ctrl.cpp program_regs): latches 3 (initialization), 2
+    /// (function), 0 (R counter), 1 (N counter), R = 1, N = 4, charge pump
+    /// currents 7 / 7, MUXOUT digital lock detect, phase detector polarity
+    /// positive, charge pump three-state; through the SPI operation's
+    /// device 1, after the id is checked and before init.
+    #[test]
+    fn bring_up_programs_the_reference_pll_as_uhd_does() {
+        let uhd = [0x1F_8193, 0x1F_8192, 0x00_0004, 0x00_0401];
+        let adf = |ops: &[Op]| -> Vec<u32> {
+            ops.iter().filter_map(|op| if let Op::Spi { device: proto::SPI_ADF4001, word } = *op { Some(word) } else { None }).collect()
+        };
+        let mut f = Fpga::new(mock::settled);
+        let mut d = Device::bring_up(&mut f).unwrap();
+        d.restart().unwrap();
+        drop(d);
+        assert_eq!(adf(&f.ops()), [uhd, uhd].concat(), "once per bring-up");
+        // in its own packet, right after the reset and id
+        assert_eq!(f.packets[1], uhd.map(|word| Op::Spi { device: proto::SPI_ADF4001, word }));
+        assert_eq!(f.packets[0][0], Op::Write { addr: regs::RADIO, data: 0 });
+        // a wrong id stops the bring-up before it
+        let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID { 0x0B } else { mock::settled(reg, regs) });
+        assert!(Device::bring_up(&mut f).is_err());
+        assert!(adf(&f.ops()).is_empty());
     }
 
     #[test]

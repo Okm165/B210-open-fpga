@@ -37,10 +37,17 @@
 //! - Defaults only where the board has a natural state: reference internal
 //!   (needs no cable). Everything else must be written. AGC is out of
 //!   scope: gains are manual only.
-//! - Only what this FPGA image can run: no register drives ref_sel and the
-//!   ADF4001 yet, so `reference = "external"` is rejected; nor the antenna
-//!   switches, so there is no antenna key (the port the switches' reset
-//!   state selects is the one used).
+//! - Only what this FPGA image can run. `reference = "external"` is
+//!   rejected: the ADF4001 is reached (the SPI operation, device 1: every
+//!   bring-up programs it for the internal reference, `device::ADF4001_INTERNAL`),
+//!   and ref_sel, tied low in b210.v, already selects the REF input as
+//!   UHD's "external" does (high is UHD's GPSDO); what is missing is (1)
+//!   the ADF4001's lock output (MUXOUT, digital lock detect), which no FPGA
+//!   input reads in this image (Ettus's b200.v: pll_lock), so a lock cannot
+//!   be confirmed, (2) the host writing the function and initialization
+//!   latches with the charge pump in normal mode (bit 8 clear), and (3) a 10
+//!   MHz signal at REF. Nor are the antenna switches driven, so there is no
+//!   antenna key (the port the switches' reset state selects is the one used).
 //!
 //! # Limits
 //!
@@ -163,15 +170,17 @@ pub struct Config {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reference {
-    /// The 40 MHz TCXO, free-running. The ADF4001 is not programmed; writing it
-    /// UHD's internal-reference words (charge pump three-state) was measured to
-    /// leave the clock error unchanged (+3.35 ppm before and 3 min after, on one
-    /// board): the offset is the TCXO's own.
+    /// The 40 MHz TCXO, free-running: every bring-up programs the ADF4001 with
+    /// UHD's internal-reference words, its charge pump three-state, so nothing
+    /// drives the TCXO's tuning input (`device::ADF4001_INTERNAL`). Writing
+    /// those words was measured to leave the clock error unchanged (+3.35 ppm
+    /// before and 3 min after, on one board): the offset is the TCXO's own.
     #[default]
     Internal,
     /// The TCXO locked by the ADF4001 to 10 MHz at the REF input
-    /// (R = 1, N = 4: UHD adf4001_ctrl.cpp). Not built yet: rejected by
-    /// `validate`.
+    /// (R = 1, N = 4, charge pump normal: UHD adf4001_ctrl.cpp). Not built
+    /// yet: rejected by `validate` (module doc, "Shape, and why": the lock
+    /// output is not read by this FPGA image).
     External,
 }
 
@@ -329,7 +338,7 @@ impl Config {
             return Err(Error::NotBuilt {
                 key: "reference",
                 value: "external",
-                why: "no FPGA register drives ref_sel or the ADF4001 in this image",
+                why: "the ADF4001's lock output reaches no FPGA input in this image, so a lock to REF cannot be confirmed; the host does not yet write its charge pump to normal mode",
             });
         }
         let chains = self.chains();
@@ -650,7 +659,7 @@ mod tests {
         let e = Config::parse(&external).unwrap_err();
         assert!(matches!(e, Error::NotBuilt { key: "reference", value: "external", .. }), "{e:?}");
         assert_eq!(e.to_string(),
-                   "reference = \"external\": not built yet (no FPGA register drives ref_sel or the ADF4001 in this image)");
+                   "reference = \"external\": not built yet (the ADF4001's lock output reaches no FPGA input in this image, so a lock to REF cannot be confirmed; the host does not yet write its charge pump to normal mode)");
         // negative control: internal, written out, is fine
         assert!(Config::parse(&MINIMAL.replace("rate_hz = 1e6", "rate_hz = 1e6\nreference = \"internal\"")).is_ok());
         // no antenna key: the switches are not driven

@@ -651,6 +651,17 @@ mod tests {
         assert_eq!(r.config(), Some(&cfg));
     }
 
+    /// Finding 5 through the fake FPGA: the frames reach SPI device 1 in
+    /// UHD's order, on every bring-up.
+    #[test]
+    fn bring_up_programs_the_adf4001_for_the_internal_reference() {
+        let (mut r, h) = radio(Faults::default());
+        let uhd = [0x1F_8193, 0x1F_8192, 0x00_0004, 0x00_0401];
+        assert_eq!(m(&h).adf4001, uhd);
+        r.restart().unwrap();
+        assert_eq!(m(&h).adf4001, [uhd, uhd].concat());
+    }
+
     #[test]
     fn dropping_the_radio_mutes_the_transmitter() {
         let example = Config::parse(include_str!("../examples/config.toml")).unwrap();

@@ -222,6 +222,9 @@ pub(crate) struct Model {
     pub commands: Vec<Vec<proto::Op>>,
     /// Every tx packet's header, in order.
     pub tx: Vec<Header>,
+    /// Every 24-bit frame the SPI operation shifted to the ADF4001
+    /// (device 1), in order.
+    pub adf4001: Vec<u32>,
     /// RF synthesizer tunes so far (`Faults::locks`).
     pub tunes: usize,
     /// rx packets made, and rx transfers completed (for the faults).
@@ -285,6 +288,7 @@ impl Model {
             writes: Vec::new(),
             commands: Vec::new(),
             tx: Vec::new(),
+            adf4001: Vec::new(),
             tunes: 0,
             rx_made: 0,
             rx_transfers: 0,
@@ -566,6 +570,11 @@ impl Model {
                 3 if arg == proto::SPI_AD9361 => {
                     self.last_read = Some(Source::Ad((data >> 8 & 0x3FF) as u16));
                     (proto::Op::Spi { device: arg, word: data }, 0, self.spi(data) as u32)
+                }
+                // the ADF4001 has no output: 0 read (PROTOCOL.md 4)
+                3 if arg == proto::SPI_ADF4001 => {
+                    self.adf4001.push(data & 0xFF_FFFF);
+                    (proto::Op::Spi { device: arg, word: data }, 0, 0)
                 }
                 4 => (proto::Op::Wait { us: data }, 0, 0),
                 5 => {
