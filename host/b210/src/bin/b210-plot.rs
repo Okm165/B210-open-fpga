@@ -213,7 +213,8 @@ fn main() -> Result<()> {
     let n = fft_size(a.fft, lo, hi, rate, a.width, i1 - i0)?;
     println!("{}: {} sample times = {:.6} s at {:.6} MS/s{}; analysing {:.6} .. {:.6} s",
              cli.file.display(), frames, frames as f64 / rate, rate / 1e6,
-             meta.as_ref().map_or(String::new(), |m| format!(", channel {}, source {}", m.channel, m.source)),
+             meta.as_ref().map_or(String::new(), |m| format!(", channel {}, source {}{}", m.channel, m.source,
+                 m.chip_test.as_ref().map_or(String::new(), |t| format!(" (the AD9361's test mode {t})")))),
              i0 as f64 / rate, i1 as f64 / rate);
     if let Some(note) = splice_note(meta.as_ref()) {
         println!("{note}");
@@ -221,7 +222,7 @@ fn main() -> Result<()> {
     let g = Geometry { width: a.width, height: a.height, lo, hi, top: a.top_db, bottom: a.top_db - a.range_db };
     // the advice the findings give follows the values' source (an ADC's, or
     // a digital one's); a file without a sidecar is taken as the radio's
-    let origin = meta.as_ref().map_or(quality::Origin::Adc, |m| quality::Origin::of_source(&m.source));
+    let origin = meta.as_ref().map_or(quality::Origin::Adc, |m| quality::Origin::of(&m.source, m.chip_test.as_deref()));
     // the report alone needs no samples in memory: it streams the interval
     if let [View::Report] = a.views.as_slice()
         && a.png.is_none()
@@ -772,7 +773,7 @@ mod tests {
 
     #[test]
     fn a_spliced_file_says_so_and_a_continuous_one_says_nothing() {
-        let meta = |lost| capture::Meta { rate_hz: 30.72e6, channel: 0, source: "radio".into(), lost, start_unix_s: None };
+        let meta = |lost| capture::Meta { rate_hz: 30.72e6, channel: 0, source: "radio".into(), lost, start_unix_s: None, chip_test: None };
         assert!(splice_note(None).is_none(), "a file from elsewhere has no sidecar");
         assert!(splice_note(Some(&meta(0))).is_none(), "a continuous record");
         let note = splice_note(Some(&meta(602_888))).expect("a splice is marked");

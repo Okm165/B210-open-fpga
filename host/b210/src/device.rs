@@ -367,6 +367,13 @@ pub fn configured_rate<E: Exec>(ctrl: &mut E) -> Result<f64, Error> {
     ad9361::rate_from_registers(v).ok_or(Error::NoRate(v))
 }
 
+/// The AD9361's data-port test mode, read back over SPI
+/// (`ad9361::test_from_registers`): what the receive port carries besides
+/// the ADC. Reads only.
+pub fn test_mode<E: Exec>(ctrl: &mut E) -> Result<Test, Error> {
+    Ok(ad9361::test_from_registers(Spi::new(ctrl).read(ad9361::TEST_REGS)?))
+}
+
 /// Hold the AD9361 in reset (regs::RADIO = 0).
 pub fn hold_reset<E: Exec>(ctrl: &mut E) -> usb::Result<()> {
     check_all(&ctrl.exec(&[Op::Write { addr: regs::RADIO, data: 0 }])?)

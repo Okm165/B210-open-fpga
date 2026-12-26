@@ -439,10 +439,14 @@ pub enum Origin {
 }
 
 impl Origin {
-    /// The origin of a capture by its sidecar's source name: "radio" is the
-    /// ADC, "pattern" and "loopback" are digital.
-    pub fn of_source(source: &str) -> Origin {
-        if source == "radio" { Origin::Adc } else { Origin::Digital }
+    /// The origin of a capture by its sidecar's source name and the
+    /// AD9361's data-port test mode (`capture::Meta::chip_test`): "radio"
+    /// with no test mode is the ADC; "pattern" and "loopback" (the FPGA's)
+    /// are digital, and so is "radio" while the chip drives its data port
+    /// with a test mode (BIST tone, PRBS, its loopback): those values never
+    /// passed the ADC.
+    pub fn of(source: &str, chip_test: Option<&str>) -> Origin {
+        if source == "radio" && chip_test.is_none() { Origin::Adc } else { Origin::Digital }
     }
 }
 
@@ -723,6 +727,24 @@ mod tests {
         assert!(clipping_note(&r.level, Origin::Adc).is_none());
     }
 
+    /// U2: the AD9361's data-port test modes (BIST tone, PRBS, its
+    /// loopback) reach the host as source "radio" but are no antenna
+    /// signal: digital values, which sit at the rails by design (PRBS
+    /// words), so they are reported, never refused as an ADC's clipping.
+    #[test]
+    fn a_chip_test_mode_is_a_digital_source() {
+        assert_eq!(Origin::of("radio", None), Origin::Adc);
+        for t in ["tone", "prbs", "loopback"] {
+            assert_eq!(Origin::of("radio", Some(t)), Origin::Digital, "{t}");
+        }
+        assert_eq!(Origin::of("pattern", None), Origin::Digital);
+        // PRBS-like words: every value at a code limit
+        let s: Vec<i16> = (0..1u32 << 14).map(|k| if k.wrapping_mul(2654435761) >> 31 == 0 { 2047 } else { -2048 }).collect();
+        let r = analyze(&s, 30.72e6, 4096).unwrap();
+        let note = clipping_note(&r.level, Origin::of("radio", Some("prbs"))).unwrap();
+        assert!(note.starts_with("AT THE RAILS"), "{note}");
+    }
+
     #[test]
     fn clipping_is_found_and_a_harmonic_classified() {
         // 6 dB over full scale: hard clipping, odd harmonics of the complex tone
@@ -853,7 +875,7 @@ mod tests {
         assert!(f[0].starts_with("AT THE RAILS"), "{f:?}");
         // negative control: the same values as an ADC's get the advice
         assert!(findings(&r, Origin::Adc)[0].contains("Lower the rx gain"));
-        assert_eq!((Origin::of_source("radio"), Origin::of_source("pattern"), Origin::of_source("loopback")),
+        assert_eq!((Origin::of("radio", None), Origin::of("pattern", None), Origin::of("loopback", None)),
                    (Origin::Adc, Origin::Digital, Origin::Digital));
     }
 }

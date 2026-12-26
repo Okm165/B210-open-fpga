@@ -145,7 +145,7 @@ fn main() -> Result<()> {
             let bytes: Vec<u8> = iq.iter().flat_map(|v| v.to_le_bytes()).collect();
             std::fs::write(&path, bytes)?;
             b210::capture::write_meta(&path, &b210::capture::Meta { rate_hz: rate, channel: 0,
-                source: "radio".to_string(), lost: check.lost, start_unix_s: None })?;
+                source: "radio".to_string(), lost: check.lost, start_unix_s: None, chip_test: None })?;
         }
         let after = regs::counters(&mut rx)?;
         let moved: Vec<String> = b210::regs::COUNTER_NAMES.iter().zip(before.iter().zip(after.iter()))

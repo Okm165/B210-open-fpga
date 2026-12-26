@@ -18,6 +18,7 @@
 //! compares the FPGA's event counters before and after.
 
 use anyhow::{bail, Context, Result};
+use b210::ad9361::Test;
 use b210::board::{Board, Rx};
 use b210::dsp::TestTone;
 use b210::proto::{self, Channels, Format};
@@ -540,9 +541,11 @@ fn first_n(first: u64, n: u64) -> (u64, u64) {
 ///           kept, each checked bit for bit against what was sent. A
 ///           perfect chain gives the quantised tone: SNR at the 12-bit limit.
 ///
-/// Both digital sources span the code range by construction, so their CLIPPING
-/// note reports the rails without refusing; only the radio's saturation
-/// refuses a capture, because only there is the data a measurement of an input.
+/// The digital sources (pattern, loopback, and radio while the AD9361 drives
+/// its data port with a test mode: tone, prbs, loopback, read back from the
+/// chip) span the code range by construction, so their CLIPPING note reports
+/// the rails without refusing; only the ADC's saturation refuses a capture,
+/// because only there is the data a measurement of an input.
 /// A stream that lost sample times is not analysed at all: the file is a
 /// splice, and its sidecar says so for `b210-plot`.
 fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
@@ -560,6 +563,15 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     // sidecar records and the analysis uses. The FPGA's count (whole kS/s,
     // up to 1 kS/s off) must agree with it: the clock runs at that rate.
     let rate = board.configured_rate()?;
+    // What a radio stream carries: the ADC, or the test mode the chip drives
+    // its data port with (b210-radio test): no antenna signal, so no level
+    // advice and no clipping refusal applies to it (quality::Origin::of)
+    let chip_test = if c.source == Source::Radio { board.chip_test()? } else { Test::None };
+    if c.prbs && chip_test != Test::Prbs {
+        bail!("--prbs checks the AD9361's BIST PRBS, but its test mode is {}: `b210-radio test CONFIG prbs` first",
+              chip_test.name().unwrap_or("none"));
+    }
+    let origin = quality::Origin::of(c.source.name(), chip_test.name());
     let (mut rx, mut tx) = board.split();
     let measured = regs::settled_rate(&mut rx, rate)?;
     s.check_bus(rate)?;
@@ -567,7 +579,8 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     if c.source == Source::Loopback && !(c.tone_hz.abs() < rate / 2.0 && c.tone_dbfs <= 0.0) {
         bail!("--tone-hz within +-rate/2 ({:.0} Hz), --tone-dbfs <= 0", rate / 2.0);
     }
-    println!("capture {} x{} from {}: {:.3} MS/s -> {}", a.format, s.count(), c.source.name(), rate / 1e6,
+    println!("capture {} x{} from {}{}: {:.3} MS/s -> {}", a.format, s.count(), c.source.name(),
+             chip_test.name().map_or(String::new(), |t| format!(" (the AD9361's test mode {t}, not the ADC)")), rate / 1e6,
              paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     // sample times, not wall time: the stream's start must not shorten the
     // record
@@ -700,7 +713,8 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     let start_unix_s = start.zip(arrived).and_then(|(at, (seen, wall))| capture::unix_time_of(at, seen, wall, rate));
     for (ch, path) in paths.iter().enumerate() {
         capture::write_meta(path, &capture::Meta { rate_hz: rate, channel: ch, source: c.source.name().to_string(),
-                                                   lost: check.lost, start_unix_s })?;
+                                                   lost: check.lost, start_unix_s,
+                                                   chip_test: chip_test.name().map(str::to_string) })?;
     }
     if !check.clean() {
         bail!("capture: the stream was not clean - the files are a splice, not a continuous record; \
@@ -735,16 +749,17 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     // never leaves its biggest anomaly unnamed - a 42 dB-crest window is not
     // just "no tone".
     for (ch, r) in &reports {
-        if let Some(note) = quality::findings(r, quality::Origin::of_source(c.source.name())).first() {
+        if let Some(note) = quality::findings(r, origin).first() {
             println!("  ch{ch}: {note}");
         }
     }
     if !counters_ok { bail!("capture: an event counter moved during the stream - the samples may be sound, \
                               the run is not (see above)"); }
-    // Only an ADC's values can be helped by a gain: a digital source
-    // (pattern, tone) spans the codes by construction, so its rails are a
-    // fact to report, not a saturation to refuse.
-    let refused = reports.iter().filter(|(_, r)| c.source == Source::Radio && quality::clipping_refuses(&r.level)).count();
+    // Only an ADC's values can be helped by a gain: a digital source (the
+    // FPGA's pattern or loopback, the chip's test modes) spans the codes by
+    // construction, so its rails are a fact to report, not a saturation to
+    // refuse.
+    let refused = reports.iter().filter(|(_, r)| origin == quality::Origin::Adc && quality::clipping_refuses(&r.level)).count();
     if refused > 0 { bail!("capture: the ADC saturated on {refused} channel(s) - the sample_times are not the input (see above)"); }
     println!("{}; analyse with: b210-plot {}", if check.prbs.is_some() {
         "every header and the BIST pseudo-random sequence checked"

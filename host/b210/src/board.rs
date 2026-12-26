@@ -149,6 +149,12 @@ impl<T: Transport> Board<T> {
         device::configured_rate(&mut self.ctrl)
     }
 
+    /// The AD9361's data-port test mode, read back (`device::test_mode`):
+    /// whether a radio stream carries the ADC or a test signal.
+    pub fn chip_test(&mut self) -> Result<Test, device::Error> {
+        device::test_mode(&mut self.ctrl)
+    }
+
     /// Transfers planned per data direction.
     pub fn depth(&self) -> usize {
         self.depth
@@ -268,6 +274,11 @@ impl<T: Transport> Radio<T> {
     /// The rx sample rate the AD9361 runs at, read back (`Board::configured_rate`).
     pub fn configured_rate(&mut self) -> Result<f64, device::Error> {
         device::configured_rate(self.dev.ctrl())
+    }
+
+    /// The AD9361's data-port test mode, read back (`Board::chip_test`).
+    pub fn chip_test(&mut self) -> Result<Test, device::Error> {
+        device::test_mode(self.dev.ctrl())
     }
 
     /// Hold the chip in reset; the next `apply` brings it up.
@@ -781,6 +792,17 @@ mod tests {
         assert!(!model.commands[n + 5].starts_with(&lost));
         drop(model);
         assert_eq!(r.config(), Some(&cfg));
+    }
+
+    /// U2: the test mode a capture reads back is the one set, through the
+    /// fake FPGA's SPI.
+    #[test]
+    fn the_chip_test_mode_reads_back() {
+        let (mut r, _h) = radio(Faults::default());
+        for t in [Test::Prbs, Test::Tone, Test::Loopback, Test::None] {
+            r.set_test(t).unwrap();
+            assert_eq!(r.chip_test().unwrap(), t);
+        }
     }
 
     /// U1: a stream's default channels are what the data port carries now:

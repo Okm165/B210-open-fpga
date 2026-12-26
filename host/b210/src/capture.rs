@@ -43,6 +43,11 @@ pub struct Meta {
     /// None: the writer did not know (a file from elsewhere).
     #[serde(default)]
     pub start_unix_s: Option<f64>,
+    /// The AD9361's data-port test mode during a "radio" capture, as
+    /// `b210-radio test CONFIG MODE` names it (tone, prbs, loopback): the
+    /// values never passed the ADC (`quality::Origin::of`). None: the ADC.
+    #[serde(default)]
+    pub chip_test: Option<String>,
 }
 
 /// The UTC of sample time `at`, from one observation: sample time `seen`
@@ -137,7 +142,7 @@ mod tests {
         std::fs::write(&p, [0u8; 6]).unwrap();
         assert!(read_range(&p, 0, 1).is_err(), "6 bytes is not whole I/Q pairs");
         let m = Meta { rate_hz: 30.72e6, channel: 1, source: "pattern".into(), lost: 0,
-                       start_unix_s: Some(1_766_745_600.123_456) };
+                       start_unix_s: Some(1_766_745_600.123_456), chip_test: Some("prbs".into()) };
         write_meta(&p, &m).unwrap();
         assert_eq!(read_meta(&p).unwrap(), Some(m));
         // 1 s of samples before the one seen at wall time 100 s began at 99 s
@@ -148,7 +153,7 @@ mod tests {
         std::fs::write(meta_path(&p), "rate_hz = 1.0\nchannel = 0\nsource = \"radio\"\n").unwrap();
         assert_eq!(read_meta(&p).unwrap().map(|m| m.lost), Some(0));
         // a splice has to be written and read back
-        let m = Meta { rate_hz: 30.72e6, channel: 0, source: "radio".into(), lost: 602_888, start_unix_s: None };
+        let m = Meta { rate_hz: 30.72e6, channel: 0, source: "radio".into(), lost: 602_888, start_unix_s: None, chip_test: None };
         write_meta(&p, &m).unwrap();
         assert_eq!(read_meta(&p).unwrap(), Some(m));
         assert_eq!(read_meta(&dir.join("none.raw")).unwrap(), None);

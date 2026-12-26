@@ -302,6 +302,19 @@ pub enum Test {
     Loopback,
 }
 
+impl Test {
+    /// The name `b210-radio test CONFIG MODE` takes and a capture's sidecar
+    /// records (`capture::Meta::chip_test`); None for no test mode.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Test::None => None,
+            Test::Tone => Some("tone"),
+            Test::Prbs => Some("prbs"),
+            Test::Loopback => Some("loopback"),
+        }
+    }
+}
+
 // -- the B210 (b200_impl.cpp b200_ad9361_client_t) -------------------------------
 
 /// The board's data-port delays, `(clock << 4) | data` in the chip's 0.24 ns
@@ -501,6 +514,22 @@ const BIST_AT_RX_PORT: u8 = 2 << 2;
 const BIST_MINUS_6DB: u8 = 1 << 4;
 /// Data port loopback (register 0x3F5 bit 0): tx port onto rx port.
 const LOOPBACK: u16 = 0x3F5;
+/// The registers of the data-port test mode, for `test_from_registers`.
+pub const TEST_REGS: [u16; 2] = [BIST, LOOPBACK];
+
+/// The test mode the values of `TEST_REGS` select at the receive data
+/// port, as `set_test` writes them; a BIST injected elsewhere (the tx
+/// side) leaves the receive port the ADC's. For a process that captures
+/// from a chip another one set (`b210 capture`).
+pub fn test_from_registers([bist, loopback]: [u8; 2]) -> Test {
+    if loopback & 1 != 0 {
+        Test::Loopback
+    } else if bist & BIST_ENABLE != 0 && bist & (3 << 2) == BIST_AT_RX_PORT {
+        if bist & BIST_TONE != 0 { Test::Tone } else { Test::Prbs }
+    } else {
+        Test::None
+    }
+}
 
 /// POLL limit for a UHD wait loop of `checks` failed checks `sleep_ms`
 /// apart: UHD gives up when the count exceeds its limit L, after L + 1
@@ -2333,6 +2362,22 @@ mod tests {
         d.set_rate(30.72e6).unwrap();
         d.set_channels(Channels::BOTH, Channels::BOTH).unwrap();
         assert!(matches!(d.set_rate(40e6), Err(Error::Range { .. })));
+    }
+
+    /// U2: the test mode read back is the one set, for every mode, after
+    /// every other.
+    #[test]
+    fn the_test_mode_read_back_is_the_one_set() {
+        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let read = |d: &mut Ad9361<Mock>| test_from_registers(TEST_REGS.map(|a| d.bus().regs[a as usize]));
+        assert_eq!(read(&mut d), Test::None, "after init");
+        for a in [Test::Tone, Test::Prbs, Test::Loopback, Test::None] {
+            for b in [Test::Tone, Test::Prbs, Test::Loopback, Test::None] {
+                d.set_test(a).unwrap();
+                d.set_test(b).unwrap();
+                assert_eq!(read(&mut d), b, "{a:?} then {b:?}");
+            }
+        }
     }
 
     #[test]
