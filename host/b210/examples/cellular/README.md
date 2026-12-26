@@ -73,8 +73,10 @@ frequency. (measured - f - 67 708 Hz) / f is the board's clock error. The
 TCXO runs free, so that one number, in ppm, holds on every band at one
 moment. Within a recording it holds: frame timing from base stations through
 recordings of 4 to 42 s is a straight line to a few nanoseconds (at most
-0.006 ppm of change). Between recordings, hours apart, it moves by a few
-hundredths of a ppm (0.015 ppm over 10 hours). Measure it on every recording.
+0.006 ppm of change). Between recordings it moves: on one board, between
+night and the next day's noon, by 0.008 to 0.015 ppm (depending on which
+cells measure it; the cells of one recording disagree by 0.01). Measure it
+on every recording.
 
 **A TDD frame** is shorter than a waterfall line, so it needs a capture:
 
