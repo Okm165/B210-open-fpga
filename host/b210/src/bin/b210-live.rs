@@ -348,6 +348,32 @@ fn main() -> Result<()> {
 
 // -- the radio: this thread ---------------------------------------------------------
 
+/// --seconds: the time streamed, counted in sample times at each stream's
+/// rate, as a capture counts its length. The applies, the rate's settling
+/// and the streams' starts and stops are no streaming (a wall clock from
+/// before the first apply streamed 1.88 of 2 s). 0: until quit.
+struct Budget {
+    limit_s: f64,
+    /// Seconds of samples the streams before this one carried.
+    done_s: f64,
+}
+
+impl Budget {
+    fn new(limit_s: f64) -> Budget {
+        Budget { limit_s, done_s: 0.0 }
+    }
+
+    /// The time is up, with the stream running now `sample_times` into it at `rate`.
+    fn up(&self, sample_times: u64, rate: f64) -> bool {
+        self.limit_s > 0.0 && self.done_s + sample_times as f64 / rate >= self.limit_s
+    }
+
+    /// A stream ended after `sample_times` at `rate`.
+    fn add(&mut self, sample_times: u64, rate: f64) {
+        self.done_s += sample_times as f64 / rate;
+    }
+}
+
 struct Done {
     seconds: f64,
     /// ", NAME +n" for every event counter that moved, and bad headers.
@@ -365,11 +391,9 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
     // end as the time running out
     let interrupted = stream::sigint();
     let (mut moved, mut seconds, mut bad_headers, mut bad_transfers) = ([0u32; regs::COUNTER_NAMES.len()], 0.0, 0, 0);
-    // one clock for the whole run: a stream's own seconds leave out its start and end
-    let begin = Instant::now();
-    let ended = || shared.quit.load(Relaxed) || interrupted.load(Relaxed)
-        || cli.seconds > 0.0 && begin.elapsed().as_secs_f64() >= cli.seconds;
-    while !ended() {
+    let mut budget = Budget::new(cli.seconds);
+    let stop = || shared.quit.load(Relaxed) || interrupted.load(Relaxed);
+    while !stop() && !budget.up(0, 1.0) {
         shared.retune.store(false, Relaxed);
         let cfg = view.lock().expect("the view").cfg.clone();
         radio.apply(&cfg)?;
@@ -418,9 +442,10 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
                     shared.skipped.fetch_add((full / 2 / channels) as u64, Relaxed);
                 }
             }
-            Ok(shared.retune.load(Relaxed) || ended())
+            Ok(shared.retune.load(Relaxed) || stop() || budget.up(c.sample_times, cfg.rate_hz))
         });
         seconds += run?;
+        budget.add(check.sample_times, cfg.rate_hz);
         bad_headers += check.bad_headers;
         bad_transfers += check.bad_transfers;
         let after = regs::counters(&mut rx)?;
@@ -960,6 +985,23 @@ mod tests {
         assert!((p.hold[at] - (burst - HOLD)).abs() < 1e-6, "{} after {burst}", p.hold[at]);
         assert!(p.rows[0][at] < burst - 50.0);
         assert!(p.draw(&v, &Shared::default(), (106, 30), false, true).contains('─'));
+    }
+
+    /// U7: --seconds is the time streamed, counted in sample times; the
+    /// apply, the rate's settling and each stream's start are not in it (a
+    /// 2 s run streamed 1.88 s).
+    #[test]
+    fn the_seconds_are_streamed_seconds() {
+        let mut b = Budget::new(0.05);
+        std::thread::sleep(Duration::from_millis(60)); // an apply, the rate settling
+        assert!(!b.up(0, 30.72e6), "nothing streamed yet");
+        assert!(!b.up(1_000_000, 30.72e6), "32.6 ms streamed");
+        assert!(b.up(1_536_000, 30.72e6), "50 ms streamed");
+        // a retune: the next stream adds to the first, at its own rate
+        b.add(1_000_000, 30.72e6);
+        assert!(!b.up(267_900, 15.36e6), "32.55 + 17.44 ms");
+        assert!(b.up(268_100, 15.36e6), "32.55 + 17.45 ms");
+        assert!(!Budget::new(0.0).up(u64::MAX / 2, 1.0), "0: until quit");
     }
 
     /// U5: the bins around the LO hold the receiver's own DC (offset, LO
