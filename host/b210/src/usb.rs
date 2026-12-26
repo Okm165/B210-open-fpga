@@ -524,7 +524,7 @@ fn take(stream: &mut Vec<u8>, sequence: Option<u16>, events: &mut Vec<Event>) ->
     for r in ranges {
         let p = &stream[r];
         let h = Header::decode(p)?;
-        let body = &p[proto::HEADER..h.length as usize];
+        let body = &p[proto::HEADER..h.length.get()];
         match h.kind {
             Kind::Result if Some(h.sequence) == sequence => found = Some(proto::replies(body)),
             Kind::Event => {
@@ -904,8 +904,9 @@ mod tests {
     /// A result or event packet of `length` bytes on the wire, padded to S(L).
     fn packet(kind: Kind, sequence: u16, body: &[u8]) -> Vec<u8> {
         let length = proto::HEADER + body.len();
-        let flags = if kind == Kind::Event { proto::flag::HAS_TIME } else { 0 };
-        let h = Header { length: length as u16, kind, format: None, mask: 0, sequence, flags, time: 0 };
+        let flags = if kind == Kind::Event { proto::Flags::HAS_TIME } else { proto::Flags::empty() };
+        let h = Header { length: proto::Length::new(length).unwrap(), kind, format: None,
+                         channels: proto::Channels::NONE, sequence, flags, time: 0 };
         let mut p = h.encode().to_vec();
         p.extend_from_slice(body);
         p.resize(proto::transfer_size(length, proto::CONTROL_BUFFER), 0);

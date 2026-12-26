@@ -19,7 +19,7 @@
 
 use anyhow::{bail, Context, Result};
 use b210::dsp::TestTone;
-use b210::proto::{self, Format};
+use b210::proto::{self, Channels, Format};
 use b210::regs::{self, rx_source, Counters, COUNTER_NAMES};
 use b210::stream::{self, Check, Shape};
 use b210::usb::{self, Board, Ctrl, Usb, DEPTH_MS_DEFAULT};
@@ -162,9 +162,9 @@ struct StreamArgs {
     seconds: f64,
     #[arg(long, value_enum, default_value_t = Format::Sc12)]
     format: Format,
-    /// 1 or 2
-    #[arg(long, default_value_t = 2)]
-    channels: u32,
+    /// 1 or 2 (one channel is channel 0)
+    #[arg(long, default_value = "2", value_parser = channel_count)]
+    channels: Channels,
     /// host buffering per direction, ms of the 400 MB/s bus limit (1..100)
     #[arg(long, default_value_t = DEPTH_MS_DEFAULT)]
     depth_ms: f64,
@@ -177,10 +177,14 @@ const LEAD: f64 = 0.3;
 /// are checked too.
 const TAIL: f64 = 0.02;
 
+/// `--channels`: a count, 1 or 2.
+fn channel_count(s: &str) -> std::result::Result<Channels, String> {
+    s.parse().ok().and_then(Channels::first).filter(|c| !c.is_empty()).ok_or_else(|| "1 or 2".into())
+}
+
 /// A stream's shape.
-fn shape(a: &StreamArgs) -> Result<Shape> {
-    let mask: u8 = match a.channels { 1 => 0b01, 2 => 0b11, _ => bail!("channels: 1 or 2") };
-    Ok(Shape { format: a.format, mask })
+fn shape(a: &StreamArgs) -> Shape {
+    Shape { format: a.format, channels: a.channels }
 }
 
 fn mbytes(s: Shape, rate: f64) -> f64 {
@@ -316,11 +320,11 @@ fn report_rx(c: &Check, seconds: f64) {
 // -- the tests ----------------------------------------------------------------------------------
 
 fn rx_test(usb: &mut Usb, a: &StreamArgs) -> Result<()> {
-    let s = shape(a)?;
+    let s = shape(a);
     let before = regs::setup(&mut usb.ctrl, rx_source::PATTERN)?;
     let rate = regs::sample_rate(&mut usb.ctrl)?;
     s.check_bus(rate)?;
-    println!("rx-test {} x{}: {:.3} MS/s, {:.1} MB/s", a.format, a.channels, rate / 1e6, mbytes(s, rate));
+    println!("rx-test {} x{}: {:.3} MS/s, {:.1} MB/s", a.format, a.channels.count(), rate / 1e6, mbytes(s, rate));
     let pattern = |t: u64| std::array::from_fn(|k| rx_source::pattern(t, k));
     let begin = Instant::now();
     let mut check = Check::default();
@@ -349,11 +353,11 @@ fn burst_value(i: u64, k: usize) -> i16 {
 const BURST_COUNTERS: Counters = [0, 0, 0, 0, 1, 0, 0];
 
 fn loop_test(usb: &mut Usb, a: &StreamArgs) -> Result<()> {
-    let s = shape(a)?;
+    let s = shape(a);
     let before = regs::setup(&mut usb.ctrl, rx_source::LOOPBACK)?;
     let rate = regs::sample_rate(&mut usb.ctrl)?;
     s.check_bus_full_duplex(rate)?;
-    println!("loop-test {} x{}: {:.3} MS/s, {:.1} MB/s each way", a.format, a.channels, rate / 1e6, mbytes(s, rate));
+    println!("loop-test {} x{}: {:.3} MS/s, {:.1} MB/s each way", a.format, a.channels.count(), rate / 1e6, mbytes(s, rate));
     let at = regs::now(&mut usb.ctrl)? + (LEAD * rate) as u64;
     let n = (a.seconds * rate) as u64;
     let end = at + n;
@@ -473,7 +477,7 @@ fn first_n(first: u64, n: u64) -> (u64, u64) {
 fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     use b210::{capture, quality};
     use std::io::Write;
-    let s = shape(a)?;
+    let s = shape(a);
     let nv = 2 * s.count();
     let paths: Vec<_> = (0..s.count()).map(|ch| capture::channel_path(&c.out, ch)).collect();
     let src = match c.source {
@@ -487,7 +491,7 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     if c.source == Source::Loopback && !(c.tone_hz.abs() < rate / 2.0 && c.tone_dbfs <= 0.0) {
         bail!("--tone-hz within +-rate/2 ({:.0} Hz), --tone-dbfs <= 0", rate / 2.0);
     }
-    println!("capture {} x{} from {}: {:.3} MS/s -> {}", a.format, a.channels, c.source.name(), rate / 1e6,
+    println!("capture {} x{} from {}: {:.3} MS/s -> {}", a.format, a.channels.count(), c.source.name(), rate / 1e6,
              paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     // sample times, not wall time: the stream's start (the endpoint flush
     // alone waits up to 100 ms) must not shorten the record

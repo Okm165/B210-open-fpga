@@ -127,6 +127,8 @@ pub mod mock;
 use std::f64::consts::{LN_2, PI};
 use tables::GainTable;
 
+use crate::proto::Channels;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -423,8 +425,8 @@ pub struct Ad9361<B: Bus> {
     cal_lo: [f64; 2],
     /// Per `Dir`, per channel: the gain last set (dB).
     gain: [[f64; 2]; 2],
-    /// Channel masks (bit c: channel c) of `set_channels`, rx and tx.
-    mask: [u8; 2],
+    /// The channels of `set_channels`, rx and tx.
+    channels: [Channels; 2],
     /// The rate (UHD _baseband_bw), the last requested rate, the BBPLL and
     /// ADC clocks and the last requested ADC clock (Hz).
     rate: f64,
@@ -466,7 +468,7 @@ impl<B: Bus> Ad9361<B> {
             req_lo: [0.0; 2],
             cal_lo: [0.0; 2],
             gain: [[0.0; 2]; 2],
-            mask: [0, 0],
+            channels: [Channels::NONE; 2],
             rate: 0.0,
             req_rate: 0.0,
             bbpll_freq: 0.0,
@@ -502,20 +504,18 @@ impl<B: Bus> Ad9361<B> {
     /// Set the rate (samples per second per channel); the rate reached.
     /// All calibrations run again (UHD set_clock_rate).
     pub fn set_rate(&mut self, rate: f64) -> Result<f64> {
-        let n = self.mask.iter().map(|c| c.count_ones()).max().unwrap_or(1).max(1);
+        let n = self.channels.iter().map(|c| c.count()).max().unwrap_or(1).max(1);
         check("rate", rate, MIN_RATE, MAX_RATE / n as f64)?;
         let r = self.clock_rate(rate)?;
         self.bus.flush()?;
         Ok(r)
     }
 
-    /// Enable the channels in the masks (bit c: channel c), rx and tx, and
-    /// run the TX quadrature calibration if a tx channel is on (UHD
-    /// set_active_chains). Two channels on a side need rate <= 30.72 MS/s.
-    pub fn set_channels(&mut self, rx: u8, tx: u8) -> Result<()> {
-        check("rx channel mask", rx as f64, 0.0, 3.0)?;
-        check("tx channel mask", tx as f64, 0.0, 3.0)?;
-        if rx == 3 || tx == 3 {
+    /// Enable the channels `rx` and `tx`, and run the TX quadrature
+    /// calibration if a tx channel is on (UHD set_active_chains). Two
+    /// channels on a side need rate <= 30.72 MS/s.
+    pub fn set_channels(&mut self, rx: Channels, tx: Channels) -> Result<()> {
+        if rx == Channels::BOTH || tx == Channels::BOTH {
             // the rate as requested: the one reached is off by a fraction of a
             // BBPLL step (30.72 MS/s comes out 0.02 Hz high)
             check("rate for 2 channels", self.req_rate, MIN_RATE, MAX_RATE_2CH)?;
@@ -693,7 +693,7 @@ impl<B: Bus> Ad9361<B> {
         self.writes(&[(0x150, 0x0E), (0x151, 0x00), (0x152, 0xFF), (0x153, 0x00), (0x154, 0x00), (0x155, 0x00)])?;
         self.writes(&[(0x156, 0x00), (0x157, 0x00), (0x158, 0x0D), (0x15C, 0x67)])?;
         // TX1 on (UHD set_active_chains(true, false, false, false)), FDD
-        self.chains(0, 1)?;
+        self.chains(Channels::NONE, Channels::CH0)?;
         self.w(ENSM_CTRL, TO_FDD)
     }
 
@@ -758,9 +758,9 @@ impl<B: Bus> Ad9361<B> {
     }
 
     /// UHD set_active_chains(tx1, tx2, rx1, rx2).
-    fn chains(&mut self, rx: u8, tx: u8) -> Result<()> {
-        self.mask = [rx, tx];
-        let bits = |mask: u8| if mask & 1 != 0 { CHAIN1 } else { 0 } | if mask & 2 != 0 { CHAIN2 } else { 0 };
+    fn chains(&mut self, rx: Channels, tx: Channels) -> Result<()> {
+        self.channels = [rx, tx];
+        let bits = |c: Channels| if c.contains(0) { CHAIN1 } else { 0 } | if c.contains(1) { CHAIN2 } else { 0 };
         self.txfilt = self.txfilt & 0x3F | bits(tx);
         self.rxfilt = self.rxfilt & 0x3F | bits(rx);
         let state = self.ensm_state()?;
@@ -775,7 +775,7 @@ impl<B: Bus> Ad9361<B> {
         }
         self.w(0x002, self.txfilt)?;
         self.w(0x003, self.rxfilt)?;
-        if tx != 0 {
+        if !tx.is_empty() {
             self.calibrate_tx_quadrature()?;
         }
         if state == STATE_FDD {
@@ -1602,7 +1602,7 @@ mod tests {
             let mut d = Ad9361::init(&mut m).unwrap();
             d.set_rate(30.72e6).unwrap();
             before = d.bus().log.len();
-            d.set_channels(3, 3).unwrap();
+            d.set_channels(Channels::BOTH, Channels::BOTH).unwrap();
         }
         let wrote: Vec<u8> = m.log[before..].iter().filter_map(|a| match a {
             Access::Write { reg: 0x169, value } => Some(*value),
@@ -1631,9 +1631,9 @@ mod tests {
         assert!(matches!(d.set_bandwidth(Dir::Rx, 57e6), Err(Error::Range { .. })));
         // two channels: at most 30.72 MS/s, from either side
         d.set_rate(61.44e6).unwrap();
-        assert!(matches!(d.set_channels(3, 1), Err(Error::Range { .. })));
+        assert!(matches!(d.set_channels(Channels::BOTH, Channels::CH0), Err(Error::Range { .. })));
         d.set_rate(30.72e6).unwrap();
-        d.set_channels(3, 3).unwrap();
+        d.set_channels(Channels::BOTH, Channels::BOTH).unwrap();
         assert!(matches!(d.set_rate(40e6), Err(Error::Range { .. })));
     }
 

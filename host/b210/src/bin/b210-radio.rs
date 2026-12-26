@@ -103,12 +103,11 @@ fn main() -> Result<()> {
             dev.ad.set_test(Test::Prbs)?;
             // the port's mode follows the configuration's rx channels
             // a valid config has one channel (ch0) or two
-            let mask = match cfg.chains().rx_count() {
-                2 => 0b11,
-                1 => 0b01,
-                _ => bail!("scan needs a [rx] section with channels"),
-            };
-            let s = stream::Shape { format: Format::Sc16, mask };
+            let channels = cfg.chains().rx;
+            if channels.is_empty() {
+                bail!("scan needs a [rx] section with channels");
+            }
+            let s = stream::Shape { format: Format::Sc16, channels };
             let expect = |_t: u64| [0i16; 4];
             // one PRBS bit per 16-bit word per data line: I and Q of every
             // channel, so 2 x count words per sample time

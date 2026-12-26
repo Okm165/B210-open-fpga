@@ -369,8 +369,9 @@ fn radio(cli: &Cli, usb: &mut Usb, view: &Mutex<View>, shared: &Shared, send: Sy
         dev.apply(&cfg)?;
         let ctrl: &mut Ctrl = dev.ad.bus().ctrl();
         regs::settled_rate(ctrl, cfg.rate_hz)?;
-        let channels = cfg.chains().rx_count();
-        let shape = Shape { format: Format::Sc12, mask: if channels == 2 { 0b11 } else { 0b01 } };
+        // a valid config's rx channels (checked above: there is an [rx])
+        let shape = Shape { format: Format::Sc12, channels: cfg.chains().rx };
+        let channels = shape.count();
         shape.check_bus(cfg.rate_hz)?;
         // around each stream, never across an apply: while the AD9361 relocks,
         // its clock moves rx_cdc_lost with no stream running (measured)

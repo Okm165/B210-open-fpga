@@ -46,7 +46,10 @@ fn main() -> Result<()> {
 
     // the stream's shape: sc12, the channels the applied direction enables
     // (one channel is channel 0), then the same checks every command makes
-    let s = Shape { format: Format::Sc12, mask: match cfg.chains().rx_count() { 2 => 0b11, _ => 0b01 } };
+    let s = Shape { format: Format::Sc12, channels: cfg.chains().rx };
+    if s.channels.is_empty() {
+        bail!("the configuration has no [rx] section");
+    }
     let rate = regs::settled_rate(&mut usb.ctrl, cfg.rate_hz)?;
     s.check_bus(rate)?;
     regs::setup(&mut usb.ctrl, rx_source::RADIO)?;

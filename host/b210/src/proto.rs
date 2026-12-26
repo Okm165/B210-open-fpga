@@ -5,8 +5,17 @@
 //! Units throughout: lengths in bytes; `time` in ticks (sample periods at
 //! the configured rate); sample values are the AD9361's 12-bit
 //! two's-complement codes c in [-2048, 2047], held in `i16`.
+//!
+//! A [`Header`] holds only what the wire can carry: its fields are typed
+//! ([`Length`], [`Channels`], [`Flags`]), so every value of it encodes and
+//! `Header::decode(&h.encode()) == Ok(h)`. Decoding is strict: an undefined
+//! code, a length outside 16 ..= 16384 or a reserved bit set (word 0
+//! [27:26], word 1 [31:20]) is an error, as the FPGA's tx deframer treats
+//! it. The bit positions are [`field`]'s, the one table both directions
+//! use; tests/protocol_tables.rs checks it, the type and flag codes against
+//! PROTOCOL.md section 2 and fpga/rtl/protocol.vh.
 
-use std::ops::Range;
+use std::ops::{BitAnd, BitOr, BitOrAssign, Range};
 
 /// FX3 DMA buffer of a data endpoint (EP2, EP6), bytes.
 pub const DATA_BUFFER: usize = 16_384;
@@ -24,6 +33,7 @@ pub const VERSION: u8 = 1;
 /// stream rate x bytes per sample time, rx and tx summed, must stay below it.
 pub const BUS_BYTES_PER_SEC: f64 = 4.0 * 100e6;
 
+/// A packet's type (word 0 [19:16]); the discriminant is its code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Rx = 0,
@@ -31,6 +41,20 @@ pub enum Kind {
     Command = 2,
     Result = 3,
     Event = 4,
+}
+
+impl Kind {
+    /// The type of code `code`; None for a code PROTOCOL.md does not define.
+    pub fn from_code(code: u8) -> Option<Kind> {
+        Some(match code {
+            0 => Kind::Rx,
+            1 => Kind::Tx,
+            2 => Kind::Command,
+            3 => Kind::Result,
+            4 => Kind::Event,
+            _ => return None,
+        })
+    }
 }
 
 /// Samples on the wire (section 3); a header's format 0 (no samples) is
@@ -54,6 +78,16 @@ impl std::fmt::Display for Format {
 }
 
 impl Format {
+    /// The format of code `code` (word 0 [23:20]); None for 0 (no samples:
+    /// `Header::format == None`) and for a code PROTOCOL.md does not define.
+    pub fn from_code(code: u8) -> Option<Format> {
+        match code {
+            1 => Some(Format::Sc16),
+            2 => Some(Format::Sc12),
+            _ => None,
+        }
+    }
+
     /// Bytes per sample time of `count` channels (I and Q each).
     pub fn bytes_per_time(self, count: usize) -> usize {
         match self {
@@ -68,49 +102,236 @@ impl Format {
     }
 }
 
-/// Header flags (word 1, bits 16 + k).
-pub mod flag {
-    pub const HAS_TIME: u16 = 1 << 0;
-    pub const START_OF_BURST: u16 = 1 << 1;
-    pub const END_OF_BURST: u16 = 1 << 2;
-    pub const OVERFLOW: u16 = 1 << 3;
-    pub const ALL: u16 = (1 << 4) - 1;
+/// The header's fields in words 0 and 1 (PROTOCOL.md 2); words 2-3 are
+/// the time. `Header::encode` and `Header::decode` place and read every
+/// field through these and nothing else.
+pub mod field {
+    /// Bits [lo, lo + width) of header word `word`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Field {
+        pub word: usize,
+        pub lo: u32,
+        pub width: u32,
+    }
+
+    impl Field {
+        /// The field's bits within its word.
+        pub const fn mask(self) -> u32 {
+            ((1u32 << self.width) - 1) << self.lo
+        }
+
+        /// The field's value in word `w`.
+        pub const fn get(self, w: u32) -> u32 {
+            (w & self.mask()) >> self.lo
+        }
+
+        /// `v` in the field's bits; `v` must fit its width (the header's
+        /// types guarantee it: nothing is truncated).
+        pub const fn put(self, v: u32) -> u32 {
+            debug_assert!(v >> self.width == 0);
+            v << self.lo
+        }
+    }
+
+    pub const LENGTH: Field = Field { word: 0, lo: 0, width: 16 };
+    pub const KIND: Field = Field { word: 0, lo: 16, width: 4 };
+    pub const FORMAT: Field = Field { word: 0, lo: 20, width: 4 };
+    pub const CHANNELS: Field = Field { word: 0, lo: 24, width: 2 };
+    /// Zero.
+    pub const RESERVED0: Field = Field { word: 0, lo: 26, width: 2 };
+    pub const VERSION: Field = Field { word: 0, lo: 28, width: 4 };
+    pub const SEQUENCE: Field = Field { word: 1, lo: 0, width: 16 };
+    pub const FLAGS: Field = Field { word: 1, lo: 16, width: 4 };
+    /// Zero.
+    pub const RESERVED1: Field = Field { word: 1, lo: 20, width: 12 };
+    /// Every field, words 0 and 1: together they cover both words once.
+    pub const ALL: [Field; 9] = [LENGTH, KIND, FORMAT, CHANNELS, RESERVED0, VERSION, SEQUENCE, FLAGS, RESERVED1];
 }
 
+/// A header's `length`: meaningful bytes, header included, in
+/// `HEADER ..= DATA_BUFFER`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Length(u16);
+
+impl Length {
+    /// A header-only packet.
+    pub const MIN: Length = Length(HEADER as u16);
+    /// A full data packet.
+    pub const MAX: Length = Length(DATA_BUFFER as u16);
+
+    /// `bytes` as a length; None outside `HEADER ..= DATA_BUFFER`.
+    pub const fn new(bytes: usize) -> Option<Length> {
+        if HEADER <= bytes && bytes <= DATA_BUFFER { Some(Length(bytes as u16)) } else { None }
+    }
+
+    /// Bytes.
+    pub const fn get(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A set of channels, bit c = channel c present: the header's `channels`
+/// (word 0 [25:24]), rx_ctrl's [9:8], a direction's enabled chains, a
+/// stream's channels. The board has two, so a set is one of four.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Channels(u8);
+
+impl Channels {
+    pub const NONE: Channels = Channels(0b00);
+    pub const CH0: Channels = Channels(0b01);
+    pub const CH1: Channels = Channels(0b10);
+    pub const BOTH: Channels = Channels(0b11);
+
+    /// The set of mask `bits`; None if a bit above channel 1 is set.
+    pub const fn new(bits: u8) -> Option<Channels> {
+        if bits <= Channels::BOTH.0 { Some(Channels(bits)) } else { None }
+    }
+
+    /// The first `n` channels: one channel of a stream or a direction is
+    /// channel 0. None for n > 2.
+    pub const fn first(n: usize) -> Option<Channels> {
+        match n {
+            0 => Some(Channels::NONE),
+            1 => Some(Channels::CH0),
+            2 => Some(Channels::BOTH),
+            _ => None,
+        }
+    }
+
+    /// The mask: bit c = channel c.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The number of channels in the set.
+    pub const fn count(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether channel `c` is in the set (false for c >= 2).
+    pub const fn contains(self, c: usize) -> bool {
+        c < 2 && self.0 >> c & 1 != 0
+    }
+
+    /// Whether every channel of `self` is in `other`.
+    pub const fn is_subset(self, other: Channels) -> bool {
+        self.0 & !other.0 == 0
+    }
+}
+
+impl BitAnd for Channels {
+    type Output = Channels;
+    fn bitand(self, o: Channels) -> Channels {
+        Channels(self.0 & o.0)
+    }
+}
+
+impl BitOr for Channels {
+    type Output = Channels;
+    fn bitor(self, o: Channels) -> Channels {
+        Channels(self.0 | o.0)
+    }
+}
+
+/// A set of the header's four flags (word 1 [19:16]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Flags(u8);
+
+impl Flags {
+    /// Words 2-3 are valid.
+    pub const HAS_TIME: Flags = Flags(1 << 0);
+    pub const START_OF_BURST: Flags = Flags(1 << 1);
+    pub const END_OF_BURST: Flags = Flags(1 << 2);
+    /// rx samples were dropped before this packet (ignored on tx).
+    pub const OVERFLOW: Flags = Flags(1 << 3);
+
+    pub const fn empty() -> Flags {
+        Flags(0)
+    }
+
+    /// The set of `bits` (bit k = word 1 bit 16 + k); None if a bit above
+    /// OVERFLOW is set.
+    pub const fn new(bits: u8) -> Option<Flags> {
+        if bits <= 0xF { Some(Flags(bits)) } else { None }
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every flag of `f` is set.
+    pub const fn contains(self, f: Flags) -> bool {
+        self.0 & f.0 == f.0
+    }
+}
+
+impl BitOr for Flags {
+    type Output = Flags;
+    fn bitor(self, o: Flags) -> Flags {
+        Flags(self.0 | o.0)
+    }
+}
+
+impl BitOrAssign for Flags {
+    fn bitor_assign(&mut self, o: Flags) {
+        self.0 |= o.0;
+    }
+}
+
+/// A packet header (PROTOCOL.md 2). Every value is a valid header:
+/// `encode` is total and `Header::decode(&h.encode()) == Ok(h)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     /// Meaningful bytes, header included.
-    pub length: u16,
+    pub length: Length,
     pub kind: Kind,
     /// None: format 0, a packet without samples.
     pub format: Option<Format>,
-    /// Channel mask: bit c set, channel c present.
-    pub mask: u8,
+    pub channels: Channels,
     pub sequence: u16,
-    pub flags: u16,
-    /// Tick of the first sample time (valid with `flag::HAS_TIME`).
+    pub flags: Flags,
+    /// Tick of the first sample time (valid with `Flags::HAS_TIME`).
     pub time: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
+    /// Fewer than `HEADER` bytes: how many.
     Short(usize),
+    /// Word 0 [31:28] is not `VERSION`.
     Version(u8),
+    /// Word 0 [19:16] is no type code.
     Kind(u8),
+    /// Word 0 [23:20] is no format code.
     Format(u8),
+    /// Word 0 [15:0] is outside `HEADER ..= DATA_BUFFER`, or (`packets`)
+    /// its transfer does not fit the endpoint's buffer.
     Length(u16),
-    Flags(u16),
+    /// Word 0 [27:26], reserved, is not zero: its value.
+    Reserved0(u8),
+    /// Word 1 [31:20], reserved, is not zero: its value.
+    Reserved1(u16),
     TooManyOps(usize),
 }
 
 impl Header {
+    /// The 16 bytes: words 0 and 1 by [`field`], reserved bits zero, the
+    /// time in words 2-3; little-endian.
     pub fn encode(&self) -> [u8; HEADER] {
-        let w0 = self.length as u32
-            | (self.kind as u32) << 16
-            | self.format.map_or(0, |f| f as u32) << 20
-            | (self.mask as u32 & 0xF) << 24
-            | (VERSION as u32) << 28;
-        let w1 = self.sequence as u32 | (self.flags as u32) << 16;
+        let w0 = field::LENGTH.put(self.length.0 as u32)
+            | field::KIND.put(self.kind as u32)
+            | field::FORMAT.put(self.format.map_or(0, |f| f as u32))
+            | field::CHANNELS.put(self.channels.0 as u32)
+            | field::VERSION.put(VERSION as u32);
+        let w1 = field::SEQUENCE.put(self.sequence as u32) | field::FLAGS.put(self.flags.0 as u32);
         let mut b = [0; HEADER];
         b[0..4].copy_from_slice(&w0.to_le_bytes());
         b[4..8].copy_from_slice(&w1.to_le_bytes());
@@ -118,46 +339,44 @@ impl Header {
         b
     }
 
+    /// The header in the first 16 bytes of `b`. Errors, in this order: too
+    /// short, version, type, format, length, word 0's reserved bits, word
+    /// 1's reserved bits.
     pub fn decode(b: &[u8]) -> Result<Header, Error> {
-        if b.len() < HEADER {
+        let Some(b) = b.first_chunk::<HEADER>() else {
             return Err(Error::Short(b.len()));
-        }
-        let w0 = u32::from_le_bytes(b[0..4].try_into().unwrap());
-        let w1 = u32::from_le_bytes(b[4..8].try_into().unwrap());
-        let version = (w0 >> 28) as u8;
+        };
+        let word = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+        let (w0, w1) = (word(0), word(1));
+        let version = field::VERSION.get(w0) as u8;
         if version != VERSION {
             return Err(Error::Version(version));
         }
-        let kind = match (w0 >> 16) & 0xF {
-            0 => Kind::Rx,
-            1 => Kind::Tx,
-            2 => Kind::Command,
-            3 => Kind::Result,
-            4 => Kind::Event,
-            k => return Err(Error::Kind(k as u8)),
-        };
-        let format = match (w0 >> 20) & 0xF {
+        let code = field::KIND.get(w0) as u8;
+        let kind = Kind::from_code(code).ok_or(Error::Kind(code))?;
+        let format = match field::FORMAT.get(w0) as u8 {
             0 => None,
-            1 => Some(Format::Sc16),
-            2 => Some(Format::Sc12),
-            f => return Err(Error::Format(f as u8)),
+            code => Some(Format::from_code(code).ok_or(Error::Format(code))?),
         };
-        let length = w0 as u16;
-        if (length as usize) < HEADER || length as usize > DATA_BUFFER {
-            return Err(Error::Length(length));
+        let bytes = field::LENGTH.get(w0) as u16;
+        let length = Length::new(bytes as usize).ok_or(Error::Length(bytes))?;
+        let reserved = field::RESERVED0.get(w0);
+        if reserved != 0 {
+            return Err(Error::Reserved0(reserved as u8));
         }
-        let flags = (w1 >> 16) as u16;
-        if flags & !flag::ALL != 0 {
-            return Err(Error::Flags(flags));
+        let reserved = field::RESERVED1.get(w1);
+        if reserved != 0 {
+            return Err(Error::Reserved1(reserved as u16));
         }
         Ok(Header {
             length,
             kind,
             format,
-            mask: ((w0 >> 24) & 0xF) as u8,
-            sequence: w1 as u16,
-            flags,
-            time: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            // 2- and 4-bit fields: every value is a set
+            channels: Channels(field::CHANNELS.get(w0) as u8),
+            sequence: field::SEQUENCE.get(w1) as u16,
+            flags: Flags(field::FLAGS.get(w1) as u8),
+            time: u64::from(word(2)) | u64::from(word(3)) << 32,
         })
     }
 }
@@ -187,12 +406,12 @@ pub fn packets(stream: &[u8], buffer: usize) -> Result<Vec<Range<usize>>, Error>
     let mut at = 0;
     while stream.len() - at >= HEADER {
         let h = Header::decode(&stream[at..at + HEADER])?;
-        let size = transfer_size(h.length as usize, buffer);
+        let size = transfer_size(h.length.get(), buffer);
         if size > buffer {
             // a length just below the buffer that rounds up to a multiple of
             // 1024 is padded by 4 and no longer fits the buffer: no packet
             // can have such a length
-            return Err(Error::Length(h.length));
+            return Err(Error::Length(h.length.0));
         }
         if at + size > stream.len() {
             break;
@@ -262,16 +481,16 @@ pub fn unpack(format: Format, bytes: &[u8], out: &mut [i16]) {
 }
 
 /// A data packet in `out`: the header `h` (its length and kind are set
-/// here: kind Tx; its format must be set) and the values of whole sample
-/// times (I0 Q0, or I0 Q0 I1 Q1 per time), packed in `h.format`,
-/// zero-padded to the transfer size, which is returned.
+/// here: kind Tx; its format must be set, its channels not empty) and the
+/// values of whole sample times (I0 Q0, or I0 Q0 I1 Q1 per time), packed
+/// in `h.format`, zero-padded to the transfer size, which is returned.
 pub fn tx_packet(mut h: Header, values: &[i16], out: &mut [u8]) -> usize {
     let format = h.format.expect("a data packet has a format");
-    let per_time = 2 * h.mask.count_ones() as usize;
+    let per_time = 2 * h.channels.count();
     assert!(per_time > 0 && values.len().is_multiple_of(per_time));
     let length = HEADER + values.len() / 2 * format.bytes_per_time(1);
-    assert!(length <= DATA_BUFFER && out.len() >= DATA_BUFFER);
-    h.length = length as u16;
+    h.length = Length::new(length).expect("a tx packet fits one data buffer");
+    assert!(out.len() >= DATA_BUFFER);
     h.kind = Kind::Tx;
     out[..HEADER].copy_from_slice(&h.encode());
     match format {
@@ -329,12 +548,12 @@ pub fn command(sequence: u16, ops: &[Op]) -> Result<Vec<u8>, Error> {
     }
     let length = HEADER + 8 * ops.len();
     let header = Header {
-        length: length as u16,
+        length: Length::new(length).expect("MAX_OPS operations fit a control buffer"),
         kind: Kind::Command,
         format: None,
-        mask: 0,
+        channels: Channels::NONE,
         sequence,
-        flags: 0,
+        flags: Flags::empty(),
         time: 0,
     };
     let mut p = Vec::with_capacity(transfer_size(length, CONTROL_BUFFER));
@@ -421,6 +640,7 @@ pub enum EventCode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
     pub code: EventCode,
+    /// The record's channel byte as received (section 5: 0 in this build).
     pub mask: u8,
     /// Samples dropped, bursts or packets, by code.
     pub count: u32,
@@ -499,12 +719,12 @@ mod tests {
     #[test]
     fn header_round_trip_and_rejects() {
         let h = Header {
-            length: 16_384,
+            length: Length::MAX,
             kind: Kind::Rx,
             format: Some(Format::Sc12),
-            mask: 0b11,
+            channels: Channels::BOTH,
             sequence: 0xBEEF,
-            flags: flag::HAS_TIME | flag::OVERFLOW,
+            flags: Flags::HAS_TIME | Flags::OVERFLOW,
             time: 0x0123_4567_89AB_CDEF,
         };
         assert_eq!(Header::decode(&h.encode()), Ok(h));
@@ -515,8 +735,14 @@ mod tests {
         b[2] = 0x07 | (b[2] & 0xF0); // kind 7
         assert_eq!(Header::decode(&b), Err(Error::Kind(7)));
         let mut b = h.encode();
-        b[7] |= 0x80; // undefined flag
-        assert!(matches!(Header::decode(&b), Err(Error::Flags(_))));
+        b[7] |= 0x80; // word 1 bit 31, reserved
+        assert_eq!(Header::decode(&b), Err(Error::Reserved1(0x800)));
+        let mut b = h.encode();
+        b[6] |= 0x10; // word 1 bit 20: a fifth flag, reserved
+        assert_eq!(Header::decode(&b), Err(Error::Reserved1(0x001)));
+        let mut b = h.encode();
+        b[3] |= 0x04; // word 0 bit 26: a third channel bit, reserved
+        assert_eq!(Header::decode(&b), Err(Error::Reserved0(1)));
         assert_eq!(Header::decode(&b[..8]), Err(Error::Short(8)));
         let mut b = h.encode();
         b[2] = 0x30 | (b[2] & 0x0F); // format 3
@@ -526,11 +752,178 @@ mod tests {
         assert_eq!(Header::decode(&none.encode()), Ok(none));
         assert_eq!(none.encode()[2] >> 4, 0);
         // lengths below the header and above the data buffer
-        for (length, ok) in [(15u16, false), (16, true), (16_384, true), (16_385, false), (0xFFFF, false)] {
-            let r = Header::decode(&Header { length, ..h }.encode());
+        for (length, ok) in [(0u16, false), (15, false), (16, true), (16_384, true), (16_385, false), (0xFFFF, false)] {
+            let mut b = h.encode();
+            b[0..2].copy_from_slice(&length.to_le_bytes());
+            let r = Header::decode(&b);
             assert_eq!(r.is_ok(), ok, "{length}");
+            assert_eq!(Length::new(length as usize).is_some(), ok, "{length}");
             if !ok {
                 assert_eq!(r, Err(Error::Length(length)));
+            }
+        }
+    }
+
+    // -- header laws: exhaustive over the small fields --------------------------
+
+    const KINDS: [Kind; 5] = [Kind::Rx, Kind::Tx, Kind::Command, Kind::Result, Kind::Event];
+    const FORMATS: [Option<Format>; 3] = [None, Some(Format::Sc16), Some(Format::Sc12)];
+    /// The boundaries, both sides of the 1024-byte transfer rule, and one
+    /// with every bit of [13:0] set.
+    const LENGTHS: [usize; 9] = [16, 17, 20, 1020, 1024, 1028, 0x3FFF, 16_383, 16_384];
+    const SEQUENCES: [u16; 5] = [0, 1, 0x7FFF, 0x8000, 0xFFFF];
+    const TIMES: [u64; 6] = [0, 1, 0xFFFF_FFFF, 1 << 32, 0x0123_4567_89AB_CDEF, u64::MAX];
+
+    fn all_channels() -> impl Iterator<Item = Channels> {
+        (0..=3).map(|b| Channels::new(b).unwrap())
+    }
+
+    fn all_flags() -> impl Iterator<Item = Flags> {
+        (0..=0xF).map(|b| Flags::new(b).unwrap())
+    }
+
+    /// Every header built from the values above: every kind, format,
+    /// channel set and flag set, with representative lengths, sequences
+    /// and times.
+    fn headers() -> impl Iterator<Item = Header> {
+        LENGTHS.into_iter().flat_map(|l| {
+            let length = Length::new(l).unwrap();
+            KINDS.into_iter().flat_map(move |kind| {
+                FORMATS.into_iter().flat_map(move |format| {
+                    all_channels().flat_map(move |channels| {
+                        all_flags().flat_map(move |flags| {
+                            SEQUENCES.into_iter().flat_map(move |sequence| {
+                                TIMES.into_iter().map(move |time| Header { length, kind, format, channels, sequence, flags, time })
+                            })
+                        })
+                    })
+                })
+            })
+        })
+    }
+
+    fn words(b: &[u8; HEADER]) -> [u32; 4] {
+        std::array::from_fn(|i| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]))
+    }
+
+    fn bytes(w: [u32; 4]) -> [u8; HEADER] {
+        std::array::from_fn(|i| w[i / 4].to_le_bytes()[i % 4])
+    }
+
+    #[test]
+    fn small_types_hold_exactly_the_wire_values() {
+        assert_eq!((0..=255).filter_map(Channels::new).count(), 4);
+        assert_eq!((0..=255).filter_map(Flags::new).count(), 16);
+        assert_eq!((0..=0xFFFF).filter_map(Length::new).count(), DATA_BUFFER - HEADER + 1);
+        assert_eq!([Channels::NONE, Channels::CH0, Channels::CH1, Channels::BOTH].map(Channels::bits), [0, 1, 2, 3]);
+        assert_eq!([Channels::NONE, Channels::CH0, Channels::CH1, Channels::BOTH].map(Channels::count), [0, 1, 1, 2]);
+        assert!(Channels::CH1.contains(1) && !Channels::CH1.contains(0) && !Channels::BOTH.contains(2));
+        assert_eq!((0..4).map(Channels::first).collect::<Vec<_>>(),
+                   [Some(Channels::NONE), Some(Channels::CH0), Some(Channels::BOTH), None]);
+        let f = [Flags::HAS_TIME, Flags::START_OF_BURST, Flags::END_OF_BURST, Flags::OVERFLOW];
+        assert_eq!(f.map(Flags::bits), [1, 2, 4, 8]);
+        let all = f.into_iter().fold(Flags::empty(), |a, b| a | b);
+        assert!(f.iter().all(|&x| all.contains(x)) && all.bits() == 0xF && Flags::empty().is_empty());
+        // code tables: from_code inverts the discriminant, nothing else decodes
+        for code in 0..=255u8 {
+            assert_eq!(Kind::from_code(code).map(|k| k as u8), KINDS.iter().map(|&k| k as u8).find(|&k| k == code));
+            assert_eq!(Format::from_code(code).map(|f| f as u8), (1..=2).find(|&f| f == code));
+        }
+    }
+
+    /// decode(encode(h)) == Ok(h) for every header (the law the typed
+    /// fields make true), and encode(decode(b)) == b.
+    #[test]
+    fn every_header_round_trips() {
+        let mut n = 0;
+        for h in headers() {
+            let b = h.encode();
+            assert_eq!(Header::decode(&b), Ok(h));
+            assert_eq!(Header::decode(&b).unwrap().encode(), b);
+            n += 1;
+        }
+        assert_eq!(n, LENGTHS.len() * 5 * 3 * 4 * 16 * SEQUENCES.len() * TIMES.len());
+    }
+
+    /// Words 0 and 1 built by hand from PROTOCOL.md 2's table, not from
+    /// `field`: length [15:0], type [19:16], format [23:20], channels
+    /// [25:24], [27:26] zero, version [31:28]; sequence [15:0], HAS_TIME 16,
+    /// START_OF_BURST 17, END_OF_BURST 18, OVERFLOW 19, [31:20] zero; time
+    /// words 2-3, low word first.
+    #[test]
+    fn encode_places_every_field_where_the_table_says() {
+        let flag_bit = |f: Flags| {
+            [(Flags::HAS_TIME, 16), (Flags::START_OF_BURST, 17), (Flags::END_OF_BURST, 18), (Flags::OVERFLOW, 19)]
+                .into_iter()
+                .filter(|&(x, _)| f.contains(x))
+                .fold(0u32, |w, (_, bit)| w | 1 << bit)
+        };
+        for h in headers() {
+            let format = match h.format { None => 0, Some(Format::Sc16) => 1, Some(Format::Sc12) => 2 };
+            let kind = match h.kind { Kind::Rx => 0, Kind::Tx => 1, Kind::Command => 2, Kind::Result => 3, Kind::Event => 4 };
+            let w0 = h.length.get() as u32 | kind << 16 | format << 20 | (h.channels.bits() as u32) << 24 | 1 << 28;
+            let w1 = h.sequence as u32 | flag_bit(h.flags);
+            let want = [w0, w1, h.time as u32, (h.time >> 32) as u32];
+            assert_eq!(words(&h.encode()), want, "{h:?}");
+        }
+        // the field table: disjoint, and together exactly words 0 and 1
+        for word in 0..2 {
+            let fields: Vec<_> = field::ALL.iter().filter(|f| f.word == word).collect();
+            assert_eq!(fields.iter().map(|f| f.mask()).fold(0u32, |a, m| { assert_eq!(a & m, 0); a | m }), u32::MAX);
+        }
+    }
+
+    /// Any reserved bit set (word 0 [27:26], word 1 [31:20]), alone or with
+    /// others, is an error naming the field, whatever the rest holds.
+    #[test]
+    fn every_reserved_bit_is_rejected() {
+        let reject = |h: &Header, reserved: &mut dyn Iterator<Item = u32>| {
+            let w = words(&h.encode());
+            for r in reserved {
+                let (r0, r1) = (r & 3, r >> 2);
+                let b = bytes([w[0] | r0 << 26, w[1] | r1 << 20, w[2], w[3]]);
+                let want = if r0 != 0 { Error::Reserved0(r0 as u8) } else { Error::Reserved1(r1 as u16) };
+                assert_eq!(Header::decode(&b), Err(want), "{h:?} reserved {r0:#x} {r1:#x}");
+            }
+        };
+        // each of the 14 bits alone, in a header of every kind, format,
+        // channel set and flag set (and the lengths, sequences and times
+        // the stride passes)
+        for h in headers().step_by(7) {
+            reject(&h, &mut (0..14).map(|k| 1 << k));
+        }
+        // every nonzero value of both fields together, in a few headers
+        for h in headers().step_by(4051) {
+            reject(&h, &mut (1..1 << 14));
+        }
+    }
+
+    /// The top half of word 0 and of word 1, every value: decode accepts
+    /// exactly the defined codes with zero reserved bits (by the table, not
+    /// by `field`), and what it accepts encodes back to the same bytes.
+    #[test]
+    fn decode_accepts_exactly_the_defined_words() {
+        for length in [16u32, 1024, 16_384] {
+            for top in 0..=0xFFFFu32 {
+                let w0 = top << 16 | length;
+                let (kind, format, reserved, version) = (top & 0xF, top >> 4 & 0xF, top >> 10 & 3, top >> 12);
+                let valid = kind <= 4 && format <= 2 && reserved == 0 && version == 1;
+                let b = bytes([w0, 0x0001_0005, 7, 9]);
+                let r = Header::decode(&b);
+                assert_eq!(r.is_ok(), valid, "word 0 {w0:#010x}: {r:?}");
+                if let Ok(h) = r {
+                    assert_eq!(h.encode(), b);
+                    assert_eq!(h.channels.bits() as u32, top >> 8 & 3);
+                }
+            }
+        }
+        let w0 = words(&command(0, &[]).unwrap()[..HEADER].try_into().unwrap())[0];
+        for top in 0..=0xFFFFu32 {
+            let b = bytes([w0, top << 16 | 0xABCD, 1, 2]);
+            let r = Header::decode(&b);
+            assert_eq!(r.is_ok(), top >> 4 == 0, "word 1 {:#010x}: {r:?}", top << 16);
+            if let Ok(h) = r {
+                assert_eq!((h.encode(), h.flags.bits() as u32, h.sequence), (b, top, 0xABCD));
             }
         }
     }
@@ -619,7 +1012,7 @@ mod tests {
         assert_eq!(command(1, &[Op::Read { addr: 3 }; MAX_OPS + 1]), Err(Error::TooManyOps(MAX_OPS + 1)));
         let p = command(7, &[Op::Spi { device: SPI_AD9361, word: 0x80_37_00 }]).unwrap();
         let h = Header::decode(&p).unwrap();
-        assert_eq!((h.kind, h.sequence, h.length), (Kind::Command, 7, 24));
+        assert_eq!((h.kind, h.sequence, h.length.get()), (Kind::Command, 7, 24));
         assert_eq!(&p[16..24], &[0x00, 0x00, 0x00, 0x03, 0x00, 0x37, 0x80, 0x00]);
     }
 
@@ -641,31 +1034,32 @@ mod tests {
     #[test]
     fn tx_packet_full_and_short() {
         let mut out = vec![0xAA; DATA_BUFFER];
-        for (format, ch, times) in [(Format::Sc12, 0b11u8, 2728), (Format::Sc16, 0b01, 4092), (Format::Sc16, 0b11, 128)] {
-            let nv = 2 * ch.count_ones() as usize * times;
+        for (format, ch, times) in [(Format::Sc12, Channels::BOTH, 2728), (Format::Sc16, Channels::CH0, 4092),
+                                    (Format::Sc16, Channels::BOTH, 128)] {
+            let nv = 2 * ch.count() * times;
             let values: Vec<i16> = (0..nv).map(|i| ((i * 2654435761) >> 7) as i16 >> 4).collect();
-            let h = Header { length: 0, kind: Kind::Rx, format: Some(format), mask: ch, sequence: 9,
-                             flags: flag::START_OF_BURST | flag::HAS_TIME, time: 77 };
+            let h = Header { length: Length::MIN, kind: Kind::Rx, format: Some(format), channels: ch, sequence: 9,
+                             flags: Flags::START_OF_BURST | Flags::HAS_TIME, time: 77 };
             let size = tx_packet(h, &values, &mut out);
             let d = Header::decode(&out).unwrap();
-            assert_eq!((d.kind, d.format, d.mask, d.sequence, d.time), (Kind::Tx, Some(format), ch, 9, 77));
-            assert_eq!(size, transfer_size(d.length as usize, DATA_BUFFER));
+            assert_eq!((d.kind, d.format, d.channels, d.sequence, d.time), (Kind::Tx, Some(format), ch, 9, 77));
+            assert_eq!(size, transfer_size(d.length.get(), DATA_BUFFER));
             let mut back = vec![0; nv];
-            let body = &out[HEADER..d.length as usize];
+            let body = &out[HEADER..d.length.get()];
             unpack(format, body, &mut back);
             assert_eq!(back, values);
-            assert!(out[d.length as usize..size].iter().all(|&b| b == 0));
+            assert!(out[d.length.get()..size].iter().all(|&b| b == 0));
         }
     }
 
-    fn header(length: u16, kind: Kind, sequence: u16) -> Header {
+    fn header(length: usize, kind: Kind, sequence: u16) -> Header {
         Header {
-            length,
+            length: Length::new(length).unwrap(),
             kind,
             format: None,
-            mask: 0,
+            channels: Channels::NONE,
             sequence,
-            flags: if kind == Kind::Event { flag::HAS_TIME } else { 0 },
+            flags: if kind == Kind::Event { Flags::HAS_TIME } else { Flags::empty() },
             time: 0,
         }
     }
@@ -674,7 +1068,7 @@ mod tests {
     fn packet(length: usize, kind: Kind, sequence: u16) -> Vec<u8> {
         let size = transfer_size(length, CONTROL_BUFFER);
         let mut p = vec![0u8; size];
-        p[..HEADER].copy_from_slice(&header(length as u16, kind, sequence).encode());
+        p[..HEADER].copy_from_slice(&header(length, kind, sequence).encode());
         p
     }
 

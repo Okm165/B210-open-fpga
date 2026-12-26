@@ -30,6 +30,7 @@
 
 use b210::ad9361::mock::{self, Access, Mock};
 use b210::ad9361::{Ad9361, Dir, Test};
+use b210::proto::Channels;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -136,6 +137,7 @@ fn run(cmds: &[String], m: &mut Mock) -> Result<Vec<Line>, String> {
     let dir = |s: &str| if s == "rx" { Dir::Rx } else { Dir::Tx };
     let num = |s: &str| s.parse::<f64>().unwrap();
     let byte = |s: &str| u8::from_str_radix(s.trim_start_matches("0x"), if s.starts_with("0x") { 16 } else { 10 }).unwrap();
+    let channels = |s: &str| Channels::new(byte(s)).expect("a channel mask: 0 ..= 3");
     if cmds.first().map(String::as_str) != Some("init") {
         return Err("the first command must be init".into());
     }
@@ -147,7 +149,7 @@ fn run(cmds: &[String], m: &mut Mock) -> Result<Vec<Line>, String> {
         let w: Vec<&str> = cmd.split(' ').collect();
         let ret = match (w[0], w.len()) {
             ("rate", 2) => d.set_rate(num(w[1])).map(Some),
-            ("channels", 3) => d.set_channels(byte(w[1]), byte(w[2])).map(|_| None),
+            ("channels", 3) => d.set_channels(channels(w[1]), channels(w[2])).map(|_| None),
             ("freq", 3) => d.set_lo(dir(w[1]), num(w[2])).map(Some),
             ("gain", 4) => d.set_gain(dir(w[1]), w[2].parse().unwrap(), num(w[3])).map(Some),
             ("bandwidth", 3) => d.set_bandwidth(dir(w[1]), num(w[2])).map(Some),

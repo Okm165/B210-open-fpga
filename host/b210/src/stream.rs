@@ -4,7 +4,7 @@
 //! loop every streaming command runs, the checker it applies to every
 //! packet that arrives, and tx bursts.
 
-use crate::proto::{self, flag, Format, Header, Kind, BUS_BYTES_PER_SEC};
+use crate::proto::{self, Channels, Flags, Format, Header, Kind, Length, BUS_BYTES_PER_SEC};
 use crate::regs::{self, rx};
 use crate::usb::{self, zero_copy, Ctrl};
 use nusb::transfer::{Bulk, In, Out, TransferError};
@@ -57,17 +57,17 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// One stream's shape: its wire format and channel mask.
+/// One stream's shape: its wire format and channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub format: Format,
-    pub mask: u8,
+    pub channels: Channels,
 }
 
 impl Shape {
     /// The number of channels.
     pub fn count(self) -> usize {
-        self.mask.count_ones() as usize
+        self.channels.count()
     }
 
     /// Sample times in a full packet.
@@ -81,7 +81,7 @@ impl Shape {
 
     /// The stream's channel count is the data port's: 2R2T carries two, 1R1T
     /// one. The port is a property of the applied configuration (radio
-    /// register 0x030 bit 1), the mask of the stream.
+    /// register 0x030 bit 1), the channels of the stream.
     pub fn port_matches(self, radio: u32) -> bool {
         let two = radio & crate::device::TWO_R2T != 0;
         self.count() == if two { 2 } else { 1 }
@@ -189,11 +189,11 @@ impl Check {
     /// unless OVERFLOW says sample_times were dropped (then the gap is counted
     /// lost), sequence +1. False for a header that must not be used.
     pub fn header(&mut self, h: &Header, s: Shape, n: usize) -> bool {
-        if h.format != Some(s.format) || h.mask != s.mask || h.flags & flag::HAS_TIME == 0 {
+        if h.format != Some(s.format) || h.channels != s.channels || !h.flags.contains(Flags::HAS_TIME) {
             self.bad_headers += 1;
             return false;
         }
-        let overflow = h.flags & flag::OVERFLOW != 0;
+        let overflow = h.flags.contains(Flags::OVERFLOW);
         if let Some((time, seq)) = self.next {
             let gap = proto::lost(time, 0, h.time);
             if h.sequence != seq || gap < 0 || (gap > 0) != overflow {
@@ -248,7 +248,7 @@ impl Check {
                 return seen;
             }
         };
-        let payload = h.length as usize - proto::HEADER;
+        let payload = h.length.get() - proto::HEADER;
         if payload > 0 {
             let bpt = s.bytes_per_time();
             if !payload.is_multiple_of(bpt) {
@@ -265,7 +265,7 @@ impl Check {
                 seen.data = Some(h);
             }
         }
-        seen.end = self.data_seen && h.flags & flag::END_OF_BURST != 0;
+        seen.end = self.data_seen && h.flags.contains(Flags::END_OF_BURST);
         seen
     }
 }
@@ -322,7 +322,7 @@ pub fn rx_stream(
         rx.submit(zero_copy(rx.allocate(proto::DATA_BUFFER)));
     }
     let r = ctrl
-        .write(regs::RX_CTRL, rx::START | rx::config(s.format, s.mask))
+        .write(regs::RX_CTRL, rx::START | rx::config(s.format, s.channels))
         .map_err(Error::from)
         .and_then(|()| rx_loop(rx, ctrl, s, check, expect, packet));
     usb::drain(rx);
@@ -382,14 +382,15 @@ pub fn burst(s: Shape, at: u64, n: u64, value: impl Fn(u64, usize) -> i16) -> im
                 values.push(value(i0 + i, v));
             }
         }
-        let mut flags = flag::HAS_TIME;
+        let mut flags = Flags::HAS_TIME;
         if p == 0 {
-            flags |= flag::START_OF_BURST;
+            flags |= Flags::START_OF_BURST;
         }
         if p + 1 == packets {
-            flags |= flag::END_OF_BURST;
+            flags |= Flags::END_OF_BURST;
         }
-        let h = Header { length: 0, kind: Kind::Tx, format: Some(s.format), mask: s.mask, sequence: p as u16, flags, time: at + i0 };
+        // the length is tx_packet's to set
+        let h = Header { length: Length::MIN, kind: Kind::Tx, format: Some(s.format), channels: s.channels, sequence: p as u16, flags, time: at + i0 };
         (h, values)
     })
 }
@@ -450,18 +451,18 @@ pub fn within(time: u64, n: usize, from: u64, to: u64) -> Range<usize> {
 mod tests {
     use super::*;
 
-    const S: Shape = Shape { format: Format::Sc12, mask: 0b11 };
+    const S: Shape = Shape { format: Format::Sc12, channels: Channels::BOTH };
 
     #[test]
     fn the_bus_limit_is_checked_where_a_stream_starts() {
-        let two_sc16 = Shape { format: Format::Sc16, mask: 0b11 };
+        let two_sc16 = Shape { format: Format::Sc16, channels: Channels::BOTH };
         assert!(two_sc16.check_bus(30.72e6).is_ok()); // 245.76 MB/s
         let e = two_sc16.check_bus(61.44e6).unwrap_err();
         assert!(matches!(e, Error::Bus { .. }) && e.to_string().contains("491520000"), "{e}");
         // exactly 400 MB/s is not below the limit
         let e = two_sc16.check_bus(50e6).unwrap_err();
         assert!(e.to_string().contains("400"), "{e}");
-        assert!(Shape { format: Format::Sc16, mask: 0b01 }.check_bus(61.44e6).is_ok());
+        assert!(Shape { format: Format::Sc16, channels: Channels::CH0 }.check_bus(61.44e6).is_ok());
         assert!(S.check_bus(61.44e6).is_ok()); // sc12, 2 channels: 368.64
         // full duplex: 2 x 2 sc16 at 30.72 is 491.52 MB/s, over the bus
         assert!(two_sc16.check_bus(30.72e6).is_ok());
@@ -473,34 +474,34 @@ mod tests {
     #[test]
     fn a_stream_must_match_the_data_port() {
         use crate::device::TWO_R2T;
-        assert!(Shape { format: Format::Sc12, mask: 0b01 }.port_matches(0));
-        assert!(!Shape { format: Format::Sc12, mask: 0b11 }.port_matches(0));
+        assert!(Shape { format: Format::Sc12, channels: Channels::CH0 }.port_matches(0));
+        assert!(!Shape { format: Format::Sc12, channels: Channels::BOTH }.port_matches(0));
         assert!(S.port_matches(TWO_R2T));
-        assert!(!Shape { format: Format::Sc12, mask: 0b01 }.port_matches(TWO_R2T));
+        assert!(!Shape { format: Format::Sc12, channels: Channels::CH0 }.port_matches(TWO_R2T));
     }
 
-    fn rx_header(time: u64, sequence: u16, flags: u16) -> Header {
-        Header { length: 0, kind: Kind::Rx, format: Some(S.format), mask: S.mask, sequence, flags: flag::HAS_TIME | flags, time }
+    fn rx_header(time: u64, sequence: u16, flags: Flags) -> Header {
+        Header { length: Length::MIN, kind: Kind::Rx, format: Some(S.format), channels: S.channels, sequence, flags: Flags::HAS_TIME | flags, time }
     }
 
     #[test]
     fn check_counts_a_gap_as_lost_only_with_overflow() {
         let mut c = Check::default();
-        assert!(c.header(&rx_header(1000, 7, 0), S, 100));
+        assert!(c.header(&rx_header(1000, 7, Flags::empty()), S, 100));
         // contiguous, sequence +1: clean
-        assert!(c.header(&rx_header(1100, 8, 0), S, 100));
+        assert!(c.header(&rx_header(1100, 8, Flags::empty()), S, 100));
         assert!(c.clean());
         // a gap of 50 flagged OVERFLOW: lost, header fine
-        assert!(c.header(&rx_header(1250, 9, flag::OVERFLOW), S, 100));
+        assert!(c.header(&rx_header(1250, 9, Flags::OVERFLOW), S, 100));
         assert_eq!((c.lost, c.overflow_flags, c.bad_headers), (50, 1, 0));
         // a gap without OVERFLOW: lost and a bad header
-        assert!(c.header(&rx_header(1360, 10, 0), S, 100));
+        assert!(c.header(&rx_header(1360, 10, Flags::empty()), S, 100));
         assert_eq!((c.lost, c.bad_headers), (60, 1));
         // OVERFLOW without a gap: a bad header, nothing lost
-        assert!(c.header(&rx_header(1460, 11, flag::OVERFLOW), S, 100));
+        assert!(c.header(&rx_header(1460, 11, Flags::OVERFLOW), S, 100));
         assert_eq!((c.lost, c.bad_headers), (60, 2));
         // time going backwards: a bad header, nothing lost
-        assert!(c.header(&rx_header(1500, 12, 0), S, 100));
+        assert!(c.header(&rx_header(1500, 12, Flags::empty()), S, 100));
         assert_eq!((c.lost, c.bad_headers), (60, 3));
         assert_eq!((c.packets, c.sample_times, c.first), (6, 600, Some(1000)));
         assert!(!c.clean());
@@ -509,20 +510,20 @@ mod tests {
     #[test]
     fn check_wants_sequence_plus_one_across_the_wrap() {
         let mut c = Check::default();
-        c.header(&rx_header(0, 0xFFFF, 0), S, 10);
-        c.header(&rx_header(10, 0, 0), S, 10);
+        c.header(&rx_header(0, 0xFFFF, Flags::empty()), S, 10);
+        c.header(&rx_header(10, 0, Flags::empty()), S, 10);
         assert_eq!(c.bad_headers, 0);
-        c.header(&rx_header(20, 2, 0), S, 10); // 1 skipped
+        c.header(&rx_header(20, 2, Flags::empty()), S, 10); // 1 skipped
         assert_eq!(c.bad_headers, 1);
     }
 
     #[test]
-    fn check_rejects_wrong_format_mask_or_no_time() {
+    fn check_rejects_wrong_format_channels_or_no_time() {
         for h in [
-            Header { format: Some(Format::Sc16), ..rx_header(0, 0, 0) },
-            Header { format: None, ..rx_header(0, 0, 0) },
-            Header { mask: 0b01, ..rx_header(0, 0, 0) },
-            Header { flags: 0, ..rx_header(0, 0, 0) },
+            Header { format: Some(Format::Sc16), ..rx_header(0, 0, Flags::empty()) },
+            Header { format: None, ..rx_header(0, 0, Flags::empty()) },
+            Header { channels: Channels::CH0, ..rx_header(0, 0, Flags::empty()) },
+            Header { flags: Flags::empty(), ..rx_header(0, 0, Flags::empty()) },
         ] {
             let mut c = Check::default();
             assert!(!c.header(&h, S, 10), "{h:?}");
@@ -533,7 +534,7 @@ mod tests {
     #[test]
     fn check_values_counts_every_mismatch_and_keeps_the_first_few() {
         let mut c = Check::default();
-        let h = rx_header(100, 0, 0);
+        let h = rx_header(100, 0, Flags::empty());
         let expect = |t: u64| [t as i16, 1, 2, 3];
         // 10 sample times, value 2 wrong in each
         let v: Vec<i16> = (0..10).flat_map(|k| [100 + k, 1, 9, 3]).collect();
@@ -547,7 +548,7 @@ mod tests {
         assert_eq!(c.mismatches.len(), REPORTED);
         assert_eq!(c.mismatches[1], Mismatch { time: 101, value: 2, got: 9, want: 2 });
         // one channel compares I0 Q0 only
-        let one = Shape { mask: 0b01, ..S };
+        let one = Shape { channels: Channels::CH0, ..S };
         let mut c = Check::default();
         c.values(&h, &[100, 1, 101, 1], one, &expect);
         assert_eq!(c.bad_values, 0);
@@ -570,13 +571,13 @@ mod tests {
         let mut c = Check::default();
         let mut values = Vec::new();
         // the stopped stream's END_OF_BURST, header only: ignored
-        let stale = c.packet(&wire(rx_header(5, 3, flag::END_OF_BURST), 0), S, &expect, &mut values);
+        let stale = c.packet(&wire(rx_header(5, 3, Flags::END_OF_BURST), 0), S, &expect, &mut values);
         assert_eq!(stale, Seen::default());
-        let data = c.packet(&wire(rx_header(100, 0, 0), 4), S, &expect, &mut values);
+        let data = c.packet(&wire(rx_header(100, 0, Flags::empty()), 4), S, &expect, &mut values);
         assert_eq!((data.data.map(|h| h.time), data.sample_times, data.end), (Some(100), true, false));
         assert_eq!(values.len(), 4 * 4);
         // now an END_OF_BURST ends the stream
-        let end = c.packet(&wire(rx_header(104, 1, flag::END_OF_BURST), 0), S, &expect, &mut values);
+        let end = c.packet(&wire(rx_header(104, 1, Flags::END_OF_BURST), 0), S, &expect, &mut values);
         assert!(end.end && !end.sample_times);
         assert!(c.clean(), "{c:?}");
     }
@@ -586,44 +587,44 @@ mod tests {
         let expect = |_| [0; 4];
         let mut c = Check::default();
         let mut values = Vec::new();
-        let mut p = wire(rx_header(0, 0, 0), 4);
+        let mut p = wire(rx_header(0, 0, Flags::empty()), 4);
         let h = Header::decode(&p).unwrap();
         p[..proto::HEADER].copy_from_slice(&Header { kind: Kind::Result, ..h }.encode());
         assert_eq!(c.packet(&p, S, &expect, &mut values), Seen::default());
         // 4 sample times of 2 channels read as 1 channel: 24 bytes are 8 of 3
-        let one = Shape { mask: 0b01, ..S };
-        let p = wire(rx_header(0, 0, 0), 4);
+        let one = Shape { channels: Channels::CH0, ..S };
+        let p = wire(rx_header(0, 0, Flags::empty()), 4);
         assert!(c.packet(&p, one, &expect, &mut values).sample_times, "whole sample times of the other shape");
         // a payload of 5 bytes is no whole sample time of either
         let mut odd = p.clone();
-        odd[..proto::HEADER].copy_from_slice(&Header { length: proto::HEADER as u16 + 5, ..h }.encode());
+        odd[..proto::HEADER].copy_from_slice(&Header { length: Length::new(proto::HEADER + 5).unwrap(), ..h }.encode());
         assert_eq!(c.packet(&odd, S, &expect, &mut values), Seen::default());
-        assert_eq!(c.bad_headers, 3); // kind, mask (the 1-channel read), partial
+        assert_eq!(c.bad_headers, 3); // kind, channels (the 1-channel read), partial
     }
 
     #[test]
     fn burst_packetises_with_flags_sequences_and_times() {
-        let s = Shape { format: Format::Sc16, mask: 0b01 }; // 4092 per packet
+        let s = Shape { format: Format::Sc16, channels: Channels::CH0 }; // 4092 per packet
         let value = |i: u64, v: usize| (i as i16).wrapping_mul(3).wrapping_add(v as i16) & 0x7FF;
         let n = 2 * 4092 + 100;
         let p: Vec<(Header, Vec<i16>)> = burst(s, 1_000, n, value).collect();
         assert_eq!(p.len(), 3);
-        let flags: Vec<u16> = p.iter().map(|(h, _)| h.flags).collect();
+        let flags: Vec<Flags> = p.iter().map(|(h, _)| h.flags).collect();
         assert_eq!(flags, [
-            flag::HAS_TIME | flag::START_OF_BURST,
-            flag::HAS_TIME,
-            flag::HAS_TIME | flag::END_OF_BURST,
+            Flags::HAS_TIME | Flags::START_OF_BURST,
+            Flags::HAS_TIME,
+            Flags::HAS_TIME | Flags::END_OF_BURST,
         ]);
         assert_eq!(p.iter().map(|(h, _)| (h.sequence, h.time)).collect::<Vec<_>>(), [(0, 1_000), (1, 5_092), (2, 9_184)]);
         assert_eq!(p.iter().map(|(_, v)| v.len()).collect::<Vec<_>>(), [2 * 4092, 2 * 4092, 2 * 100]);
-        assert!(p.iter().all(|(h, _)| h.format == Some(s.format) && h.mask == s.mask && h.kind == Kind::Tx));
+        assert!(p.iter().all(|(h, _)| h.format == Some(s.format) && h.channels == s.channels && h.kind == Kind::Tx));
         // the values are value(i, v), i counted from the burst's start
         assert_eq!(&p[1].1[..4], &[value(4092, 0), value(4092, 1), value(4093, 0), value(4093, 1)]);
         assert_eq!(*p[2].1.last().unwrap(), value(n - 1, 1));
         // a burst of exactly one full packet: START and END on it
         let one: Vec<_> = burst(s, 0, 4092, value).collect();
         assert_eq!(one.len(), 1);
-        assert_eq!(one[0].0.flags, flag::HAS_TIME | flag::START_OF_BURST | flag::END_OF_BURST);
+        assert_eq!(one[0].0.flags, Flags::HAS_TIME | Flags::START_OF_BURST | Flags::END_OF_BURST);
         assert_eq!(burst(s, 0, 0, value).count(), 0);
     }
 

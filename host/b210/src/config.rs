@@ -143,6 +143,7 @@ use crate::ad9361::{
     Dir, MAX_LO, MAX_RATE, MAX_RATE_2CH, MAX_RX_BANDWIDTH, MAX_RX_GAIN, MAX_TX_BANDWIDTH, MAX_TX_GAIN, MIN_LO, MIN_RATE,
     MIN_RX_BANDWIDTH, MIN_TX_BANDWIDTH, RX_GAIN_STEP, TX_GAIN_STEP,
 };
+use crate::proto::Channels;
 
 // -- the file ---------------------------------------------------------------
 
@@ -219,31 +220,31 @@ impl Tx {
     }
 }
 
-/// Which chains are on: a channel mask per direction (bit c: channel c).
+/// Which chains are on: the channels of each direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chains {
-    pub rx: u8,
-    pub tx: u8,
+    pub rx: Channels,
+    pub tx: Channels,
 }
 
 impl Chains {
-    pub const NONE: Chains = Chains { rx: 0, tx: 0 };
+    pub const NONE: Chains = Chains { rx: Channels::NONE, tx: Channels::NONE };
 
     fn and(self, o: Chains) -> Chains {
         Chains { rx: self.rx & o.rx, tx: self.tx & o.tx }
     }
 
     pub fn rx_count(self) -> usize {
-        self.rx.count_ones() as usize
+        self.rx.count()
     }
 
     pub fn tx_count(self) -> usize {
-        self.tx.count_ones() as usize
+        self.tx.count()
     }
 
     /// Whether tx channel `c` is on.
     pub fn tx_on(self, c: usize) -> bool {
-        self.tx >> c & 1 != 0
+        self.tx.contains(c)
     }
 
     /// The data port carries two channels of a direction.
@@ -257,9 +258,10 @@ impl Chains {
     }
 }
 
-/// The channel mask of the present channels.
-fn mask<T>(channels: [Option<&T>; 2]) -> u8 {
-    channels[0].is_some() as u8 | (channels[1].is_some() as u8) << 1
+/// The present channels.
+fn present<T>(channels: [Option<&T>; 2]) -> Channels {
+    let one = |c: usize, ch: Channels| if channels[c].is_some() { ch } else { Channels::NONE };
+    one(0, Channels::CH0) | one(1, Channels::CH1)
 }
 
 // -- validation ---------------------------------------------------------------
@@ -376,8 +378,8 @@ impl Config {
     }
 
     pub fn chains(&self) -> Chains {
-        let rx = self.rx.as_ref().map_or(0, |r| mask(r.channels()));
-        let tx = self.tx.as_ref().map_or(0, |t| mask(t.channels()));
+        let rx = self.rx.as_ref().map_or(Channels::NONE, |r| present(r.channels()));
+        let tx = self.tx.as_ref().map_or(Channels::NONE, |t| present(t.channels()));
         Chains { rx, tx }
     }
 
@@ -404,8 +406,8 @@ impl Config {
             || differs(p.now.rate_hz, want.rate_hz).is_some()
             || differs(p.now.bandwidth_hz[Dir::Tx as usize], want.bandwidth_hz[Dir::Tx as usize]).is_some()
             || (0..2).any(|d| differs(p.now.lo_hz[d], want.lo_hz[d]).is_some())
-            || (chains_off && kept.tx != 0)
-            || (chains_on && new_chains.tx != 0)
+            || (chains_off && !kept.tx.is_empty())
+            || (chains_on && !new_chains.tx.is_empty())
             || now_chains.is_none_or(|n| n.dual() != kept.dual() || kept.dual() != new_chains.dual());
         for c in 0..2 {
             let switched_off = on(now_chains, c) && !new_chains.tx_on(c);
@@ -609,7 +611,7 @@ mod tests {
         let t = c.tx.as_ref().unwrap();
         assert_eq!((t.lo_hz, t.bandwidth_hz), (2.45e9, 20e6));
         assert_eq!((t.ch0, t.ch1), (Some(TxChannel { gain_db: 60.0 }), Some(TxChannel { gain_db: 55.5 })));
-        assert_eq!(c.chains(), Chains { rx: 0b11, tx: 0b11 });
+        assert_eq!(c.chains(), Chains { rx: Channels::BOTH, tx: Channels::BOTH });
     }
 
     #[test]
@@ -617,7 +619,7 @@ mod tests {
         let c = Config::parse(MINIMAL).unwrap();
         assert_eq!(c.reference, Reference::Internal);
         assert_eq!(c.tx, None);
-        assert_eq!(c.chains(), Chains { rx: 0b01, tx: 0 });
+        assert_eq!(c.chains(), Chains { rx: Channels::CH0, tx: Channels::NONE });
     }
 
     /// The ready-made configurations: each is accepted, and none transmits.
@@ -802,7 +804,7 @@ mod tests {
 
     #[test]
     fn from_unknown_everything_in_order() {
-        let all = Chains { rx: 0b11, tx: 0b11 };
+        let all = Chains { rx: Channels::BOTH, tx: Channels::BOTH };
         assert_eq!(Config::changes(None, &example()), [
             mute(0), mute(1), C::Chains(Chains::NONE),
             C::Reference(Reference::Internal), C::Rate { hz: 30.72e6 },
@@ -865,7 +867,7 @@ mod tests {
         let both = example();
         let mut one = both.clone();
         tx(&mut one).ch1 = None;
-        let rx2_tx1 = Chains { rx: 0b11, tx: 0b01 };
+        let rx2_tx1 = Chains { rx: Channels::BOTH, tx: Channels::CH0 };
         // off: tx 0 stays on, so set_channels calibrates it: both muted
         assert_eq!(Config::changes(Some(&both), &one), [
             mute(0), mute(1), C::Chains(rx2_tx1), C::Gain { direction: DTx, channel: 0, db: 60.0 },
@@ -875,10 +877,10 @@ mod tests {
         rx_only.tx = None;
         let mut one_tx = rx_only.clone();
         one_tx.tx = Some(Tx { lo_hz: 2.45e9, bandwidth_hz: 20e6, ch0: Some(TxChannel { gain_db: 60.0 }), ch1: None });
-        assert_eq!(Config::changes(Some(&one_tx), &rx_only), [mute(0), C::Chains(Chains { rx: 0b11, tx: 0 })]);
+        assert_eq!(Config::changes(Some(&one_tx), &rx_only), [mute(0), C::Chains(Chains { rx: Channels::BOTH, tx: Channels::NONE })]);
         // on: a new transmitter mutes the running one; gains last
         assert_eq!(Config::changes(Some(&one), &both), [
-            mute(0), C::Chains(Chains { rx: 0b11, tx: 0b11 }),
+            mute(0), C::Chains(Chains { rx: Channels::BOTH, tx: Channels::BOTH }),
             C::Gain { direction: DTx, channel: 0, db: 60.0 }, C::Gain { direction: DTx, channel: 1, db: 55.5 },
         ]);
     }
@@ -891,8 +893,8 @@ mod tests {
         let mut one = two.clone();
         one.rate_hz = 61.44e6;
         rx(&mut one).ch1 = None;
-        let rx0 = Chains { rx: 0b01, tx: 0 };
-        let rx01 = Chains { rx: 0b11, tx: 0 };
+        let rx0 = Chains { rx: Channels::CH0, tx: Channels::NONE };
+        let rx01 = Chains { rx: Channels::BOTH, tx: Channels::NONE };
         assert_eq!(Config::changes(Some(&two), &one), [
             C::Chains(rx0), C::Rate { hz: 61.44e6 }, C::Bandwidth { direction: DRx, hz: 20e6 },
         ]);
@@ -915,8 +917,8 @@ mod tests {
         tx(&mut new).ch1 = None;
         assert_eq!(Config::changes(Some(&old), &new), [
             mute(0), mute(1),
-            C::Chains(Chains { rx: 0b01, tx: 0b01 }),
-            C::Chains(Chains { rx: 0b11, tx: 0b01 }),
+            C::Chains(Chains { rx: Channels::CH0, tx: Channels::CH0 }),
+            C::Chains(Chains { rx: Channels::BOTH, tx: Channels::CH0 }),
             C::Gain { direction: DRx, channel: 1, db: 0.0 },
             C::Gain { direction: DTx, channel: 0, db: 40.0 },
         ]);
@@ -929,7 +931,7 @@ mod tests {
         let old = example();
         let mut new = old.clone();
         rx(&mut new).ch1 = None;
-        let rx1_tx2 = C::Chains(Chains { rx: 0b01, tx: 0b11 });
+        let rx1_tx2 = C::Chains(Chains { rx: Channels::CH0, tx: Channels::BOTH });
         let plan = Config::changes(Some(&old), &new);
         assert_eq!(plan, [
             mute(0), mute(1), rx1_tx2,
@@ -943,7 +945,7 @@ mod tests {
         let (mut old, mut new) = (old, new);
         old.tx = None;
         new.tx = None;
-        assert_eq!(Config::changes(Some(&old), &new), [C::Chains(Chains { rx: 0b01, tx: 0 })]);
+        assert_eq!(Config::changes(Some(&old), &new), [C::Chains(Chains { rx: Channels::CH0, tx: Channels::NONE })]);
     }
 
     // -- the plan: properties over generated pairs --------------------------------
@@ -973,7 +975,7 @@ mod tests {
     }
 
     fn dual(c: Chains) -> bool {
-        c.rx == 0b11 || c.tx == 0b11
+        c.rx == Channels::BOTH || c.tx == Channels::BOTH
     }
 
     impl Model {
@@ -1024,7 +1026,7 @@ mod tests {
                 C::Chains(c) => {
                     let old = self.chains;
                     // any tx chain on: set_channels calibrates it
-                    if c.tx != 0 || old.is_none_or(|o| dual(o) != dual(c)) {
+                    if !c.tx.is_empty() || old.is_none_or(|o| dual(o) != dual(c)) {
                         self.muted("chains")?;
                     }
                     for k in 0..2 {
@@ -1052,9 +1054,9 @@ mod tests {
         let mut check = |ok: bool, what: &str| if !ok { bad.push(what.to_string()) };
         check(m.reference == Some(c.reference), "reference");
         check(m.rate_hz == Some(c.rate_hz), "rate");
-        let present = |a: bool, b: bool| a as u8 | (b as u8) << 1;
-        let rx_on = c.rx.as_ref().map_or(0, |r| present(r.ch0.is_some(), r.ch1.is_some()));
-        let tx_on = c.tx.as_ref().map_or(0, |t| present(t.ch0.is_some(), t.ch1.is_some()));
+        let present = |a: bool, b: bool| Channels::new(a as u8 | (b as u8) << 1).unwrap();
+        let rx_on = c.rx.as_ref().map_or(Channels::NONE, |r| present(r.ch0.is_some(), r.ch1.is_some()));
+        let tx_on = c.tx.as_ref().map_or(Channels::NONE, |t| present(t.ch0.is_some(), t.ch1.is_some()));
         check(m.chains == Some(Chains { rx: rx_on, tx: tx_on }), "chains");
         if let Some(r) = &c.rx {
             check(m.bandwidth_hz[0] == Some(r.bandwidth_hz), "rx bandwidth");
@@ -1116,10 +1118,10 @@ mod tests {
                     -1
                 }
                 C::Chains(c) => {
-                    let sub = |a: u8, b: u8| a & !b == 0;
+                    let sub = Channels::is_subset;
                     let off = before.is_none_or(|o| sub(c.rx, o.rx) && sub(c.tx, o.tx));
                     let on = before.is_some_and(|o| sub(o.rx, c.rx) && sub(o.tx, c.tx));
-                    if c.tx != 0 || before.is_none_or(|o| dual(o) != dual(c))
+                    if !c.tx.is_empty() || before.is_none_or(|o| dual(o) != dual(c))
                     {
                         could_transmit = true;
                     }

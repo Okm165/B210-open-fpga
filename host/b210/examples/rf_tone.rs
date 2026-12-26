@@ -24,7 +24,7 @@ use anyhow::{bail, Context, Result};
 use b210::config::Config;
 use b210::device::Device;
 use b210::dsp::TestTone;
-use b210::proto::Format;
+use b210::proto::{Channels, Format};
 use b210::quality;
 use b210::regs::{self, rx_source};
 use b210::stream::{self, Check, Shape};
@@ -90,7 +90,7 @@ fn main() -> Result<()> {
     }
 
     let mut usb = Usb::open(DEPTH_MS_DEFAULT)?;
-    let s = Shape { format: Format::Sc12, mask: 0b01 };
+    let s = Shape { format: Format::Sc12, channels: Channels::CH0 };
     println!("{:>6}  {:>10}  {:>9}  {:>7}   {:>9}  {:>9}", "rx dB", "+1MHz dBFS", "rms dBFS",
              "clipped", "peak dBFS", "peak MHz");
     let mut tone_db: Vec<(f64, f64)> = Vec::new();

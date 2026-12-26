@@ -322,10 +322,10 @@ impl<E: Exec> Device<E> {
     /// stream runs (PROTOCOL.md 6, radio bit 1).
     fn set_data_port(&mut self, chains: config::Chains) -> Result<(), Error> {
         // all chains off is the mute step of a plan, not a port mode: keep it
-        if chains.rx == 0 && chains.tx == 0 {
+        if chains.rx.is_empty() && chains.tx.is_empty() {
             return Ok(());
         }
-        let two = chains.rx.count_ones() > 1 || chains.tx.count_ones() > 1;
+        let two = chains.dual();
         let radio = RESETB | if two { TWO_R2T } else { 0 };
         if radio == self.radio {
             return Ok(());
@@ -409,7 +409,7 @@ impl<E: Exec> Device<E> {
                 // on after init (UHD's initialize leaves it off too), which
                 // an rx-only config has nothing else to do. Measured: IRR
                 // 49.3 dB off, 78.9 dB on.
-                if ch.rx != 0 {
+                if !ch.rx.is_empty() {
                     ad.enable_rx_iq_tracking()?;
                 }
                 return self.set_data_port(ch);
@@ -433,6 +433,7 @@ mod tests {
     use super::*;
     use crate::ad9361::{mock, Dir};
     use crate::config::Chains;
+    use crate::proto::Channels;
 
     /// A fake FPGA: an AD9361 register file answering by a rule
     /// (`mock::settled`), POLL executed as PROTOCOL.md says (repeat the last
@@ -805,7 +806,7 @@ mod tests {
         let mut d = Device::bring_up(&mut f).unwrap();
         for c in [
             Change::Rate { hz: 20e6 },
-            Change::Chains(Chains { rx: 0b01, tx: 0b01 }),
+            Change::Chains(Chains { rx: Channels::CH0, tx: Channels::CH0 }),
             Change::Gain { direction: Dir::Rx, channel: 0, db: 30.0 },
             Change::Gain { direction: Dir::Tx, channel: 0, db: 10.0 },
             Change::Rate { hz: 10e6 },

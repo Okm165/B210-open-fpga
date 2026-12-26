@@ -4,8 +4,9 @@
 // block that builds or checks a packet header (command, events, rx_framer,
 // tx_deframer). Included inside a module body: `include "protocol.vh".
 //
-// Header word 0: version [31:28], channels [27:24], format [23:20],
-// type [19:16], length [15:0]. Header word 1: flags [19:16], sequence [15:0].
+// Header word 0: version [31:28], [27:26] zero, channels [25:24],
+// format [23:20], type [19:16], length [15:0]. Header word 1: [31:20] zero,
+// flags [19:16], sequence [15:0].
 
 // protocol version, header word 0 bits 31:28
 localparam [3:0] VERSION   = 4'd1;

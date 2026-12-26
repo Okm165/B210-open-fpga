@@ -58,10 +58,10 @@ pub mod rx {
     pub const START: u32 = 1 << 0;
     pub const STOP: u32 = 1 << 1;
     pub const TIMED: u32 = 1 << 3;
-    /// The configuration word: format (its wire code, 1 sc16, 2 sc12) and
-    /// channel mask.
-    pub fn config(format: crate::proto::Format, mask: u8) -> u32 {
-        (format as u32) << 4 | (mask as u32) << 8
+    /// The configuration word: format [7:4] (its wire code, 1 sc16, 2
+    /// sc12) and channels [9:8].
+    pub fn config(format: crate::proto::Format, channels: crate::proto::Channels) -> u32 {
+        (format as u32) << 4 | (channels.bits() as u32) << 8
     }
 }
 
