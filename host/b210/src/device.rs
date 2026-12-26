@@ -485,7 +485,7 @@ impl<E: Exec> Device<E> {
             }
         }
         let Chip::Up(ad) = &self.chip else { unreachable!("just set") };
-        let bands = regs::bands::rx(ad.lo(Dir::Rx)) | regs::bands::tx(ad.lo(Dir::Tx));
+        let bands = regs::bands::rx(ad.rx_band()) | regs::bands::tx(ad.tx_band());
         self.set_bands(bands).inspect_err(|_| self.poison())
     }
 
@@ -623,13 +623,15 @@ impl<E: Exec> Device<E> {
             // run, the enabled chains restored (what `changes` assumes)
             Change::Rate { hz } => ad.set_rate(hz).map(drop),
             Change::Bandwidth { direction, hz } => ad.set_bandwidth(direction, hz).map(drop),
-            // the front end's band-select switches follow the LO reached
-            // (UHD update_bandsel)
+            // the front end's band-select switches follow the chip's port,
+            // which the LO reached decided (UHD update_bandsel): one
+            // decision for both
             Change::Lo { direction, hz } => {
-                let lo = ad.set_lo(direction, hz)?;
+                ad.set_lo(direction, hz)?;
+                let (rx, tx) = (regs::bands::rx(ad.rx_band()), regs::bands::tx(ad.tx_band()));
                 let bands = match direction {
-                    Dir::Rx => self.bands & !regs::bands::RX | regs::bands::rx(lo),
-                    Dir::Tx => self.bands & !regs::bands::TX | regs::bands::tx(lo),
+                    Dir::Rx => self.bands & !regs::bands::RX | rx,
+                    Dir::Tx => self.bands & !regs::bands::TX | tx,
                 };
                 return self.set_bands(bands);
             }
@@ -1137,6 +1139,70 @@ mod tests {
         assert_eq!(f.bands, RX_C | TX_A, "what the FPGA was told");
         let writes = f.ops().iter().filter(|o| matches!(o, Op::Write { addr: regs::BANDS, .. })).count();
         assert_eq!(writes, 1 + 2 + 2 + 1, "bring-up, then one per LO change");
+    }
+
+    /// D1: the AD9361's input or output port and the board's band-select
+    /// switch are one decision, from the LO the synthesizer reached. A
+    /// request within half a step below an edge reaches the edge itself:
+    /// the port chosen from the request and the switch from the LO reached
+    /// were different bands. The oracle here is independent of the driver:
+    /// the LO reached, exactly, from the words the fake FPGA received
+    /// (0x231-0x235 + 0x40 dir, 0x005), against UHD's edges (rx C below
+    /// 2.2 GHz, B below 4 GHz, A above; tx B below 2.5 GHz, A above).
+    #[test]
+    fn the_chips_port_and_the_band_switches_agree_at_the_edges() {
+        use regs::bands::*;
+        const MODULUS: u128 = 8_388_593;
+        const REF_HZ: u128 = 80_000_000;
+        // the LO reached is at or above `edge`, exactly
+        let reached_from = |regs: &[u8; 1024], dir: Dir, edge: u64| -> bool {
+            let o = 0x40 * dir as usize;
+            let nfrac = regs[0x233 + o] as u128 | (regs[0x234 + o] as u128) << 8 | (regs[0x235 + o] as u128) << 16;
+            let nint = regs[0x231 + o] as u128 | (regs[0x232 + o] as u128) << 8;
+            let k = regs[0x005] >> (4 * dir as usize) & 0x0F;
+            let div = 2u128 << k;
+            REF_HZ * (nint * MODULUS + nfrac) >= edge as u128 * div * MODULUS
+        };
+        let config = |dir: Dir, lo: u64| {
+            let section = if dir == Dir::Rx { "rx" } else { "tx" };
+            Config::parse(&format!("rate_hz = 30.72e6\n[{section}]\nlo_hz = {lo}\nbandwidth_hz = 10e6\nch0 = {{ gain_db = 10 }}\n")).unwrap()
+        };
+        // the four requests of theory-host-types D1, then every edge +- 8 Hz
+        // (more than 3 synthesizer steps of 2.38 Hz at 2.2 / 2.5 GHz and
+        // 4.77 Hz at 4 GHz on each side)
+        let mut requests = vec![(Dir::Rx, 2_199_999_999), (Dir::Rx, 3_999_999_998), (Dir::Rx, 3_999_999_999), (Dir::Tx, 2_499_999_999)];
+        for (dir, edge) in [(Dir::Rx, 2_200_000_000u64), (Dir::Rx, 4_000_000_000), (Dir::Tx, 2_500_000_000)] {
+            requests.extend((edge - 8..=edge + 8).map(|lo| (dir, lo)));
+        }
+        let mut f = Fpga::new(mock::settled);
+        let mut d = Device::bring_up(&mut f).unwrap();
+        let mut bad = Vec::new();
+        for &(dir, lo) in &requests {
+            d.apply(&config(dir, lo)).unwrap();
+            let fpga = &d.spi().ctrl();
+            let (port, switch, want) = match dir {
+                Dir::Rx => {
+                    let port = match fpga.regs[0x004] & 0x3F { 0x30 => RX_C, 0x0C => RX_B, 0x03 => RX_A, p => panic!("rx port {p:#x}") };
+                    let want = if !reached_from(&fpga.regs, dir, 2_200_000_000) {
+                        RX_C
+                    } else if !reached_from(&fpga.regs, dir, 4_000_000_000) {
+                        RX_B
+                    } else {
+                        RX_A
+                    };
+                    (port, fpga.bands & RX, want)
+                }
+                Dir::Tx => {
+                    let port = if fpga.regs[0x004] & 0x40 != 0 { TX_B } else { TX_A };
+                    let want = if reached_from(&fpga.regs, dir, 2_500_000_000) { TX_A } else { TX_B };
+                    (port, fpga.bands & TX, want)
+                }
+            };
+            if (port, switch) != (want, want) {
+                bad.push(format!("{dir:?} {lo}: chip port {port:#x}, switch {switch:#x}, LO reached in {want:#x}"));
+            }
+        }
+        assert!(bad.is_empty(), "{} of {}:\n{}", bad.len(), requests.len(), bad.join("\n"));
     }
 
     #[test]

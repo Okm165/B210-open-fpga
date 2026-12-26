@@ -134,6 +134,16 @@
 //! point. Laws: rf_pll_words_are_the_nearest_to_the_request,
 //! bbpll_words_are_the_nearest_to_the_request.
 //!
+//! *Port by the LO reached.* The rx input and tx output ports (0x004) are
+//! chosen by the LO the words reach, decided exactly (`RfWords::reaches`),
+//! not by the request as UHD's tune() does; UHD's update_bandsel sets the
+//! board's band switches from the LO reached, so a request within half a
+//! step below an edge (2199999999 Hz reaches 2.2 GHz) put the chip on one
+//! band and the front end on the other. The switches (`regs::bands`) now
+//! follow the chip's port (`rx_band`, `tx_band`). No golden request lies
+//! within a step of an edge, so no access changes. Law:
+//! device::tests::the_chips_port_and_the_band_switches_agree_at_the_edges.
+//!
 //! *RF DC on a port or gain table change.* tune() reruns the RF DC
 //! calibration when the rx port (C, B, A at 2.2 and 4 GHz) or the gain
 //! table (1.3 and 4 GHz) differs from the last calibration's, not only
@@ -305,11 +315,68 @@ pub enum Test {
 /// clock / data delays on this board.
 pub const RX_DELAYS: u8 = 0x09;
 pub const TX_DELAYS: u8 = 0x0F;
-/// Receive port by LO: C below 2.2 GHz, B below 4 GHz, A up to 6 GHz.
-const RX_PORT_B_FROM: f64 = 2.2e9;
-const RX_PORT_A_FROM: f64 = 4.0e9;
-/// Transmit port: B below 2.5 GHz, A from there.
-const TX_PORT_A_FROM: f64 = 2.5e9;
+/// Receive port by LO: C below 2.2 GHz, B below 4 GHz, A up to 6 GHz (Hz).
+/// The one table of band edges: the chip's ports and the board's
+/// band-select switches (`regs::bands`, UHD b200_impl.cpp update_bandsel,
+/// which has the same edges) both follow `RxBand` / `TxBand`.
+const RX_PORT_B_FROM: u64 = 2_200_000_000;
+const RX_PORT_A_FROM: u64 = 4_000_000_000;
+/// Transmit port: B below 2.5 GHz, A from there (Hz).
+const TX_PORT_A_FROM: u64 = 2_500_000_000;
+
+/// The receive band of an LO: the AD9361's input port and the B210's
+/// front-end path that feeds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxBand {
+    /// 4 .. 6 GHz.
+    A,
+    /// 2.2 .. 4 GHz.
+    B,
+    /// Below 2.2 GHz.
+    C,
+}
+
+/// The transmit band of an LO: the AD9361's output port and the B210's
+/// path from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxBand {
+    /// 2.5 .. 6 GHz.
+    A,
+    /// Below 2.5 GHz.
+    B,
+}
+
+/// The RF synthesizer words: VCO = RF_REF (nint + nfrac / RF_MOD), LO = VCO
+/// / 2^(k + 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RfWords {
+    nint: i32,
+    nfrac: i32,
+    k: u8,
+}
+
+impl RfWords {
+    /// The LO these words reach is at or above `edge` Hz, decided exactly
+    /// (integers: no f64 rounding at the edge). Below 2^75: fits u128.
+    fn reaches(self, edge: u64) -> bool {
+        let n = self.nint as u128 * RF_MOD as u128 + self.nfrac as u128;
+        RF_REF as u128 * n >= edge as u128 * (2u128 << self.k) * RF_MOD as u128
+    }
+
+    fn rx_band(self) -> RxBand {
+        if !self.reaches(RX_PORT_B_FROM) {
+            RxBand::C
+        } else if !self.reaches(RX_PORT_A_FROM) {
+            RxBand::B
+        } else {
+            RxBand::A
+        }
+    }
+
+    fn tx_band(self) -> TxBand {
+        if self.reaches(TX_PORT_A_FROM) { TxBand::A } else { TxBand::B }
+    }
+}
 
 // -- ranges -------------------------------------------------------------------
 
@@ -585,6 +652,22 @@ impl<B: Bus> Ad9361<B> {
     /// The LO of `dir` as reached (Hz).
     pub fn lo(&self, dir: Dir) -> f64 {
         self.lo[dir as usize]
+    }
+
+    /// The receive band of the input port set (0x004 bits 5:0): what the
+    /// LO reached decided (`tune_lo`); the board's switches follow it.
+    pub fn rx_band(&self) -> RxBand {
+        match self.inputsel & 0x3F {
+            0x0C => RxBand::B,
+            0x03 => RxBand::A,
+            // 0x30: the shadow's initial value and the only other one written
+            _ => RxBand::C,
+        }
+    }
+
+    /// The transmit band of the output port set (0x004 bit 6: 1 B, 0 A).
+    pub fn tx_band(&self) -> TxBand {
+        if self.inputsel & 0x40 != 0 { TxBand::B } else { TxBand::A }
     }
 
     /// The bus back. Every public call ends with the queue run, so nothing
@@ -1086,22 +1169,28 @@ impl<B: Bus> Ad9361<B> {
         // the tx registers are the rx ones + 0x40
         let o = 0x40 * dir as u16;
         self.staged.lo[dir as usize] = value;
+        // The port by the LO these words reach, not by the request (UHD
+        // chooses it from the request): a request within half a step below
+        // an edge reaches the edge, and the board's band switches
+        // (`rx_band`, `tx_band`) follow this one decision.
+        let words = RfWords { nint, nfrac, k };
         match dir {
             Dir::Rx => {
                 // input port (0x004 bits 5:0): C 0x30, B 0x0C, A 0x03, balanced
-                let port = if value < RX_PORT_B_FROM {
-                    0x30
-                } else if value < RX_PORT_A_FROM {
-                    0x0C
-                } else {
-                    0x03
+                let port = match words.rx_band() {
+                    RxBand::C => 0x30,
+                    RxBand::B => 0x0C,
+                    RxBand::A => 0x03,
                 };
                 self.inputsel = self.inputsel & 0xC0 | port;
                 self.vcodivs = self.vcodivs & 0xF0 | k;
             }
             Dir::Tx => {
                 // output port (0x004 bit 6): 1 B, 0 A
-                self.inputsel = if value < TX_PORT_A_FROM { self.inputsel | 0x40 } else { self.inputsel & 0xBF };
+                self.inputsel = match words.tx_band() {
+                    TxBand::B => self.inputsel | 0x40,
+                    TxBand::A => self.inputsel & 0xBF,
+                };
                 self.vcodivs = self.vcodivs & 0x0F | k << 4;
             }
         }

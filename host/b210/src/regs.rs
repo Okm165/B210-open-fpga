@@ -121,12 +121,13 @@ mod refusal_tests {
     }
 }
 
-/// `BANDS` bits, and the bits for an LO: UHD b200_impl.cpp update_bandsel
-/// (from the LO the AD9361 reached). rx: C below 2.2 GHz, B below 4 GHz, A
-/// up to 6 GHz; tx: B below 2.5 GHz, A from there. The same edges as the
-/// AD9361's own input and output port selection (ad9361 RX_PORT_*_FROM,
-/// TX_PORT_A_FROM).
+/// `BANDS` bits, and the bits for a band. The band is the AD9361's port
+/// (`Ad9361::rx_band`, `tx_band`), decided once from the LO reached: the
+/// switches never choose a band of their own (UHD b200_impl.cpp
+/// update_bandsel has the same edges, ad9361 RX_PORT_*_FROM).
 pub mod bands {
+    use crate::ad9361::{RxBand, TxBand};
+
     pub const RX_A: u32 = 1 << 0;
     pub const RX_B: u32 = 1 << 1;
     pub const RX_C: u32 = 1 << 2;
@@ -135,20 +136,21 @@ pub mod bands {
     pub const RX: u32 = RX_A | RX_B | RX_C;
     pub const TX: u32 = TX_A | TX_B;
 
-    /// The rx bits for rx LO `hz`.
-    pub fn rx(hz: f64) -> u32 {
-        if hz < 2.2e9 {
-            RX_C
-        } else if hz < 4e9 {
-            RX_B
-        } else {
-            RX_A
+    /// The rx bits for the rx band.
+    pub fn rx(band: RxBand) -> u32 {
+        match band {
+            RxBand::A => RX_A,
+            RxBand::B => RX_B,
+            RxBand::C => RX_C,
         }
     }
 
-    /// The tx bits for tx LO `hz`.
-    pub fn tx(hz: f64) -> u32 {
-        if hz < 2.5e9 { TX_B } else { TX_A }
+    /// The tx bits for the tx band.
+    pub fn tx(band: TxBand) -> u32 {
+        match band {
+            TxBand::A => TX_A,
+            TxBand::B => TX_B,
+        }
     }
 }
 
@@ -308,14 +310,12 @@ mod tests {
     use super::rx_source::pattern;
 
     #[test]
-    fn bands_follow_uhds_update_bandsel_at_the_edges() {
+    fn band_bits_are_one_switch_per_band() {
         use super::bands::*;
-        for (hz, want) in [(70e6, RX_C), (2.2e9 - 1.0, RX_C), (2.2e9, RX_B), (4e9 - 1.0, RX_B), (4e9, RX_A), (6e9, RX_A)] {
-            assert_eq!(rx(hz), want, "rx {hz}");
-        }
-        for (hz, want) in [(70e6, TX_B), (2.5e9 - 1.0, TX_B), (2.5e9, TX_A), (6e9, TX_A)] {
-            assert_eq!(tx(hz), want, "tx {hz}");
-        }
+        use crate::ad9361::{RxBand, TxBand};
+        // PROTOCOL.md 6 row 0x031: rx A/B/C bits 0..2, tx A/B bits 3..4
+        assert_eq!([RxBand::A, RxBand::B, RxBand::C].map(rx), [1, 2, 4]);
+        assert_eq!([TxBand::A, TxBand::B].map(tx), [8, 16]);
         // one switch per direction, and the directions apart
         assert_eq!(RX & TX, 0);
         assert_eq!((RX_A | RX_B | RX_C | TX_A | TX_B).count_ones(), 5);
