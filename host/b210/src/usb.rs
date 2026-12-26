@@ -43,7 +43,7 @@ use nusb::transfer::{
     Buffer, Bulk, Completion, ControlIn, ControlOut, ControlType, EndpointDirection, In, Out, Recipient, TransferError,
 };
 use nusb::{Endpoint, MaybeFuture, Speed};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -183,6 +183,15 @@ pub enum Error {
     FirmwareTimeout(Duration),
     #[error("USB: {0}")]
     Usb(#[from] nusb::Error),
+    /// Claiming the board's interface failed, for another reason than
+    /// another program holding it.
+    #[error("USB: {0}")]
+    Claim(String),
+    /// Another program holds the board's interface (EBUSY): the processes
+    /// found holding its device node open, pid and command line.
+    #[error("the board is in use by another program{}: wait for it to end, or stop it{}", holders_text(.holders, .node),
+            stop_text(.holders))]
+    Busy { node: String, holders: Vec<(u32, String)> },
     #[error("USB transfer: {0}")]
     Transfer(#[from] TransferError),
     #[error(
@@ -391,7 +400,9 @@ fn open_here(depth_ms: f64) -> Result<Link<Nusb>> {
     }
     let device = info.open().wait()?;
     check_usbfs(plan)?;
-    let ep = |n: u8| device.detach_and_claim_interface(n).wait();
+    let node = PathBuf::from(format!("/dev/bus/usb/{:03}/{:03}", info.busnum(), info.device_address()));
+    let ep = |n: u8| device.detach_and_claim_interface(n).wait()
+        .map_err(|e| claim_failed(e.kind(), e.to_string(), &node, Path::new("/proc")));
     let (i1, i2, i3, i4) = (ep(1)?, ep(2)?, ep(3)?, ep(4)?);
     let cmd = i3.endpoint::<Bulk, Out>(0x04)?;
     // every buffer is mapped the same way: one tells whether all are
@@ -405,6 +416,52 @@ fn open_here(depth_ms: f64) -> Result<Link<Nusb>> {
         depth,
         warnings: if zero_copy { Vec::new() } else { vec![Warning::NotZeroCopy] },
     })
+}
+
+/// A failed claim of the board's interface, the one place every claim's
+/// error goes through: EBUSY is another program holding the board, named
+/// from the processes under `proc_root` (/proc) that hold its device
+/// `node` open; any other failure keeps nusb's text.
+pub fn claim_failed(kind: nusb::ErrorKind, text: String, node: &Path, proc_root: &Path) -> Error {
+    if kind != nusb::ErrorKind::Busy {
+        return Error::Claim(text);
+    }
+    Error::Busy { node: node.display().to_string(), holders: holders(node, proc_root) }
+}
+
+/// The processes (pid, command line) with a file descriptor on `node`,
+/// this one excluded. Another user's processes cannot be read: none of
+/// them is found.
+fn holders(node: &Path, proc_root: &Path) -> Vec<(u32, String)> {
+    let me = std::process::id();
+    let Ok(dir) = std::fs::read_dir(proc_root) else { return Vec::new() };
+    let mut found: Vec<(u32, String)> = dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok().map(|pid| (pid, e.path())))
+        .filter(|(pid, _)| *pid != me)
+        .filter(|(_, p)| std::fs::read_dir(p.join("fd")).is_ok_and(|fds| fds.flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|t| t == node))))
+        .map(|(pid, p)| {
+            let cmd = std::fs::read(p.join("cmdline")).unwrap_or_default();
+            let words: Vec<String> = cmd.split(|b| *b == 0).filter(|w| !w.is_empty())
+                .map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+            (pid, words.join(" "))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn holders_text(holders: &[(u32, String)], node: &str) -> String {
+    if holders.is_empty() {
+        format!(" (its interface is claimed; the process holding {node} was not found: another user's cannot be seen)")
+    } else {
+        format!(": {}", holders.iter().map(|(pid, cmd)| format!("pid {pid} ({cmd})")).collect::<Vec<_>>().join(", "))
+    }
+}
+
+fn stop_text(holders: &[(u32, String)]) -> String {
+    if holders.is_empty() { String::new() }
+    else { format!(" (kill {})", holders.iter().map(|(pid, _)| pid.to_string()).collect::<Vec<_>>().join(" ")) }
 }
 
 /// Transfers per direction that hold `depth_ms` of data at
@@ -1071,6 +1128,35 @@ pub fn load_firmware(hex: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// U39: with another program holding the board every command failed
+    /// with "USB: interface is busy (errno 16)". The error says another
+    /// program uses the board, which (pid and command line, from the
+    /// processes holding its device node open) and what to do.
+    #[test]
+    fn a_busy_board_names_the_program_holding_it() {
+        let root = std::env::temp_dir().join(format!("b210-busy-{}", std::process::id()));
+        let node = root.join("dev/bus/usb/002/005");
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        std::fs::write(&node, b"").unwrap();
+        let proc_root = root.join("proc");
+        for (pid, holds, cmdline) in [(4242u32, true, &b"b210\0capture\0--seconds\x0010\0"[..]), (77, false, b"bash\0")] {
+            let fd = proc_root.join(pid.to_string()).join("fd");
+            std::fs::create_dir_all(&fd).unwrap();
+            std::fs::write(proc_root.join(pid.to_string()).join("cmdline"), cmdline).unwrap();
+            std::os::unix::fs::symlink(if holds { node.clone() } else { root.join("elsewhere") }, fd.join("5")).unwrap();
+        }
+        let e = claim_failed(nusb::ErrorKind::Busy, "interface is busy (errno 16)".into(), &node, &proc_root).to_string();
+        assert!(e.contains("another program") && e.contains("pid 4242") && e.contains("b210 capture --seconds 10"), "{e}");
+        assert!(!e.contains("pid 77") && e.contains("wait") && e.contains("kill 4242"), "{e}");
+        // none found (another user's process cannot be read): said so
+        let e = claim_failed(nusb::ErrorKind::Busy, "busy".into(), &root.join("dev/bus/usb/002/006"), &proc_root).to_string();
+        assert!(e.contains("another program") && e.contains("not found"), "{e}");
+        // another failure keeps its own text
+        let e = claim_failed(nusb::ErrorKind::Other, "something else".into(), &node, &proc_root).to_string();
+        assert_eq!(e, "USB: something else");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
 
