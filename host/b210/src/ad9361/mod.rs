@@ -125,7 +125,14 @@
 //! each of the 32 RX NCO phases, then one at the middle of the longest
 //! converging run; none converging is `Error::TxQuadCal`. (ADI's driver
 //! goes on at phase 0 then; a calibration that did not converge is an
-//! error here.)
+//! error here.) Judged, and searched, is only what transmits: the output
+//! port in use at the tx LO (0x004 bit 6; B below 2.5 GHz), on the tx
+//! channels a configuration turns on. The other port (UHD calibrates
+//! both), and every calibration with no tx channel on (the one at
+//! bring-up, as UHD runs it, with the transmitter muted: on the board it
+//! never converges), is UHD's single calibration, its miss recorded
+//! (`Ad9361::tx_quadrature_miss`) for the caller to report. A tx retune
+//! across 2.5 GHz with a tx channel on calibrates, under 100 MHz too.
 //!
 //! *PLL words nearest.* Both fractional-N synthesizers get the words
 //! nearest to the request, in exact integer arithmetic on the f64's binary
@@ -681,6 +688,9 @@ pub struct Ad9361<B: Bus> {
     rf_dc_at: Option<(u8, u8)>,
     /// `tx_quadrature_miss`.
     tx_quad_miss: Option<TxQuadMiss>,
+    /// The output port (0x004 bit 6) the last judged TX quadrature
+    /// calibration was for: a tx retune onto the other one calibrates.
+    tx_quad_port: Option<u8>,
 }
 
 /// Whether a TX quadrature calibration must converge: for a configuration
@@ -726,6 +736,7 @@ impl<B: Bus> Ad9361<B> {
             gain_table: 0,
             rf_dc_at: None,
             tx_quad_miss: None,
+            tx_quad_port: None,
         };
         match d.initialize().and_then(|()| d.bus.flush()) {
             Ok(()) => {
@@ -1096,7 +1107,11 @@ impl<B: Bus> Ad9361<B> {
         // also on a port or gain table change, however small the move
         // (module header, changes from UHD)
         let rf_dc_stale = dir == Dir::Rx && self.rf_dc_at != Some((self.inputsel & 0x3F, self.gain_table));
-        if (last_cal - f).abs() > CAL_WINDOW || rf_dc_stale {
+        // likewise a tx output port change with a tx channel on: the port
+        // now in use was not the one judged
+        let tx_port_stale = dir == Dir::Tx && !self.channels[1].is_empty()
+            && self.tx_quad_port.is_some_and(|p| p != self.inputsel & 0x40);
+        if (last_cal - f).abs() > CAL_WINDOW || rf_dc_stale || tx_port_stale {
             match dir {
                 Dir::Rx => self.with_chains_on(Dir::Rx, |d| {
                     // the single-shot rx quadrature calibration is left out
@@ -1661,28 +1676,40 @@ impl<B: Bus> Ad9361<B> {
 
     /// UHD _calibrate_tx_quadrature(), in ALERT: tracking off, then TX A and
     /// TX B (0x004 bit 6) each calibrated, the port restored; with every
-    /// chain on (`with_chains_on`). A port that did not converge is an
-    /// error if `need` is `Converge`; else the first such is recorded
-    /// (`tx_quadrature_miss`) and the other port still calibrated, as UHD
-    /// does.
+    /// chain on (`with_chains_on`). Judged, when `need` is `Converge`: the
+    /// port in use at the tx LO (0x004 bit 6 on entry), on the tx channels
+    /// on; it must converge, ADI's phase search if it did not at UHD's
+    /// phase, `Error::TxQuadCal` if none does. Every other calibration is
+    /// UHD's one, and the first that missed is recorded
+    /// (`tx_quadrature_miss`).
     fn calibrate_tx_quadrature(&mut self, need: Need) -> Result<()> {
         self.check(ENSM_STATE, 0x0F, STATE_ALERT)?;
         self.tx_quad_miss = None;
+        let in_use = self.inputsel & 0x40;
+        let on = if self.channels[1].is_empty() { Channels::BOTH } else { self.channels[1] };
         self.with_chains_on(Dir::Tx, |d| {
             d.w(0x169, 0xC0)?;
             let inputsel = d.inputsel;
             for port in [d.inputsel & 0xBF, d.inputsel | 0x40] {
                 d.inputsel = port;
                 d.w(0x004, port)?;
-                match d.tx_quadrature_routine() {
-                    Err(Error::TxQuadCal { port, status }) if need == Need::Report => {
-                        d.tx_quad_miss.get_or_insert(TxQuadMiss { port, status });
+                let judged = need == Need::Converge && port & 0x40 == in_use;
+                let status = d.tx_quadrature_routine(on, judged)?;
+                if !converged(status, on) {
+                    let port = if port & 0x40 != 0 { 'B' } else { 'A' };
+                    if judged {
+                        return Err(Error::TxQuadCal { port, status });
                     }
-                    r => r?,
+                    let why = if need == Need::Report { Unjudged::NothingTransmits } else { Unjudged::OtherPort };
+                    d.tx_quad_miss.get_or_insert(TxQuadMiss { port, status, why });
                 }
             }
             d.inputsel = inputsel;
-            d.w(0x004, inputsel)
+            d.w(0x004, inputsel)?;
+            if need == Need::Converge {
+                d.tx_quad_port = Some(in_use);
+            }
+            Ok(())
         })
     }
 
@@ -1690,9 +1717,10 @@ impl<B: Bus> Ad9361<B> {
     /// (0x0A3 bits 7:6) copied to the rx NCO (0x0A0) and back into 0x0A3,
     /// the two calibration tones checked against the rx filter, settings,
     /// the calibration (UHD checks 101 times, 10 ms apart). Then, not in
-    /// UHD: whether it converged (`tx_quadrature_converged`), and if not
-    /// ADI's search over the RX NCO phase (module header, changes from UHD).
-    fn tx_quadrature_routine(&mut self) -> Result<()> {
+    /// UHD: the status on the tx channels `on`, and if `judged` and not
+    /// converged ADI's search over the RX NCO phase (module header,
+    /// changes from UHD). The status of the last calibration run.
+    fn tx_quadrature_routine(&mut self, on: Channels, judged: bool) -> Result<[u8; 2]> {
         let nco = self.bus.read([0x0A3])?[0] & 0xC0;
         // 0x0A0: rx NCO frequency bits 6:5, phase offset bits 4:0
         let phase_word = |phase: u8| phase | nco >> 1;
@@ -1719,8 +1747,9 @@ impl<B: Bus> Ad9361<B> {
         ])?;
         let limit = uhd_limit(101, 10);
         self.calibrate(CAL_TX_QUAD, limit)?;
-        if converged(self.tx_quadrature_status()?) {
-            return Ok(());
+        let status = self.tx_quadrature_status()?;
+        if !judged || converged(status, on) {
+            return Ok(status);
         }
         // ADI ad9361_tx_quad_phase_search: every phase, then the middle of
         // the longest run that converged (circular: 31 is next to 0)
@@ -1728,22 +1757,15 @@ impl<B: Bus> Ad9361<B> {
         for (phase, ok) in (0..32u8).zip(&mut ok) {
             self.w(0x0A0, phase_word(phase))?;
             self.calibrate(CAL_TX_QUAD, limit)?;
-            *ok = converged(self.tx_quadrature_status()?);
+            *ok = converged(self.tx_quadrature_status()?, on);
         }
-        let port = if self.inputsel & 0x40 != 0 { 'B' } else { 'A' };
-        let phase = middle_of_longest_run(&ok);
-        let status = match phase {
+        match middle_of_longest_run(&ok) {
             Some(phase) => {
                 self.w(0x0A0, phase_word(phase))?;
                 self.calibrate(CAL_TX_QUAD, limit)?;
-                self.tx_quadrature_status()?
+                self.tx_quadrature_status()
             }
-            None => self.tx_quadrature_status()?,
-        };
-        if converged(status) {
-            Ok(())
-        } else {
-            Err(Error::TxQuadCal { port, status })
+            None => self.tx_quadrature_status(),
         }
     }
 
@@ -1763,15 +1785,29 @@ impl<B: Bus> Ad9361<B> {
 pub struct TxQuadMiss {
     pub port: char,
     pub status: [u8; 2],
+    pub why: Unjudged,
+}
+
+/// Why a calibration's miss was not an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unjudged {
+    /// No tx channel on (at bring-up, or a tx LO moved with none on).
+    NothingTransmits,
+    /// The output port not in use at the tx LO (UHD calibrates both).
+    OtherPort,
 }
 
 impl std::fmt::Display for TxQuadMiss {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the TX quadrature calibration of TX port {} did not converge at any of the 32 RX NCO phases \
-                   (0x0A7 = {:#04x}, 0x0A8 = {:#04x}); it ran with nothing transmitting (at bring-up, as UHD runs \
-                   it, with the transmitter at maximum attenuation; or a tx LO with no tx channel on), and a \
-                   configuration that turns a tx channel on calibrates again and must converge",
-               self.port, self.status[0], self.status[1])
+        write!(f, "the TX quadrature calibration of TX port {} did not converge (0x0A7 = {:#04x}, 0x0A8 = {:#04x}; \
+                   bits 1:0 LO leakage, sideband); ", self.port, self.status[0], self.status[1])?;
+        match self.why {
+            Unjudged::NothingTransmits => write!(f, "it ran with nothing transmitting (at bring-up, as UHD runs it, \
+                with the transmitter at maximum attenuation; or for a tx LO with no tx channel on): a configuration \
+                that turns a tx channel on calibrates again, and that one must converge"),
+            Unjudged::OtherPort => write!(f, "port {} is not the one in use at this tx LO (UHD calibrates both; the \
+                one in use converged)", self.port),
+        }
     }
 }
 
@@ -1780,9 +1816,10 @@ impl std::fmt::Display for TxQuadMiss {
 /// the search covers the other cases.
 const TX_QUAD_PHASE: u8 = 0x15;
 
-/// Both tx channels' LO leakage and sideband calibrations converged.
-fn converged(status: [u8; 2]) -> bool {
-    status.iter().all(|s| s & 0x03 == 0x03)
+/// The LO leakage and sideband calibrations of the tx channels `on`
+/// converged (status: 0x0A7 TX1, 0x0A8 TX2).
+fn converged(status: [u8; 2], on: Channels) -> bool {
+    (0..2).filter(|&k| on.contains(k)).all(|k| status[k] & 0x03 == 0x03)
 }
 
 /// The middle of the longest circular run of `true` (ADI ad9361_find_opt
@@ -2398,15 +2435,25 @@ mod tests {
         assert_eq!(tx_quad_phases(&m.log), [0x15, 0x15]);
         let status_reads = m.log.iter().filter(|a| matches!(a, Access::Read { reg: 0x0A7 | 0x0A8, value: 0x03 })).count();
         assert_eq!(status_reads, 4, "both channels' status, after each port's calibration");
-        // converging at phases 8 ..= 12 only: UHD's, the 32, then the middle
+        // converging at phases 8 ..= 12 only, a configuration transmitting
+        // on port B (2.45 GHz): port A once (not in use), then port B:
+        // UHD's phase, the 32, then the middle
+        let on_port_b = |m: &mut Mock| {
+            let mut d = Ad9361::init(m).unwrap();
+            d.set_channels(Channels::CH0, Channels::NONE).unwrap();
+            d.set_lo(Dir::Tx, 2.45e9).unwrap();
+            d.bus().log.clear();
+            d.set_channels(Channels::CH0, Channels::CH0).unwrap();
+            tx_quad_phases(&d.bus().log)
+        };
         let mut m = converging_at(&[8, 9, 10, 11, 12]);
-        Ad9361::init(&mut m).unwrap();
         let search: Vec<u8> = std::iter::once(0x15).chain(0..32).chain([10]).collect();
-        assert_eq!(tx_quad_phases(&m.log), [search.clone(), search].concat());
+        assert_eq!(on_port_b(&mut m), [vec![0x15], search].concat());
+        // the port restored after: B's phase is the chip's
         assert_eq!(m.regs[0x0A0] & 0x1F, 10);
         // the run may wrap from 31 to 0
         let mut m = converging_at(&[29, 30, 31, 0, 1]);
-        Ad9361::init(&mut m).unwrap();
+        on_port_b(&mut m);
         assert_eq!(m.regs[0x0A0] & 0x1F, 31);
     }
 
@@ -2434,7 +2481,7 @@ mod tests {
     fn a_calibration_nothing_transmits_with_is_reported_not_fatal() {
         let converges = std::rc::Rc::new(std::cell::Cell::new(false));
         let mut d = Ad9361::init(converging_when(&converges)).expect("bring-up is not refused");
-        let miss = TxQuadMiss { port: 'A', status: [0x02, 0x02] };
+        let miss = TxQuadMiss { port: 'A', status: [0x02, 0x02], why: Unjudged::NothingTransmits };
         assert_eq!(d.tx_quadrature_miss(), Some(miss), "the first port that missed, recorded");
         // a receive-only configuration: no tx channel, its tx LO moved
         d.set_channels(Channels::CH0, Channels::NONE).unwrap();
@@ -2446,6 +2493,84 @@ mod tests {
         assert_eq!(d.tx_quadrature_miss(), None);
     }
 
+    /// A chip whose TX quadrature calibration converges on the tx output
+    /// ports (0x004 bit 6: 1 B, 0 A) and channels (0x0A7 TX1, 0x0A8 TX2)
+    /// given, and on no other.
+    fn converging_on(ports: &'static [char], channels: &'static [usize]) -> Mock {
+        Mock::new(move |reg, regs| {
+            let port = if regs[0x004] & 0x40 != 0 { 'B' } else { 'A' };
+            match reg {
+                0x0A7 | 0x0A8 => if ports.contains(&port) && channels.contains(&((reg - 0x0A7) as usize)) { 0x03 } else { 0x02 },
+                _ => mock::settled(reg, regs),
+            }
+        })
+    }
+
+    /// Usage run 13, rf_tone (ch0 each way, LO 2.45 GHz): TX port A
+    /// missed (0x0A7 = 0xfc) while port B converged, and the apply failed.
+    /// Below 2.5 GHz the board transmits on port B: A is calibrated
+    /// because UHD calibrates both, but nothing transmits through it. What
+    /// must converge is the port in use, on the tx channels that are on;
+    /// the rest is recorded. The peeks that showed the old host
+    /// converging (0xc7 / 0x9b) read port B's result, the last one run.
+    #[test]
+    fn only_the_port_and_channels_in_use_must_converge() {
+        // as every plan: tx off, the LO, then the channels on
+        let mut d = Ad9361::init(converging_on(&['B'], &[0, 1])).unwrap();
+        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.set_lo(Dir::Tx, 2.45e9).unwrap();
+        d.set_channels(Channels::CH0, Channels::CH0).expect("port B is the one in use at 2.45 GHz");
+        assert_eq!(d.tx_quadrature_miss(), Some(TxQuadMiss { port: 'A', status: [0x02, 0x02], why: Unjudged::OtherPort }));
+        // port A in use from 2.5 GHz: its miss is the error
+        let mut d = Ad9361::init(converging_on(&['B'], &[0, 1])).unwrap();
+        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.set_lo(Dir::Tx, 3.5e9).unwrap();
+        let e = d.set_channels(Channels::CH0, Channels::CH0).expect_err("port A in use, not converged, passed");
+        assert!(matches!(e, Error::TxQuadCal { port: 'A', .. }), "{e:?}");
+        // TX2 off: its miss does not count; on, it does
+        let mut d = Ad9361::init(converging_on(&['A', 'B'], &[0])).unwrap();
+        d.set_rate(30.72e6).unwrap(); // two channels
+        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.set_lo(Dir::Tx, 2.45e9).unwrap();
+        d.set_channels(Channels::CH0, Channels::CH0).expect("TX2 is off");
+        let e = d.set_channels(Channels::CH0, Channels::BOTH).expect_err("TX2 on, not converged, passed");
+        assert!(matches!(e, Error::TxQuadCal { port: 'B', status: [0x03, 0x02] }), "{e:?}");
+    }
+
+    /// Where nothing is judged, the calibration is UHD's, one per port:
+    /// ADI's phase search is for the port in use (at bring-up it ran 2 x 33
+    /// calibrations that cannot converge, the transmitter muted).
+    #[test]
+    fn the_phase_search_is_for_the_port_in_use_only() {
+        let mut m = converging_at(&[]);
+        let mut d = Ad9361::init(&mut m).unwrap();
+        assert_eq!(tx_quad_phases(&d.bus().log), [0x15, 0x15], "bring-up: one per port");
+        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.set_lo(Dir::Tx, 2.45e9).unwrap();
+        d.bus().log.clear();
+        assert!(d.set_channels(Channels::CH0, Channels::CH0).is_err());
+        let search: Vec<u8> = std::iter::once(0x15).chain(0..32).collect();
+        // port A (not in use) once, then port B searched
+        assert_eq!(tx_quad_phases(&d.bus().log), [vec![0x15], search].concat());
+    }
+
+    /// A tx retune that changes the output port (2.5 GHz) with a tx channel
+    /// on calibrates, however small the move: the port now in use may be
+    /// one whose last calibration was not judged.
+    #[test]
+    fn a_tx_port_change_with_tx_on_recalibrates() {
+        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.set_lo(Dir::Tx, 2.46e9).unwrap();
+        d.set_channels(Channels::CH0, Channels::CH0).unwrap();
+        d.bus().log.clear();
+        d.set_lo(Dir::Tx, 2.52e9).unwrap();
+        assert_eq!(tx_quad_phases(&d.bus().log).len(), 2, "60 MHz, across the port edge: both ports calibrated");
+        d.bus().log.clear();
+        d.set_lo(Dir::Tx, 2.56e9).unwrap();
+        assert!(tx_quad_phases(&d.bus().log).is_empty(), "40 MHz, same port: inside UHD's window");
+    }
+
     /// U65: a configuration that transmits needs its calibration to have
     /// converged; one that did not at any phase is an error, as before,
     /// whether the chains or the tx LO ran it.
@@ -2454,7 +2579,8 @@ mod tests {
         let converges = std::rc::Rc::new(std::cell::Cell::new(false));
         let mut d = Ad9361::init(converging_when(&converges)).unwrap();
         let e = d.set_channels(Channels::CH0, Channels::CH0).expect_err("tx on, not converged, passed");
-        assert!(matches!(e, Error::TxQuadCal { port: 'A', status: [0x02, 0x02] }), "{e:?}");
+        // the tx LO of bring-up, 850 MHz: port B in use
+        assert!(matches!(e, Error::TxQuadCal { port: 'B', status: [0x02, 0x02] }), "{e:?}");
         let mut d = Ad9361::init(converging_when(&converges)).unwrap();
         converges.set(true);
         d.set_channels(Channels::CH0, Channels::CH0).unwrap();

@@ -388,6 +388,23 @@ const EXCEPTIONS: &[Exception] = &[
         },
     },
     Exception {
+        name: "tx_quadrature_on_port_change",
+        accesses: "freq tx moving under 100 MHz across 2.5 GHz (tx output port B <-> A) with a tx channel on: a TX \
+                   quadrature calibration of both ports inserted where UHD has none, before its W 014 21: R 017 05, \
+                   W 169 c0, per port W 004 and the calibration (W 016 10), the port restored, W 169 cf",
+        reason: "the port now in use was not the one whose calibration was judged (only the port in use at the tx LO \
+                 must converge; the other's result is recorded, not checked): UHD reruns only after a move of 100 MHz. \
+                 Test: ad9361 a_tx_port_change_with_tx_on_recalibrates.",
+        matches: |c, u, o| {
+            c.cmd.strip_prefix("freq tx ")?;
+            if u.first() == o.first() || o.first()? != &Line::R(0x017, 0x05) {
+                return None;
+            }
+            let end = o.iter().position(|l| *l == Line::W(0x169, 0xCF))?;
+            o[..end].contains(&Line::W(0x016, 0x10)).then_some((0, end + 1))
+        },
+    },
+    Exception {
         name: "adc_setup_after_rx_bandwidth",
         accesses: "bandwidth rx: before its return, UHD's ADC setup inserted: R 1eb, R 1ec, R 1e6 (as just read), \
                    W 200 .. W 227; the words that depend only on the ADC clock (0x200 .. 0x206, 0x20e, 0x218 .. 0x227) \
