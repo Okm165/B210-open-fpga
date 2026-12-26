@@ -396,11 +396,19 @@ fn waterfall(x: &[i16], rate: f64, n: usize, g: &Geometry) {
 
 // -- time, histogram, constellation ------------------------------------------------------------
 
-/// The axis half-range for codes: the next power of two above the peak, at
-/// most full scale, so small signals are visible and the label is exact.
+/// Room on a code axis over the peak, so a trace or a tone's circle is
+/// drawn inside the frame, not on it.
+const HEADROOM: f64 = 1.25;
+
+/// The axis half-range for codes: the first of 16, 24, 32, 48 .. 1536, 2048
+/// (2^k and 1.5 2^k: the labels are exact) at least `HEADROOM` times the
+/// peak, at most full scale (the converter's own frame), so small signals
+/// are visible and none touches the frame.
 fn code_scale(x: &[i16]) -> f64 {
-    let peak = x.iter().map(|v| (*v as i32).unsigned_abs()).max().unwrap_or(1).max(1);
-    (peak as f64).log2().ceil().exp2().clamp(16.0, FS)
+    let peak = x.iter().map(|v| (*v as i32).unsigned_abs()).max().unwrap_or(0) as f64;
+    (4..11).flat_map(|k| [(1u32 << k) as f64, 1.5 * (1u32 << k) as f64])
+        .find(|s| *s >= HEADROOM * peak)
+        .unwrap_or(FS)
 }
 
 fn time(x: &[i16], rate: f64, g: &Geometry) {
@@ -928,9 +936,17 @@ mod tests {
         assert_eq!(col.iter().filter(|d| **d > dsp::dbfs(1e5)).count(), 1);
     }
 
+    /// U14: the axis leaves headroom over the peak (a -6 dBFS tone, peak
+    /// 1024, was drawn as a circle on the frame), in steps that label
+    /// exactly; full scale is the converter's frame.
     #[test]
-    fn code_scale_is_a_power_of_two_above_the_peak() {
-        assert_eq!(code_scale(&[100, -3]), 128.0);
+    fn code_scale_leaves_headroom_over_the_peak() {
+        for peak in [1024i16, 16, 100, 511, 512, 1000, 1300, 1600] {
+            let s = code_scale(&[peak, -3]);
+            assert!(s >= 1.25 * peak as f64 && s <= 2.0 * 1.25 * peak as f64, "peak {peak}: +-{s}");
+            assert_eq!(s.fract(), 0.0);
+        }
+        assert_eq!(code_scale(&[1024, -1024]), 1536.0);
         assert_eq!(code_scale(&[2047, -2048]), 2048.0);
         assert_eq!(code_scale(&[0, 0]), 16.0);
     }
