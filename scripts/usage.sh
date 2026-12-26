@@ -9,10 +9,19 @@
 # TX amplifiers off. Logs go to $OUT (default build/usage/<UTC>/), one per step;
 # the last lines printed are a table, and the exit status is the number of
 # failed steps. Nothing here writes outside $OUT except the radio's state: the
-# last configuration applied stays on the chip.
+# last configuration applied stays on the chip, and the examples are built
+# (cargo, in host/'s target directory).
+#
+# Every binary must be built from this tree: its --version names the tree it
+# was built from (scripts/build-id.sh: the commit, and a hash of host/'s content
+# when that differed), which must equal this tree's; else usage.sh stops before
+# the board, exit 2, one line naming the binary. The identities head the log
+# and the table. (Two runs once reported a commit their binaries were older
+# than: one started while the build was still writing them.)
 #
 # Environment: BIN (directory of b210, b210-radio, b210-live, b210-plot;
-# default host/target/release), OUT, SECONDS_LIVE (default 2).
+# default host/target/release), OUT, SECONDS_LIVE (default 2), and cargo's
+# own (CARGO_TARGET_DIR) for the examples.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/host/target/release}
@@ -22,10 +31,19 @@ TX=0
 [ "${1:-}" = "--tx" ] && TX=1
 EX=$ROOT/host/b210/examples
 PATH=$BIN:$PATH
-mkdir -p "$OUT"
-n=0 failed=0
-TABLE=$OUT/table.txt
-: > "$TABLE"
+TREE=$(sh "$ROOT/scripts/build-id.sh")
+
+# built PATH: stop unless the binary at PATH was built from this tree
+built() {
+    id=$("$1" --version 2>/dev/null | awk 'NR == 1 && $(NF - 1) == "build" { print $NF }')
+    if [ "$TREE" = unknown ]; then
+        echo "usage.sh: $ROOT is not a git work tree: what $1 was built from cannot be checked"; exit 2
+    elif [ -z "$id" ]; then
+        echo "usage.sh: $1 names no build identity (built before --version carried one): rebuild it (cargo build --release in host/)"; exit 2
+    elif [ "$id" != "$TREE" ]; then
+        echo "usage.sh: $1 was built from $id, this tree is $TREE: rebuild it (cargo build --release in host/)"; exit 2
+    fi
+}
 
 # step NAME PATTERN CMD...: run CMD (stdout+stderr to $OUT/NN-NAME.log); PASS when
 # it exits 0 and its output matches the extended regex PATTERN.
@@ -47,8 +65,29 @@ step() {
 
 for b in b210 b210-radio b210-live b210-plot; do
     [ -x "$BIN/$b" ] || { echo "usage.sh: $BIN/$b missing (cargo build --release in host/)"; exit 64; }
+    built "$BIN/$b"
 done
 b210 state 2>/dev/null | grep -q '^4:' || { echo "usage.sh: the board is not running an image (just load)"; exit 64; }
+
+# the examples the steps run, built now (the steps' `cargo run` then finds them
+# current) and checked like the binaries
+examples=stream
+[ $TX = 1 ] && examples="stream rf_tone"
+exbins=$(cd "$ROOT/host" && cargo build -q --release $(for e in $examples; do printf -- '--example %s ' "$e"; done) \
+    --message-format=json | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+[ "$(printf '%s\n' "$exbins" | grep -c .)" = "$(echo $examples | wc -w)" ] || { echo "usage.sh: building the examples ($examples) failed"; exit 2; }
+for e in $exbins; do built "$e"; done
+
+mkdir -p "$OUT"
+n=0 failed=0
+TABLE=$OUT/table.txt
+# the head of the log and of the table: what every step ran
+{
+    echo "built from $TREE (scripts/build-id.sh), every binary checked:"
+    for b in "$BIN/b210" "$BIN/b210-radio" "$BIN/b210-live" "$BIN/b210-plot" $exbins; do
+        printf '  %s  (%s)\n' "$("$b" --version | head -n 1)" "$b"
+    done
+} | tee "$TABLE"
 
 # the bus and the FPGA, on one channel then two
 step apply-b20            'every poll succeeded'           b210-radio apply "$EX/cellular/b20.toml"
@@ -85,5 +124,5 @@ if [ $TX = 1 ]; then
 fi
 rm -f "$OUT"/*.raw
 
-echo "$n steps, $failed failed; logs in $OUT"
+echo "$n steps, $failed failed; built from $TREE; logs in $OUT" | tee -a "$TABLE"
 exit "$failed"

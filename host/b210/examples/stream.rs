@@ -35,6 +35,11 @@ use b210::usb::DEPTH_MS_DEFAULT;
 use std::time::Instant;
 
 fn main() -> Result<()> {
+    // the build identity scripts/usage.sh checks
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("stream {}", b210::VERSION);
+        return Ok(());
+    }
     let mut args = std::env::args().skip(1);
     let config = args.next().unwrap_or_else(|| "b210/examples/config.toml".into());
     let seconds: f64 = match args.next() {

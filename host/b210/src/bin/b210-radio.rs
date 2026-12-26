@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(about = "Configure the B210's AD9361")]
+#[command(name = "b210-radio", version = b210::VERSION, about = "Configure the B210's AD9361")]
 struct Args {
     #[command(subcommand)]
     cmd: Cmd,

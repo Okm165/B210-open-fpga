@@ -20,3 +20,9 @@ pub mod units;
 pub mod usb;
 #[cfg(test)]
 mod fake;
+
+/// What every binary prints with `--version`: the crate's version, then
+/// `build` and the tree it was built from (scripts/build-id.sh: the commit,
+/// and "-dirty-" with a hash of host/'s content when that differed from
+/// it). scripts/usage.sh refuses a binary whose tree is not its own.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " build ", env!("B210_BUILD_ID"));

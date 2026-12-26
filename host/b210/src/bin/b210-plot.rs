@@ -78,7 +78,7 @@ fn splice_note(meta: Option<&capture::Meta>) -> Option<String> {
 enum View { All, Report, Spectrum, Waterfall, Time, Hist, Iq }
 
 #[derive(Parser)]
-#[command(about = "Analyse and draw one channel of a b210 capture")]
+#[command(name = "b210-plot", version = b210::VERSION, about = "Analyse and draw one channel of a b210 capture")]
 struct Cli {
     /// one channel, interleaved i16 I, Q (`b210 capture` writes PREFIX_chN.raw)
     file: PathBuf,

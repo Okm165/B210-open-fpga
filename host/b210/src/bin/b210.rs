@@ -30,6 +30,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
+#[command(version = b210::VERSION)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

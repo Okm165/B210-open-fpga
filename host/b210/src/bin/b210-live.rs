@@ -68,7 +68,7 @@ const HOLD: f64 = 3.0;
 const FFT: std::ops::RangeInclusive<usize> = 1 << 10..=1 << 19;
 
 #[derive(Parser)]
-#[command(about = "Live spectrum and waterfall of the B210's antenna\n\n\
+#[command(name = "b210-live", version = b210::VERSION, about = "Live spectrum and waterfall of the B210's antenna\n\n\
     Keys: left/right move by a tenth of the span, up/down rx gain, +/- zoom,\n\
     p centre the strongest signal, f/F finer/coarser FFT,\n\
     [/] halve/double the filter, </> halve/double the rate (filter as wide as it goes), c channel, q quit")]

@@ -89,6 +89,11 @@ fn plan(text: &str) -> Result<(Config, Vec<String>)> {
 }
 
 fn main() -> Result<()> {
+    // the build identity scripts/usage.sh checks
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("rf_tone {}", b210::VERSION);
+        return Ok(());
+    }
     let mut args = std::env::args().skip(1);
     let path = args.next().context("usage: rf_tone CONFIG.toml [gains] [out-prefix]")?;
     // an optional prefix: the capture of each gain is written as PREFIX.raw
