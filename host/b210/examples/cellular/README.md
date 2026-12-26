@@ -10,11 +10,13 @@ goes on **RX2**.
 
 | File | Band | Downlink, MHz | LO, MHz | On the air |
 | --- | --- | --- | --- | --- |
+| `b28.toml` | 28, n28 | 758 .. 788 | 773 | LTE, NR |
 | `b20.toml` | 20 | 791 .. 821 | 806 | LTE |
 | `b8.toml` | 8 | 925 .. 960 | 942.5 | GSM, UMTS, LTE |
 | `b3.toml` | 3 | 1805 .. 1880 | 1842.5 | LTE, GSM |
 | `b1.toml` | 1 | 2110 .. 2170 | 2140 | UMTS, LTE, NR |
 | `b7.toml` | 7 | 2620 .. 2690 | 2655 | LTE |
+| `b38.toml` | 38, n38 | 2570 .. 2620 | 2600 | NR or LTE, TDD |
 | `n78.toml` | n78 | 3300 .. 3800 | 3600 | NR, TDD |
 | `carrier.toml` | | | a carrier's centre | one LTE carrier at LTE's own rate |
 
@@ -23,8 +25,7 @@ widest window the AD9361 gives, flat over LO +- 28 MHz. Bands 3, 7 and n78
 are wider than that; each file says which `lo_hz` reaches the rest. The
 bands are Europe's. Which operator and which technology sits where inside
 one is national (the regulator publishes the blocks), and the window shows
-it. Another band is a copy with its own `lo_hz` (band 28: 773e6, band 38:
-2595e6).
+it. Another band is a copy with its own `lo_hz`.
 
 ## Watch
 

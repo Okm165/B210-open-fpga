@@ -1,0 +1,11 @@
+# Band 28 / n28 (700 MHz) downlink, 758 .. 788 MHz in Europe's plan: LTE and NR.
+# The whole band in one window, flat 745 .. 801 MHz; band 20's lowest
+# carriers (from 791 MHz) are in it too.
+#   b210-live host/b210/examples/cellular/b28.toml
+#   b210-radio apply host/b210/examples/cellular/b28.toml && b210 capture --channels 1 --seconds 1 --out b28.raw
+rate_hz = 61.44e6         # one channel's maximum: the widest window
+
+[rx]                      # no [tx] section: nothing here transmits
+lo_hz        = 773e6      # the chip removes DC: keep it off a carrier you want
+bandwidth_hz = 56e6       # the widest rx filter: flat over LO +-28 MHz
+ch0 = { gain_db = 40 }    # a start: up until CLIPPING, then 6 dB down
