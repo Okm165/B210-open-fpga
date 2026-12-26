@@ -312,6 +312,35 @@ const EXCEPTIONS: &[Exception] = &[
             (c.last == done && o.starts_with(&[Line::R(0x0A7, 0x03), Line::R(0x0A8, 0x03)])).then_some((0, 2))
         },
     },
+    Exception {
+        name: "rf_pll_rounded",
+        accesses: "RF synthesizer words W 233 W 234 W 235 W 232 W 231 (tx: + 0x40): N = N_int x 8388593 + N_frac is UHD's + 1; \
+                   then the LO a `freq` command returns: UHD's + one step (80 MHz / 8388593 / divider)",
+        reason: "UHD 3.15 truncates the fraction, leaving the LO up to a step below the request; ours takes the nearest \
+                 words, in exact integer arithmetic (UHD f24a30333c rounds too). Which of N, N + 1 is nearest the trace \
+                 cannot say: law ad9361 rf_pll_words_are_the_nearest_to_the_request.",
+        matches: |c, u, o| {
+            let words = |t: &[Line]| -> Option<(u16, i64)> {
+                let [Line::W(r0, f0), Line::W(r1, f1), Line::W(r2, f2), Line::W(r3, i1), Line::W(r4, i0), ..] = *t else { return None };
+                ((r0 == 0x233 || r0 == 0x273) && [r1, r2, r3, r4] == [r0 + 1, r0 + 2, r0 - 1, r0 - 2])
+                    .then_some((r0, (i64::from(i1) << 8 | i64::from(i0)) * 8_388_593 + (i64::from(f2) << 16 | i64::from(f1) << 8 | i64::from(f0))))
+            };
+            if let (Some((ru, nu)), Some((ro, no))) = (words(u), words(o)) {
+                let frac = |t: &[Line]| if let [Line::W(_, a), Line::W(_, b), Line::W(_, c), ..] = *t { i64::from(c) << 16 | i64::from(b) << 8 | i64::from(a) } else { i64::MAX };
+                return (ru == ro && no == nu + 1 && frac(o) < 8_388_593).then_some((5, 5));
+            }
+            // the LO reported, after words that differ
+            let (Some(Line::Ret(a)), Some(Line::Ret(b))) = (u.first(), o.first()) else { return None };
+            let tx = c.cmd.starts_with("freq tx ");
+            if !tx && !c.cmd.starts_with("freq rx ") {
+                return None;
+            }
+            let base: u16 = if tx { 0x271 } else { 0x231 };
+            let k = c.ours[0x005]? >> if tx { 4 } else { 0 } & 0x0F;
+            let step = 80e6 / 8_388_593.0 / f64::from(2u32 << k);
+            ((base..base + 5).any(|r| c.differs(r)) && ((b - a) - step).abs() < 1e-6).then_some((1, 1))
+        },
+    },
 ];
 
 /// Where an exception was taken: its name and the lines of each trace.

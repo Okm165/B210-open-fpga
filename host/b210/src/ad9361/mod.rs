@@ -935,9 +935,7 @@ impl<B: Bus> Ad9361<B> {
         self.staged.adc = f;
         let range = Error::Range { what: "ADC clock", value: f, min: BB_VCO_MIN / 64.0, max: BB_VCO_MAX / 2.0 };
         let k = (1..=6).find(|&k| (BB_VCO_MIN..=BB_VCO_MAX).contains(&(f * (1 << k) as f64))).ok_or(range)?;
-        let vco = f * (1 << k) as f64;
-        let nint = (vco / BB_REF) as i32;
-        let nfrac = ((vco / BB_REF - nint as f64) * BB_MOD as f64).round() as i32;
+        let (nint, nfrac) = frac_n(f, 1 << k, BB_REF as u64, BB_MOD as u32);
         let actual = BB_REF * (nint as f64 + nfrac as f64 / BB_MOD as f64);
         // charge pump current 150 uA at 1280 MHz, proportional to the VCO;
         // register: 25 uA steps from 25 uA
@@ -1010,9 +1008,9 @@ impl<B: Bus> Ad9361<B> {
         let range = Error::Range { what, value, min: RF_VCO_MIN / 128.0, max: MAX_LO };
         let k = (0..=6).find(|&k| (RF_VCO_MIN..=RF_VCO_MAX).contains(&(value * (2 << k) as f64))).ok_or(range)?;
         let div = (2 << k) as f64;
-        let vco = value * div;
-        let nint = (vco / RF_REF) as i32;
-        let nfrac = ((vco / RF_REF - nint as f64) * RF_MOD as f64) as i32;
+        // the nearest words (UHD 3.15 truncates the fraction: module header,
+        // changes from UHD)
+        let (nint, nfrac) = frac_n(value, 2 << k, RF_REF as u64, RF_MOD as u32);
         let actual_vco = RF_REF * (nint as f64 + nfrac as f64 / RF_MOD as f64);
         let lo = actual_vco / div;
         // the tx registers are the rx ones + 0x40
@@ -1523,6 +1521,25 @@ fn filters(rate: f64) -> (u8, u8, u32) {
     }
 }
 
+/// The fractional-N words nearest to `f x mult / reference` over
+/// `modulus`, (N_int, N_frac): N = round(f x mult x modulus / reference),
+/// ties up, computed exactly on the binary value of `f` (no floating point
+/// rounding, which could misplace N_int at an integer edge), then split so
+/// that N_frac < modulus. For `f` a positive normal f64 below 2^52 Hz and
+/// the PLLs' small reference, divider and modulus (all products fit in
+/// 128 bits: m < 2^53, mult <= 128, modulus < 2^24, reference < 2^27).
+fn frac_n(f: f64, mult: u32, reference: u64, modulus: u32) -> (i32, i32) {
+    debug_assert!(f.is_normal() && f > 0.0 && f < 4503599627370496.0);
+    let bits = f.to_bits();
+    let mant = (bits & ((1 << 52) - 1) | 1 << 52) as u128;
+    // f = mant / 2^s
+    let s = 1075 - (bits >> 52 & 0x7FF) as u32;
+    let num = mant * mult as u128 * modulus as u128;
+    let den = (reference as u128) << s;
+    let n = (2 * num + den) / (2 * den);
+    ((n / modulus as u128) as i32, (n % modulus as u128) as i32)
+}
+
 /// The tx attenuation word for a gain (dB): 4 x (89.75 - gain), 0.25 dB steps.
 fn atten_word(gain: f64) -> u32 {
     ((MAX_TX_GAIN - gain) * 4.0) as u32
@@ -1698,14 +1715,125 @@ mod tests {
     }
 
     #[test]
-    fn lo_formula_lands_within_one_step() {
-        // f_lo within one fractional step of the request: 80 MHz / 8388593 / div
+    fn lo_formula_lands_within_half_a_step() {
+        // f_lo within half a fractional step of the request, on either side:
+        // 80 MHz / 8388593 / div / 2 (UHD 3.15: up to a step below)
         let mut d = Ad9361::init(Mock::settled()).unwrap();
         for f in [MIN_LO, 100e6, 433.92e6, 2.4e9, 5.8e9, MAX_LO] {
             let lo = d.tune_lo(Dir::Rx, f).unwrap();
-            assert!(lo <= f && f - lo < RF_REF / RF_MOD as f64, "{f}: {lo}");
+            let div = (2 << (d.vcodivs & 0x0F)) as f64;
+            assert!((f - lo).abs() <= RF_REF / RF_MOD as f64 / div / 2.0 + 1e-6, "{f}: {lo}");
         }
         assert!(matches!(d.tune_lo(Dir::Rx, 6.001e9), Err(Error::Range { .. })));
+    }
+
+    /// `f` as the exact binary fraction an f64 holds: (m, s) with
+    /// f = m / 2^s (s >= 0 for every f below 2^52).
+    fn exact(f: f64) -> (i128, u32) {
+        assert!(f.is_finite() && f > 0.0 && f < 4503599627370496.0);
+        let bits = f.to_bits();
+        let exp = (bits >> 52 & 0x7FF) as i32;
+        let mant = bits & ((1 << 52) - 1) | if exp == 0 { 0 } else { 1 << 52 };
+        let e = exp.max(1) - 1075;
+        assert!(e < 0);
+        (mant as i128, (-e) as u32)
+    }
+
+    /// The law of a fractional-N synthesizer: the word N (integer and
+    /// fraction over `modulus` as one number) puts reference x N / (modulus
+    /// x div) nearest to the request `f`: no neighbour N - 1, N + 1 is
+    /// nearer. Exact: |reference x N x 2^s - m x modulus x div| compared
+    /// in integers (f = m / 2^s), nothing rounded.
+    fn assert_nearest(f: f64, n: i128, div: i128, reference: i128, modulus: i128) {
+        let (m, s) = exact(f);
+        let target = m * modulus * div;
+        let dist = |n: i128| (reference * n * (1i128 << s) - target).abs();
+        assert!(dist(n) <= dist(n - 1) && dist(n) <= dist(n + 1),
+                "{f} Hz (div {div}): N = {n} at distance {}, N - 1: {}, N + 1: {}", dist(n), dist(n - 1), dist(n + 1));
+    }
+
+    /// Requests: a grid over [lo, hi], its octave edges (where the divider
+    /// changes) and the points next to them, integer-N points and their
+    /// neighbours, and random points with fractional hertz.
+    fn requests(lo: f64, hi: f64, step: f64, edges: &[f64], integer_step: f64) -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut f = lo;
+        while f <= hi {
+            out.push(f);
+            f += step;
+        }
+        for &e in edges {
+            out.extend([e, e.next_up(), e.next_down(), e + 0.5, e - 0.5, e + 1e-3, e - 1e-3]);
+        }
+        let mut f = (lo / integer_step).ceil() * integer_step;
+        while f <= hi {
+            out.extend([f, f + 0.01, f - 0.01]);
+            f += integer_step * 997.0;
+        }
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push(lo + (hi - lo) * (x >> 11) as f64 / (1u64 << 53) as f64);
+        }
+        out.retain(|&f| (lo..=hi).contains(&f));
+        out
+    }
+
+    /// Finding 4 (theory-ad9361 P6, B1): the RF synthesizer's words are the
+    /// nearest to the request, for every LO in 70 MHz .. 6 GHz, against the
+    /// exact reference above (UHD 3.15 truncated the fraction: 0 .. 1 step
+    /// low; floating point could also misplace N_int at an integer edge).
+    /// The divider is the one putting the VCO in 6 .. 12 GHz, the frequency
+    /// reported is the words' to within floating point.
+    #[test]
+    fn rf_pll_words_are_the_nearest_to_the_request() {
+        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let edges = [93.75e6, 187.5e6, 375e6, 750e6, 1.5e9, 3e9, MIN_LO, MAX_LO];
+        let fs = requests(MIN_LO, MAX_LO, 997_331.0, &edges, RF_REF / 64.0);
+        assert!(fs.len() > 25_000);
+        for f in fs {
+            for dir in [Dir::Rx, Dir::Tx] {
+                let lo = d.tune_lo(dir, f).unwrap();
+                let o = 0x40 * dir as usize;
+                let r = &d.bus().regs;
+                let nfrac = r[0x233 + o] as i128 | (r[0x234 + o] as i128) << 8 | (r[0x235 + o] as i128) << 16;
+                let nint = r[0x231 + o] as i128 | ((r[0x232 + o] & 0x07) as i128) << 8;
+                let k = r[0x005] >> (4 * dir as u8) & 0x0F;
+                let div = 2i128 << k;
+                assert!(nfrac < RF_MOD as i128, "{f}: fraction {nfrac}");
+                assert!((RF_VCO_MIN..=RF_VCO_MAX).contains(&(f * div as f64)) && (k == 0 || f * ((div / 2) as f64) < RF_VCO_MIN), "{f}: divider {div}");
+                let n = nint * RF_MOD as i128 + nfrac;
+                assert_nearest(f, n, div, RF_REF as i128, RF_MOD as i128);
+                let words = RF_REF * n as f64 / RF_MOD as f64 / div as f64;
+                assert!((lo - words).abs() <= 1e-5, "{f}: reported {lo}, the words' {words}");
+                d.bus().log.clear();
+            }
+        }
+    }
+
+    /// The same law for the BBPLL: the ADC clock's words nearest to the
+    /// clock asked for, over the ADC range.
+    #[test]
+    fn bbpll_words_are_the_nearest_to_the_request() {
+        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let edges = [BB_VCO_MIN / 32.0, BB_VCO_MAX / 32.0, BB_VCO_MIN / 16.0, BB_VCO_MAX / 8.0, BB_VCO_MAX / 4.0, BB_VCO_MAX / 2.0, 491.52e6, 245.76e6];
+        let fs = requests(MIN_ADC_CLK, MAX_ADC_CLK, 99_991.0, &edges, BB_REF / 64.0);
+        for f in fs {
+            d.staged.adc = f64::NAN;
+            let adc = d.adc_clock(f).unwrap();
+            let r = &d.bus().regs;
+            let nfrac = r[0x043] as i128 | (r[0x042] as i128) << 8 | (r[0x041] as i128) << 16;
+            let nint = r[0x044] as i128;
+            let div = 1i128 << (d.bbpll & 7);
+            assert!(nfrac < BB_MOD as i128, "{f}: fraction {nfrac}");
+            let n = nint * BB_MOD as i128 + nfrac;
+            assert_nearest(f, n, div, BB_REF as i128, BB_MOD as i128);
+            let words = BB_REF * n as f64 / BB_MOD as f64 / div as f64;
+            assert!((adc - words).abs() <= 1e-6, "{f}: reported {adc}, the words' {words}");
+            d.bus().log.clear();
+        }
     }
 
     #[test]
