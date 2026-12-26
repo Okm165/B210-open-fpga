@@ -151,6 +151,16 @@ mod tests {
         assert!(e.to_string().contains("the data port carries one channel"), "{e}");
     }
 
+    /// U6: the FX3's ROM bootloader (after a power-up) is a state, the one
+    /// before `b210 load`, not an error; only an absent board is.
+    #[test]
+    fn the_bootloader_is_a_state() {
+        let line = state(OnBus::Bootloader, || panic!("no firmware to ask")).unwrap();
+        assert!(line.contains("bootloader") && line.contains("b210 load"), "{line}");
+        assert!(state(OnBus::Running, || Ok(4)).unwrap().starts_with('4'));
+        assert!(state(OnBus::Absent, || panic!("no board")).is_err());
+    }
+
     #[test]
     fn a_register_address_is_16_bits_or_refused() {
         assert_eq!(super::number::<u16>("0x030").unwrap(), 0x030);
@@ -241,6 +251,26 @@ fn number<T: TryFrom<u64>>(s: &str) -> Result<T> {
     T::try_from(n).map_err(|_| anyhow::anyhow!("{s} does not fit {} bits", 8 * std::mem::size_of::<T>()))
 }
 
+/// `b210 state`'s line, by what is on the bus: the FX3's ROM bootloader
+/// (after a power-up, before `b210 load`) is a state, not an error; with the
+/// firmware running, `fx3` reads its state (the number first, as before).
+fn state(on_bus: OnBus, fx3: impl FnOnce() -> Result<u8>) -> Result<String> {
+    Ok(match on_bus {
+        OnBus::Absent => bail!(
+            "no B210 on USB: neither the firmware ({:04x}:{:04x}) nor the FX3 bootloader ({:04x}:{:04x})",
+            usb::VID, usb::PID, usb::BOOT_VID, usb::BOOT_PID
+        ),
+        OnBus::Bootloader => format!("bootloader: the FX3's ROM ({:04x}:{:04x}), no firmware yet; `b210 load IMAGE` \
+                                      loads the firmware, then the image", usb::BOOT_VID, usb::BOOT_PID),
+        OnBus::Running => match fx3()? {
+            n @ 1 => format!("{n}: firmware running, ready for an FPGA image (`b210 load IMAGE`)"),
+            n @ 2 => format!("{n}: firmware running, an FPGA image being configured"),
+            n @ 4 => format!("{n}: firmware running, the FPGA configured"),
+            n => format!("{n}: firmware running, a state this host does not know (1 ready, 2 configuring, 4 running)"),
+        },
+    })
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     // `load` starts from whatever the FX3 runs, possibly its bootloader, so
@@ -248,15 +278,20 @@ fn main() -> Result<()> {
     if let Cmd::Load { image, firmware } = &cli.cmd {
         return load(image, firmware.as_deref());
     }
+    // `state` too: from the bootloader there is no firmware to open
+    if let Cmd::State = cli.cmd {
+        println!("{}", state(usb::on_bus()?, || Ok(Board::open_unloaded(DEPTH_MS_DEFAULT)?.ctrl().fx3_state()?))?);
+        return Ok(());
+    }
     // Buffering is planned before the endpoints open; commands that do not
     // stream still use the default so the usbfs check has one plan.
     let depth_ms = match &cli.cmd {
         Cmd::RxTest(a) | Cmd::LoopTest(a) | Cmd::Capture { stream: a, .. } => a.depth_ms,
         _ => DEPTH_MS_DEFAULT,
     };
-    // the FX3's state and raw register access work on any image (or none,
-    // for the state); everything else needs one of this host's protocol
-    let mut board = if matches!(cli.cmd, Cmd::State | Cmd::Read { .. } | Cmd::Write { .. }) {
+    // raw register access works on any image; everything else needs one of
+    // this host's protocol
+    let mut board = if matches!(cli.cmd, Cmd::Read { .. } | Cmd::Write { .. }) {
         Board::open_unloaded(depth_ms)?
     } else {
         Board::open(depth_ms)?
@@ -275,7 +310,7 @@ fn main() -> Result<()> {
     }
     match cli.cmd {
         Cmd::Load { .. } => unreachable!("handled above"),
-        Cmd::State => println!("{}", board.ctrl().fx3_state()?),
+        Cmd::State => unreachable!("handled above"),
         Cmd::Read { addr } => println!("{:08x}", board.ctrl().read(addr)?),
         Cmd::Write { addr, value } => board.ctrl().write(addr, value)?,
         Cmd::RxTest(a) => rx_test(&mut board, &a)?,
