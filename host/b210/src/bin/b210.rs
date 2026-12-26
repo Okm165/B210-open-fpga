@@ -567,12 +567,13 @@ fn report_interrupted() {
     }
 }
 
-fn report_rx(c: &Check, seconds: f64) {
+fn report_rx(c: &Check, seconds: f64, rate: f64) {
     report_mismatches(c);
     println!("rx: {} packets, {} sample times in {seconds:.2} s = {:.3} MS/s", c.packets, c.sample_times,
              c.sample_times as f64 / seconds / 1e6);
     println!("rx: lost {} sample times ({} packets flagged OVERFLOW); bad values {}, bad headers {}, bad transfers {}",
              c.lost, c.overflow_flags, c.bad_values, c.bad_headers, c.bad_transfers);
+    if let Some(t) = c.loss_timing(rate) { println!("rx: {t}"); }
 }
 
 // -- the tests ----------------------------------------------------------------------------------
@@ -590,7 +591,7 @@ fn rx_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let before = run.before();
     let seconds = run.run(&mut check, &pattern, |_, _| Ok(begin.elapsed().as_secs_f64() >= a.seconds))?;
     report_interrupted();
-    report_rx(&check, seconds);
+    report_rx(&check, seconds, rate);
     let after = regs::counters(&mut rx)?;
     let counters_ok = check_counters(&before, &after, [0; 7]);
     report_counters(&before, &after);
@@ -640,7 +641,7 @@ fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let seconds = rx_result?;
     let packets = tx_result?;
     report_interrupted();
-    report_rx(&check, seconds);
+    report_rx(&check, seconds, rate);
     println!("tx: {n} sample times in {packets} packets, burst at tick {at}");
     let covered = check.first.is_some_and(|f| f <= at) && check.next.is_some_and(|(t, _)| t >= end);
     if !covered {
@@ -903,6 +904,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     report_mismatches(&check);
     println!("kept {kept} sample times per channel; rx lost {}, bad values {}, bad headers {}, bad transfers {}",
              check.lost, check.bad_values, check.bad_headers, check.bad_transfers);
+    if let Some(t) = check.loss_timing(rate) { println!("rx {t}"); }
     if check.lost > 0 {
         // The protocol makes the two origins distinguishable, and they are
         // opposite diagnoses: OVERFLOW is the FPGA saying it dropped sample

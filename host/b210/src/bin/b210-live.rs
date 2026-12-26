@@ -256,6 +256,9 @@ struct Shared {
     streamed: AtomicU64,
     lost: AtomicU64,
     skipped: AtomicU64,
+    /// each stream's `Check::loss_timing` that lost anything (one stream
+    /// per configuration applied)
+    loss_timing: Mutex<Vec<String>>,
 }
 
 fn main() -> Result<()> {
@@ -339,6 +342,9 @@ fn main() -> Result<()> {
     let Done { seconds, counters } = done;
     let [streamed, lost, skipped] = [&shared.streamed, &shared.lost, &shared.skipped].map(|a| a.load(Relaxed));
     println!("{streamed} sample times in {seconds:.1} s, {lost} lost, {skipped} not shown{counters}");
+    for t in shared.loss_timing.lock().expect("the loss timing").iter() {
+        println!("  {t}");
+    }
     if (view.center, view.span) != began {
         println!("this view again: --center-hz {} --span-hz {}", view.center, view.span);
     }
@@ -454,6 +460,9 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
             Ok(shared.retune.load(Relaxed) || stop() || budget.up(c.sample_times, cfg.rate_hz))
         });
         seconds += run?;
+        if let Some(t) = check.loss_timing(cfg.rate_hz) {
+            shared.loss_timing.lock().expect("the loss timing").push(t);
+        }
         budget.add(check.sample_times, cfg.rate_hz);
         bad_headers += check.bad_headers;
         bad_transfers += check.bad_transfers;

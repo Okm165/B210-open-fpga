@@ -226,6 +226,11 @@ pub struct Check {
     pub prbs: Option<crate::prbs::Checker>,
     /// The first data packet's time.
     pub first: Option<u64>,
+    /// Every gap: the time its first lost sample time was due, and how many
+    /// were lost; the first `GAPS_TIMED` (`loss_timing`).
+    pub gaps: Vec<(u64, u64)>,
+    /// Gaps after the first `GAPS_TIMED`: counted, not timed.
+    pub gaps_untimed: u64,
     /// The time and sequence the next packet must carry.
     pub next: Option<(u64, u16)>,
     /// The first [`REPORTED`] mismatching values.
@@ -257,6 +262,11 @@ pub struct Seen {
     pub end: bool,
 }
 
+/// Gaps whose time `Check` keeps (16 bytes each).
+pub const GAPS_TIMED: usize = 65_536;
+/// Seconds with losses a summary lists.
+pub const LOSS_SECONDS_SHOWN: usize = 12;
+
 impl Default for Check {
     /// `check_values` on: a Check that does not compare sample_times must say so.
     fn default() -> Self {
@@ -270,6 +280,8 @@ impl Default for Check {
             bad_transfers: 0,
             stale: 0,
             first: None,
+            gaps: Vec::new(),
+            gaps_untimed: 0,
             next: None,
             mismatches: Vec::new(),
             started: false,
@@ -286,6 +298,26 @@ impl Default for Check {
 }
 
 impl Check {
+    /// When the losses happened, for a summary: how many gaps, the first
+    /// and the last in seconds into the stream (from its first sample
+    /// time), and the sample times lost in each second that lost any (the
+    /// first `LOSS_SECONDS_SHOWN`). None: nothing lost.
+    pub fn loss_timing(&self, rate: f64) -> Option<String> {
+        let (first, last) = (self.gaps.first()?, self.gaps.last()?);
+        let origin = self.first.unwrap_or(first.0);
+        let at = |t: u64| t.saturating_sub(origin) as f64 / rate;
+        let mut seconds: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        for (t, n) in &self.gaps {
+            *seconds.entry(at(*t) as u64).or_default() += n;
+        }
+        let shown: Vec<String> = seconds.iter().take(LOSS_SECONDS_SHOWN).map(|(s, n)| format!("{s} s: {n}")).collect();
+        let more = seconds.len().saturating_sub(LOSS_SECONDS_SHOWN);
+        Some(format!("losses in time: {} gaps, first {:.1} s, last {:.1} s into the stream; lost per second {}{}{}",
+                     self.gaps.len() as u64 + self.gaps_untimed, at(first.0), at(last.0), shown.join(", "),
+                     if more > 0 { format!(", and {more} more seconds") } else { String::new() },
+                     if self.gaps_untimed > 0 { format!(" ({} later gaps not timed)", self.gaps_untimed) } else { String::new() }))
+    }
+
     /// Nothing lost, flagged or wrong.
     pub fn clean(&self) -> bool {
         self.lost == 0 && self.bad_values == 0 && self.bad_headers == 0 && self.bad_transfers == 0 && self.overflow_flags == 0
@@ -357,6 +389,9 @@ impl Check {
                 self.bad_headers += 1;
             }
             self.lost += gap.max(0) as u64;
+            if gap > 0 {
+                if self.gaps.len() < GAPS_TIMED { self.gaps.push((time, gap as u64)); } else { self.gaps_untimed += 1; }
+            }
         }
         self.overflow_flags += overflow as u64;
         self.first.get_or_insert(h.time);

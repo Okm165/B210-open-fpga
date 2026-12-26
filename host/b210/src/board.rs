@@ -723,6 +723,35 @@ mod tests {
         assert!(matches!(regs::settled_rate(&mut b.rx(), 30.72e6), Err(usb::Error::NoSampleClock)));
     }
 
+    /// U59: examples/stream.rs lost sample times in 2 of 14 runs, and no
+    /// summary said when: at start-up or mid-stream. Every loss is kept
+    /// with its time, and the summary says the first and the last, in
+    /// seconds into the stream, and the count per second.
+    #[test]
+    fn a_summary_says_when_its_losses_happened() {
+        // ticks a second: a packet (about 1000 ticks) is 0.01 s, well inside
+        // the tenths printed
+        let rate = 100_000.0;
+        let (mut b, h) = board(Faults::default());
+        let start = regs::now(&mut b.rx()).unwrap();
+        // gaps 0.5 s, 2.6 s and 2.7 s into the stream (the stream's first
+        // packet is at most a few commands after `start`)
+        m(&h).faults.rx_gaps = vec![(start + 50_000, 100), (start + 260_000, 200), (start + 270_000, 300)];
+        let mut check = Check::default();
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap()
+            .run(&mut check, &pattern, |_, c| Ok(c.next.is_some_and(|(t, _)| t >= start + 400_000))).unwrap();
+        assert_eq!(check.lost, 600);
+        let text = check.loss_timing(rate).expect("losses are timed");
+        assert!(text.contains("3 gaps") && text.contains("first 0.5 s") && text.contains("last 2.7 s"), "{text}");
+        assert!(text.contains("0 s: 100") && text.contains("2 s: 500") && !text.contains("1 s:"), "{text}");
+        // nothing lost: nothing to time
+        let (mut b, _h) = board(Faults::default());
+        let mut check = Check::default();
+        let mut n = 0;
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 3) }).unwrap();
+        assert_eq!(check.loss_timing(rate), None);
+    }
+
     #[test]
     fn a_stream_left_running_is_stopped_and_read_out_first() {
         let (mut b, h) = board(Faults::default());
