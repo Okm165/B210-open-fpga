@@ -25,7 +25,7 @@ way in.
 | Wire formats | sc12 (lossless; required for full duplex) and sc16 (code x 16) |
 | Host | one Rust crate; no Python |
 | Configuration | one declarative TOML, applied whole, only differences written |
-| AD9361 driver | UHD 3.15's GPL-3 sequence (ad9361_device.cpp), rewritten minimal in Rust for the B210 alone; proven write for write against traces of UHD's own C++ (tests/ad9361_golden.rs) |
+| AD9361 driver | UHD 3.15's GPL-3 sequence (ad9361_device.cpp), rewritten minimal in Rust for the B210 alone; compared access for access with traces of UHD's own C++ (tests/ad9361_golden.rs: translation fidelity, not correctness), differing only where UHD 3.15 is wrong, each difference an entry of the test's exception table; ADI's rules checked as laws (tx attenuation monotone, PLL words nearest, calibrations with their chains on) |
 | Sample clock | the AD9361 data clock alone (61.44 MHz in both modes) with a sample strobe in 2-channel mode, as ADI's Pluto and Ettus' e310_io; each sample time crosses to the bus clock in a 16-entry FIFO with its 64-bit time; framing, rings and stream control run at 100 MHz; the bus side counts data-clock edges to see it alive |
 | Rings | packet FIFOs of whole packets: rx 2^17 words (512 KiB), tx 2^16 words (256 KiB) |
 | Events | counter increases, sent as event packets at most every 100 us; never lost, never blocking data |
@@ -271,7 +271,7 @@ Each entry is a property the code relies on and the measurement behind it.
   clock 0, data 4 .. 15 in both modes. UHD's 0xF sat one 0.24 ns step from
   the failing edge; the shipped value is the midpoint 0x9 (ADI AN-1441),
   1.44 and 1.68 ns from the edges: 1,216,224,240 bits, 0 mismatches. It is
-  the golden test's second allowed difference from UHD. Points at the
+  one of the golden test's exceptions (`init_rx_delay`). Points at the
   window's edge pass or fail by chance at a short dwell (146 .. 149 of 256
   at 0.02 s a point), so the tool prints the bits a point.
 

@@ -8,8 +8,9 @@
 // (.tools/src/uhd/host/lib/usrp/common/ad9361_driver/), with the B210's
 // client settings from b200_impl.cpp and the SPI word of ad9361_ctrl.cpp.
 // Rewritten for the B210 alone; the SPI sequence is UHD's, write for write,
-// except the one documented change (maximum TX attenuation before FDD).
-// tests/ad9361_golden.rs proves it against traces of UHD's own C++.
+// except the documented changes (module doc, "Changes from UHD").
+// tests/ad9361_golden.rs compares it with traces of UHD's own C++ (a
+// translation check: where UHD 3.15 is wrong, ours differs on purpose).
 
 //! AD9361 configuration: bring-up, rate, LO frequencies, gains, analog
 //! bandwidths, calibrations and the digital test modes, for the B210.
@@ -32,7 +33,7 @@
 //!
 //! The chip's baseband PLL (BBPLL) runs from the 40 MHz reference:
 //!
-//!   f_bbpll = 40 MHz x (N_int + N_frac / 2 088 960),  N_frac rounded,
+//!   f_bbpll = 40 MHz x (N_int + N_frac / 2 088 960),  the nearest words,
 //!   715 MHz <= f_bbpll <= 1430 MHz,  f_adc = f_bbpll / 2^k,  k = 1 .. 6.
 //!
 //! The receive chain decimates the ADC clock by D_rx = (1, 2 or 3) x (1 or 2)
@@ -45,14 +46,18 @@
 //! MAX_TX_HB1): BBPLL 715 .. 1430 MHz, ADC 25 .. 640 MHz, DAC <= 320 MHz, rx
 //! half-band outputs HB3 <= 640, HB2 <= 320, HB1 <= 245.76 MHz, tx half-band
 //! inputs HB3 <= 320, HB2 <= 320, HB1 <= 160 MHz (test
-//! rate_bands_keep_adis_clock_limits). Every rate in [MIN_RATE, 61.44 MHz]
+//! rate_bands_keep_adis_clock_limits). ADI's Linux driver (ad9361_regs.h)
+//! has a stricter table (rx HB3 out <= 320, HB2 <= 245.76, HB1 <= 122.88
+//! MHz): the band above 58 MS/s breaks it on purpose, HB3 bypassed and HB2
+//! fed 491.52 MHz, UHD's choice for a ~20 dB lower noise floor (UHD
+//! 412a7053cc, issue 1542). Every rate in [MIN_RATE, 61.44 MHz]
 //! has a k (the [715, 1430] MHz windows of successive k meet).
 //!
 //! # LO frequencies
 //!
 //! Each RF synthesizer runs from REFCLK x 2 = 80 MHz:
 //!
-//!   f_lo = 80 MHz x (N_int + N_frac / 8 388 593) / 2^(k + 1),  N_frac truncated,
+//!   f_lo = 80 MHz x (N_int + N_frac / 8 388 593) / 2^(k + 1),  the nearest words,
 //!   6 GHz <= f_vco <= 12 GHz,  k = 0 .. 6,
 //!
 //! so f_lo in [46.875 MHz, 6 GHz]; the B210 takes [70 MHz, 6 GHz].
@@ -91,7 +96,53 @@
 //! # Changes from UHD
 //!
 //! tests/ad9361_golden.rs compares this driver with UHD's C++ access for
-//! access and allows exactly these differences.
+//! access and allows exactly these differences, each an entry of its
+//! exception table naming the accesses, the reason and the reference.
+//!
+//! *TX attenuation latched.* The attenuation word is 9 bits in two
+//! registers; UHD 3.15 sets "Immediately Update TPC Atten" (0x07C bit 6,
+//! and 0x077 bit 6 so that it stays set) and writes the low byte, then bit
+//! 8, each applied as written: 0x0EF -> 0x100 passes 0x000, 0 dB, full
+//! power for one SPI write (every mute from a gain under 64 dB passed less
+//! attenuation than it started from). Here: 0x077 := 0, 0x07C := 0 (the
+//! writes only latch), the two bytes, 0x07C := 0x40 (applied together), as
+//! ADI's ad9361_set_tx_atten and UHD after 3.15 (6c8f24a9ca) do (UG-570
+//! p. 55). Law: tx_attenuation_changes_are_monotone_safe.
+//!
+//! *Calibrations with their chains on.* The TX quadrature calibration runs
+//! with all four chains on, and tune()'s RF DC calibration with both rx
+//! chains on (0x002 / 0x003 bits 7:6, only those off are written, restored
+//! afterwards; `with_chains_on`): a chain that is off calibrates nothing.
+//! UHD's init and rate change calibrate with every chain on, UHD after 3.15
+//! enables the rx chains for tune()'s (2e56d3f858); UHD 3.15 ran init's TX
+//! quadrature calibration with the rx chains off, and the plan in config.rs
+//! retunes with chains off.
+//!
+//! *TX quadrature convergence.* After each TX quadrature calibration
+//! 0x0A7 / 0x0A8 bits 1:0 (LO leakage, sideband converged; UG-671 via
+//! ADI's ad9361_regs.h) are read; the done bit only says it finished. On a
+//! failure, ADI's search (ad9361_tx_quad_phase_search): a calibration at
+//! each of the 32 RX NCO phases, then one at the middle of the longest
+//! converging run; none converging is `Error::TxQuadCal`. (ADI's driver
+//! goes on at phase 0 then; a calibration that did not converge is an
+//! error here.)
+//!
+//! *PLL words nearest.* Both fractional-N synthesizers get the words
+//! nearest to the request, in exact integer arithmetic on the f64's binary
+//! value (`frac_n`). UHD 3.15 truncates the RF fraction (the LO up to one
+//! step low; UHD f24a30333c rounds) and rounds the BBPLL's in floating
+//! point. Laws: rf_pll_words_are_the_nearest_to_the_request,
+//! bbpll_words_are_the_nearest_to_the_request.
+//!
+//! *RF DC on a port or gain table change.* tune() reruns the RF DC
+//! calibration when the rx port (C, B, A at 2.2 and 4 GHz) or the gain
+//! table (1.3 and 4 GHz) differs from the last calibration's, not only
+//! after a move of 100 MHz: its results are per gain table row and per
+//! port group, and a B <-> C switch may need a rerun (UG-570 p. 12).
+//!
+//! *ADC setup after an rx bandwidth change.* `set_bandwidth(Dir::Rx)` sets
+//! the ADC up again for the new filter (ADI's
+//! __ad9361_update_rf_bandwidth); UHD does only at a rate change.
 //!
 //! *TX attenuation at bring-up.* UHD's initialize() writes TX attenuation
 //! 0 dB (registers 0x073 .. 0x076 := 0, under a comment saying 10 dB) and then enters FDD with TX1 on: full
@@ -102,6 +153,9 @@
 //! place, before FDD. The TX quadrature calibration that follows in
 //! `set_channels` then runs at maximum attenuation, as every later one does
 //! in UHD (its tune() rewrites the stored gains, 0 dB by default, first).
+//!
+//! *RX data port delay.* 0x006 := `RX_DELAYS` (0x09, the measured eye's
+//! midpoint), not UHD's 0x0F.
 //!
 //! *Rate bands within ADI's clock limits* (Clocks and rate). UHD's bands
 //! run the ADC above ADI's 640 MHz from 40 MS/s (decimation 16 below 41
@@ -463,6 +517,10 @@ pub struct Ad9361<B: Bus> {
     rx_tune_div: u16,
     /// The gain table loaded: 0 none, 1 below 1.3 GHz, 2 below 4 GHz, 3 above.
     gain_table: u8,
+    /// What the last RF DC offset calibration ran for: the rx port (0x004
+    /// bits 5:0) and the gain table (its results are per port group and per
+    /// gain table row, UG-570 p. 12).
+    rf_dc_at: Option<(u8, u8)>,
 }
 
 impl<B: Bus> Ad9361<B> {
@@ -498,6 +556,7 @@ impl<B: Bus> Ad9361<B> {
             rx_bb_bw: 0.0,
             rx_tune_div: 0,
             gain_table: 0,
+            rf_dc_at: None,
         };
         match d.initialize().and_then(|()| d.bus.flush()) {
             Ok(()) => {
@@ -582,9 +641,17 @@ impl<B: Bus> Ad9361<B> {
 
     /// Set the analog filters for an RF bandwidth (UHD set_bw_filter); the
     /// bandwidth taken. Each filter is limited to the rate and its range.
+    /// After an rx filter the ADC is set up for it (ADI; module header,
+    /// changes from UHD).
     pub fn set_bandwidth(&mut self, dir: Dir, bandwidth: f64) -> Result<f64> {
         check(["rx bandwidth", "tx bandwidth"][dir as usize], bandwidth, MIN_BANDWIDTH, MAX_BANDWIDTH)?;
-        self.op(|d| d.bw_filter(dir, bandwidth))
+        self.op(|d| {
+            let bw = d.bw_filter(dir, bandwidth)?;
+            if dir == Dir::Rx {
+                d.setup_adc()?;
+            }
+            Ok(bw)
+        })
     }
 
     /// Select a digital test mode; only registers that change are written.
@@ -823,7 +890,10 @@ impl<B: Bus> Ad9361<B> {
             self.program_gain_table()?;
         }
         self.reprogram_gains()?;
-        if (last_cal - f).abs() > CAL_WINDOW {
+        // also on a port or gain table change, however small the move
+        // (module header, changes from UHD)
+        let rf_dc_stale = dir == Dir::Rx && self.rf_dc_at != Some((self.inputsel & 0x3F, self.gain_table));
+        if (last_cal - f).abs() > CAL_WINDOW || rf_dc_stale {
             match dir {
                 Dir::Rx => self.with_chains_on(Dir::Rx, |d| {
                     // the single-shot rx quadrature calibration is left out
@@ -1334,6 +1404,7 @@ impl<B: Bus> Ad9361<B> {
         self.writes(&[(0x186, counts[0]), (0x187, counts[1]), (0x188, counts[2])])?;
         self.writes(&[(0x185, 0x20), (0x18B, 0x83), (0x189, 0x30)])?;
         self.calibrate(CAL_RF_DC, uhd_limit(201, 50))?;
+        self.rf_dc_at = Some((self.inputsel & 0x3F, self.gain_table));
         self.w(0x18B, 0x8D)
     }
 
@@ -1667,6 +1738,33 @@ mod tests {
             d.setup_rates(rate).unwrap();
             let half = d.bbpll & 0x08 != 0;
             assert_eq!(rate_change(d.txfilt) * if half { 2 } else { 1 }, rate_change(d.rxfilt), "{rate}");
+        }
+    }
+
+    /// Two clock-tree rules no band may break (theory-ad9361 A2, A3):
+    /// tx INT3 runs exactly when rx DEC3 does, "so the clocks are properly
+    /// aligned" (UG-570 p. 32); and DATA_CLK (f_s for 1R1T, 2 f_s for 2R2T,
+    /// UG-570 Table 48) is a clock of the tree, f_adc / i for i in 1 .. 3 or
+    /// R2 / 2^i for i in 1 .. 4 (ADI ad9361_validate_trx_clock_chain).
+    #[test]
+    fn rate_bands_pair_int3_with_dec3_and_derive_data_clk() {
+        let mut rates: Vec<f64> = RATE_EDGES.to_vec();
+        let mut r = MIN_RATE;
+        while r <= MAX_RATE {
+            rates.push(r);
+            r *= 1.01;
+        }
+        for rate in rates {
+            let (rx, tx, _) = filters(rate);
+            assert_eq!(rx >> 4 & 3 == 2, tx >> 4 & 3 == 2, "{rate}: rx {rx:#04x}, tx {tx:#04x}");
+            // in exact ratios to the rate: f_adc = D_rx x f_s, R2 = f_adc / stage 3
+            let d_rx = rate_change(rx);
+            let stage3 = [1, 2, 3, 1][(rx >> 4 & 3) as usize];
+            for data_clk in [1, 2] {
+                let from_adc = (1..=3).any(|i| d_rx == data_clk * i);
+                let from_r2 = (1..=4).any(|i| d_rx == data_clk * stage3 * (1 << i));
+                assert!(from_adc || from_r2, "{rate}: DATA_CLK {data_clk} f_s, D_rx {d_rx}");
+            }
         }
     }
 
@@ -2026,6 +2124,62 @@ mod tests {
         let mut m = converging_at(&[]);
         let e = Ad9361::init(&mut m).err().expect("a calibration that never converged passed");
         assert!(matches!(e, Error::TxQuadCal { port: 'A', status: [0x02, 0x02] }), "{e:?}");
+    }
+
+    /// C5 (theory-ad9361 P9): the RF DC offset results are kept per gain
+    /// table row and separately for port A and ports B/C, and a B <-> C
+    /// switch "may require" a rerun (UG-570 p. 12); a retune of under 100
+    /// MHz across 1.3 GHz (gain table), 2.2 GHz (port C -> B) or 4 GHz
+    /// (port B -> A and table) left UHD's results from the other side.
+    #[test]
+    fn rf_dc_is_recalibrated_when_the_port_or_gain_table_changes() {
+        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let mut rf_dc = |from: f64, to: f64| {
+            d.set_lo(Dir::Rx, from).unwrap();
+            d.bus().log.clear();
+            d.set_lo(Dir::Rx, to).unwrap();
+            d.bus().log.iter().filter(|a| **a == Access::Write { reg: CAL_CTRL, value: CAL_RF_DC }).count()
+        };
+        for (from, to) in [(1.2999e9, 1.3e9), (2.1999e9, 2.2e9), (3.9999e9, 4e9), (4e9, 3.95e9), (2.2e9, 2.15e9)] {
+            assert_eq!(rf_dc(from, to), 1, "{from} -> {to}");
+        }
+        // negative control: within a port and table, UHD's 100 MHz window
+        assert_eq!(rf_dc(2.3e9, 2.35e9), 0);
+        assert_eq!(rf_dc(2.3e9, 2.45e9), 1);
+    }
+
+    /// C10 (theory-ad9361 P15): about 40 ADC settings depend on the rx
+    /// filter's bandwidth and its calibrated R, C (UG-570 p. 11, "Rx ADC
+    /// setup"), and ADI reruns the setup after every bandwidth change
+    /// (ad9361.c __ad9361_update_rf_bandwidth -> ad9361_rx_adc_setup). UHD
+    /// computes them only at a rate change (for bandwidth = rate), so a
+    /// narrower rx filter ran with the rate's ADC settings.
+    #[test]
+    fn an_rx_bandwidth_change_sets_the_adc_up_for_the_new_filter() {
+        let adc_words = |log: &[Access]| -> Vec<(u16, u8)> {
+            log.iter().filter_map(|a| match *a {
+                Access::Write { reg: reg @ 0x200..=0x227, value } => Some((reg, value)),
+                _ => None,
+            }).collect()
+        };
+        let mut m = Mock::settled();
+        let mut d = Ad9361::init(&mut m).unwrap();
+        d.set_rate(61.44e6).unwrap();
+        let rate_words = adc_words(&d.bus().log);
+        d.bus().log.clear();
+        d.set_bandwidth(Dir::Rx, 1e6).unwrap();
+        let words = adc_words(&d.bus().log);
+        assert_eq!(words.len(), 40, "the ADC set up again");
+        assert_ne!(words, rate_words[rate_words.len() - 40..], "for the new filter");
+        // they are the setup's for the filter now tuned
+        d.bus().log.clear();
+        d.setup_adc().unwrap();
+        d.bus().flush().unwrap();
+        assert_eq!(adc_words(&d.bus().log), words);
+        // the tx filter is no input to it
+        d.bus().log.clear();
+        d.set_bandwidth(Dir::Tx, 2e6).unwrap();
+        assert!(adc_words(&d.bus().log).is_empty());
     }
 
     #[test]

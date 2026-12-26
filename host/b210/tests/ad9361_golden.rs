@@ -12,19 +12,22 @@
 //! bit), in order. A POLL counts as its first read: UHD's wait loops read
 //! once when the chip is already done, as `settled` says it is.
 //!
-//! The allowed differences (the driver's module header, changes from UHD):
-//! - in each `init`, UHD's TX attenuation writes 0x073 .. 0x076 := 0 (0 dB)
-//!   are ours with the maximum attenuation (0x67, 0x01, 0x67, 0x01: 359 =
-//!   4 x 89.75 quarter-dB steps);
-//! - the rate bands moved to keep ADI's clock limits: a scenario is compared
-//!   up to its first `rate` command into a moved band (below 1.5625 MS/s,
-//!   in (40, 41) MS/s, in (53.33, 58] MS/s), where UHD's driver runs a clock
-//!   out of ADI's range. The RF PLL lock POLL needs no allowance: a POLL
-//!   counts as its first read.
+//! This is a translation check: it shows the port does what UHD 3.15 does,
+//! not that UHD 3.15 is right. Where it is not, ours differs on purpose,
+//! and only there: `EXCEPTIONS` lists each difference (the accesses, why,
+//! the reference, the law or test that checks ours instead), and is asked
+//! only where the two traces differ; every other access must be equal.
+//! Each exception checks its own lines exactly, except `rf_pll_rounded`,
+//! which accepts N one above UHD's (whether that is the nearest only the
+//! law in the driver can say). Besides, a scenario is compared up to its
+//! first `rate` command into a moved rate band (below 1.5625 MS/s, in (40,
+//! 41) MS/s, in (53.33, 58] MS/s), where UHD's driver runs a clock out of
+//! ADI's range. The RF PLL lock POLL needs no exception: a POLL counts as
+//! its first read.
 //!
 //! Negative controls: a changed, dropped, added or swapped access in the
-//! golden trace fails the comparison; the unmodified UHD trace differs from
-//! ours exactly at the four attenuation writes of each init; the full
+//! golden trace fails the comparison; without any one exception some
+//! scenario fails, and every exception is taken somewhere; the full
 //! scenarios with a moved band do differ, at that `rate` command; another
 //! read rule changes what the Rust driver writes.
 
@@ -194,11 +197,13 @@ struct Ctx {
     ours: [Option<u8>; 1024],
     /// Our last two lines.
     last: Vec<Line>,
+    /// What each register read last, ours.
+    read: [Option<u8>; 1024],
 }
 
 impl Ctx {
     fn new() -> Ctx {
-        Ctx { cmd: String::new(), uhd: [None; 1024], ours: [None; 1024], last: Vec::new() }
+        Ctx { cmd: String::new(), uhd: [None; 1024], ours: [None; 1024], last: Vec::new(), read: [None; 1024] }
     }
 
     fn see(&mut self, uhd: &[Line], ours: &[Line]) {
@@ -213,6 +218,7 @@ impl Ctx {
                         let regs = if theirs { &mut self.ours } else { &mut self.uhd };
                         regs[*r as usize] = Some(*v);
                     }
+                    Line::R(r, v) if theirs => self.read[*r as usize] = Some(*v),
                     _ => {}
                 }
             }
@@ -230,6 +236,10 @@ impl Ctx {
     }
 }
 
+/// An exception's test: given the context and the rest of UHD's trace and
+/// of ours, the lines of each it accounts for.
+type Matcher = fn(&Ctx, &[Line], &[Line]) -> Option<(usize, usize)>;
+
 /// One way ours may differ from UHD 3.15's trace, by design (the driver's
 /// module header, changes from UHD). `matches` is asked only where the two
 /// traces differ, with the rest of each; it accounts for the next `k` lines
@@ -241,7 +251,7 @@ struct Exception {
     accesses: &'static str,
     /// Why, with the reference.
     reason: &'static str,
-    matches: fn(&Ctx, &[Line], &[Line]) -> Option<(usize, usize)>,
+    matches: Matcher,
 }
 
 const EXCEPTIONS: &[Exception] = &[
@@ -283,7 +293,7 @@ const EXCEPTIONS: &[Exception] = &[
         matches: |c, u, o| {
             // the registers with a chain off, each written with both on
             let on = |regs: &[u16]| -> Option<Vec<Line>> {
-                Some(regs.iter().filter(|&&r| c.uhd[r as usize].is_some_and(|v| v & 0xC0 != 0xC0)).map(|&r| c.w(r, 0xC0)).collect::<Option<_>>()?)
+                regs.iter().filter(|&&r| c.uhd[r as usize].is_some_and(|v| v & 0xC0 != 0xC0)).map(|&r| c.w(r, 0xC0)).collect::<Option<_>>()
             };
             // before the TX quadrature calibration's first write
             if u.first() == Some(&Line::W(0x169, 0xC0)) {
@@ -339,6 +349,67 @@ const EXCEPTIONS: &[Exception] = &[
             let k = c.ours[0x005]? >> if tx { 4 } else { 0 } & 0x0F;
             let step = 80e6 / 8_388_593.0 / f64::from(2u32 << k);
             ((base..base + 5).any(|r| c.differs(r)) && ((b - a) - step).abs() < 1e-6).then_some((1, 1))
+        },
+    },
+    Exception {
+        name: "rf_dc_on_port_or_table_change",
+        accesses: "freq rx moving under 100 MHz across 1.3 GHz (gain table), 2.2 GHz (port C -> B) or 4 GHz (port B -> A, \
+                   table): UHD's RF DC calibration block of tune() inserted where UHD has none, before its W 014 21: \
+                   [W 003 rx|c0], W 186 W 187 W 188 (counts by band), W 185 20, W 18b 83, W 189 30, W 016 02, R 016 00, \
+                   W 18b 8d, W 18b ad, [W 003 rx], W 169 cf",
+        reason: "the RF DC offset results are kept per gain table row and separately for port A and ports B/C, and a \
+                 B <-> C switch may require a rerun (UG-570 p. 12); UHD reruns only after a move of 100 MHz, leaving the \
+                 other side's results (theory-ad9361 P9). Test: ad9361 rf_dc_is_recalibrated_when_the_port_or_gain_table_changes.",
+        matches: |c, _, o| {
+            let lo: f64 = c.cmd.strip_prefix("freq rx ")?.parse().ok()?;
+            let counts = if lo < 4e9 { [0x32, 0x24, 0x05] } else { [0x28, 0x34, 0x06] };
+            let guard = c.uhd[0x003].is_some_and(|v| v & 0xC0 != 0xC0);
+            let mut block = Vec::new();
+            if guard {
+                block.push(c.w(0x003, 0xC0)?);
+            }
+            block.extend([
+                Line::W(0x186, counts[0]),
+                Line::W(0x187, counts[1]),
+                Line::W(0x188, counts[2]),
+                Line::W(0x185, 0x20),
+                Line::W(0x18B, 0x83),
+                Line::W(0x189, 0x30),
+                Line::W(0x016, 0x02),
+                Line::R(0x016, 0x00),
+                Line::W(0x18B, 0x8D),
+                Line::W(0x18B, 0xAD),
+            ]);
+            if guard {
+                block.push(c.w(0x003, 0)?);
+            }
+            block.push(Line::W(0x169, 0xCF));
+            o.starts_with(&block).then_some((0, block.len()))
+        },
+    },
+    Exception {
+        name: "adc_setup_after_rx_bandwidth",
+        accesses: "bandwidth rx: before its return, UHD's ADC setup inserted: R 1eb, R 1ec, R 1e6 (as just read), \
+                   W 200 .. W 227; the words that depend only on the ADC clock (0x200 .. 0x206, 0x20e, 0x218 .. 0x227) \
+                   equal UHD's last, the bandwidth's (0x207 .. 0x20d, 0x20f .. 0x217) are the same formula's for the new filter",
+        reason: "about 40 ADC settings depend on the rx filter's bandwidth and calibrated R, C (UG-570 p. 11, Rx ADC \
+                 setup); ADI reruns the setup after every bandwidth change (ad9361.c __ad9361_update_rf_bandwidth), UHD \
+                 only at a rate change, for bandwidth = rate (theory-ad9361 P15). The formula is UHD's (setup_adc, \
+                 compared whole at every init and rate change). Test: ad9361 an_rx_bandwidth_change_sets_the_adc_up_for_the_new_filter.",
+        matches: |c, u, o| {
+            if !c.cmd.starts_with("bandwidth rx ") || !matches!(u.first(), Some(Line::Ret(_))) {
+                return None;
+            }
+            let reads = [0x1EB, 0x1EC, 0x1E6].map(|r| c.read[r as usize].map(|v| Line::R(r, v)));
+            if o.len() < 43 || reads.iter().zip(o).any(|(r, l)| r.as_ref() != Some(l)) {
+                return None;
+            }
+            let bandwidth = |r: u16| (0x207..=0x20D).contains(&r) || (0x20F..=0x217).contains(&r);
+            let ok = (0x200..0x228u16).zip(&o[3..43]).all(|(reg, l)| match *l {
+                Line::W(r, v) => r == reg && (bandwidth(r) || c.uhd[r as usize] == Some(v)),
+                _ => false,
+            });
+            ok.then_some((0, 43))
         },
     },
 ];
