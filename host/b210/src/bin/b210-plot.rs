@@ -313,15 +313,17 @@ fn report_of(r: &quality::Report, origin: quality::Origin) -> Result<()> {
         println!("  balance   not measurable: I and Q correlation {:+.3} (a real-valued signal)", b.rho);
     }
     match &r.tone {
-        Some(t) if !t.dominates() => println!("  tone      none: {}", quality::tone_line(t)),
-        Some(t) => {
-            let mirror = match t.mirror_dbc {
-                Some(m) => format!("mirror {m:.1} dBc"),
-                None => "mirror not measurable (inside the tone's or DC's main lobe)".to_string(),
-            };
-            println!("  tone      {} at {:.2} dBFS: SNR {:.1} dB, SINAD {:.1} dB, SFDR {:.1} dBc, ENOB {:.2}, {mirror}",
-                     mhz(t.freq), t.dbfs, t.snr_db, t.sinad_db, t.sfdr_dbc, t.enob);
-        }
+        Some(t) => match &t.figures {
+            None => println!("  tone      none: {}", quality::tone_line(t)),
+            Some(x) => {
+                let mirror = match x.mirror_dbc {
+                    Some(m) => format!("mirror {m:.1} dBc"),
+                    None => "mirror not measurable (inside the tone's or DC's main lobe)".to_string(),
+                };
+                println!("  tone      {} at {:.2} dBFS: SNR {:.1} dB, SINAD {:.1} dB, SFDR {:.1} dBc, ENOB {:.2}, {mirror}",
+                         mhz(t.freq), t.dbfs, x.snr_db, x.sinad_db, x.sfdr_dbc, x.enob);
+            }
+        },
         None => println!("  tone      none ({} dB above the floor needed)", 30),
     }
     match r.floor {

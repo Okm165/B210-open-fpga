@@ -120,10 +120,18 @@ pub struct Tone {
     pub freq: f64,
     pub dbfs: f64,
     /// fraction of the signal's power (DC excluded) in the tone: near 1 for
-    /// a single tone. The figures below are a converter's for one tone over
-    /// its noise: they mean something only when it dominates
-    /// (`Tone::dominates`); of several carriers they describe none.
+    /// a single tone
     pub share: f64,
+    /// A converter's figures for this tone over its noise: they exist only
+    /// when it dominates (`SINGLE_TONE_SHARE`), the one rule every report,
+    /// finding and summary line follows by printing what is here; of
+    /// several components they would describe none (U11).
+    pub figures: Option<Figures>,
+}
+
+/// SNR, SINAD, SFDR, ENOB and the mirror of a dominant tone.
+#[derive(Clone, Copy, Debug)]
+pub struct Figures {
     pub snr_db: f64,
     pub sinad_db: f64,
     pub sfdr_dbc: f64,
@@ -139,11 +147,10 @@ pub struct Tone {
 pub const SINGLE_TONE_SHARE: f64 = 0.9;
 
 impl Tone {
-    /// The signal is this one tone (`SINGLE_TONE_SHARE`): its converter
-    /// figures describe the receiver. Otherwise it is the strongest of
-    /// several components, and they describe nothing.
+    /// The signal is this one tone (`SINGLE_TONE_SHARE`), so it has
+    /// converter figures; otherwise it is the strongest of several.
     pub fn dominates(&self) -> bool {
-        self.share >= SINGLE_TONE_SHARE
+        self.figures.is_some()
     }
 }
 
@@ -169,8 +176,8 @@ pub struct Component {
 /// The one-line summary of the strongest component: a dominant tone's
 /// figures, else its place, level and share only.
 pub fn tone_line(t: &Tone) -> String {
-    if t.dominates() {
-        format!("tone {:+.4} MHz {:.2} dBFS, SNR {:.1} dB, SFDR {:.1} dBc, ENOB {:.2}", t.freq / 1e6, t.dbfs, t.snr_db, t.sfdr_dbc, t.enob)
+    if let Some(x) = &t.figures {
+        format!("tone {:+.4} MHz {:.2} dBFS, SNR {:.1} dB, SFDR {:.1} dBc, ENOB {:.2}", t.freq / 1e6, t.dbfs, x.snr_db, x.sfdr_dbc, x.enob)
     } else {
         format!("strongest component {:+.4} MHz {:.2} dBFS, {:.0}% of the power: several components, no single-tone \
                  figures (SNR, SFDR, ENOB)", t.freq / 1e6, t.dbfs, 100.0 * t.share)
@@ -481,9 +488,8 @@ fn tone(sp: &Spectrum, k0: usize) -> (Option<Tone>, Vec<Spur>) {
     let noise_band = (noise * n as f64 / m.max(1) as f64).max(1e-30);
     let dbfs = dsp::dbfs(p_tone);
     let sinad = 10.0 * (p_tone / sinad_noise).log10();
-    let t = Tone {
-        freq: f, dbfs,
-        share: p_tone / (total - p_dc_only).max(1e-30),
+    let share = p_tone / (total - p_dc_only).max(1e-30);
+    let figures = (share >= SINGLE_TONE_SHARE).then(|| Figures {
         snr_db: 10.0 * (p_tone / noise_band).log10(),
         sinad_db: sinad,
         sfdr_dbc: 10.0 * (sp.power[k0] / spur_peak).log10(),
@@ -492,7 +498,8 @@ fn tone(sp: &Spectrum, k0: usize) -> (Option<Tone>, Vec<Spur>) {
         // 1.76) / 6.02: it is always below what the noise alone would give.
         enob: (sinad - 1.76 - dbfs) / 6.02,
         mirror_dbc,
-    };
+    });
+    let t = Tone { freq: f, dbfs, share, figures };
     let spurs = spurs_of(sp, Some((k0, f, p_tone)), 0.0);
     (Some(t), spurs)
 }
@@ -631,19 +638,19 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
         out.push(format!("I/Q IMBALANCE: gain {:+.2} dB, phase {:+.2} deg -> image rejection {:.1} dB; anything at +f \
             appears at -f only {:.1} dB down. The AD9361 RX quadrature tracking corrects it.", b.gain_db, b.phase_deg, b.irr_db, b.irr_db));
     }
-    if let Some(t) = r.tone.as_ref().filter(|t| !t.dominates()) {
+    if let Some(t) = r.tone.as_ref().filter(|t| t.figures.is_none()) {
         // the converter figures and every dBc below are relative to one tone
         // over its noise: of several components they describe none
         out.push(format!("SEVERAL COMPONENTS: the strongest one ({:.3} kHz, {:.1} dBFS) holds only {:.0}% of the \
             power, so the signal is not a single tone and has no SNR, SINAD, SFDR or ENOB; read the level, the \
             floor and the spectrum.", t.freq / 1e3, t.dbfs, 100.0 * t.share));
-    } else if let Some(t) = &r.tone {
+    } else if let Some((t, x)) = r.tone.as_ref().and_then(|t| Some((t, t.figures?))) {
         // the quantisation limit of a 12-bit converter for a tone at this level
         let limit = 6.02 * 12.0 + 1.76 + t.dbfs;
         out.push(format!("TONE {:.3} kHz at {:.1} dBFS: SNR {:.1} dB, SINAD {:.1} dB, SFDR {:.1} dBc, ENOB {:.2} bits \
             (an ideal 12-bit converter gives SNR {:.1} dB at this level).",
-            t.freq / 1e3, t.dbfs, t.snr_db, t.sinad_db, t.sfdr_dbc, t.enob, limit));
-        if let Some(m) = t.mirror_dbc.filter(|m| b.circular && *m > -40.0) {
+            t.freq / 1e3, t.dbfs, x.snr_db, x.sinad_db, x.sfdr_dbc, x.enob, limit));
+        if let Some(m) = x.mirror_dbc.filter(|m| b.circular && *m > -40.0) {
             // The mirror of a tone is either its I/Q image or a second signal
             // at that frequency; one capture cannot tell them apart (a crowded
             // band has both). Moving the LO separates them: the image keeps
@@ -705,8 +712,8 @@ mod tests {
         assert!((t.freq - 123456.7).abs() < r.rate / 8192.0 / 10.0, "freq {}", t.freq);
         // rounding noise: 2/12 code^2 -> SNR 10 log10(a^2 * 6) = 73.0 dB
         let want = 10.0 * (a * a * 6.0).log10();
-        assert!((t.snr_db - want).abs() < 1.5, "snr {} want {want}", t.snr_db);
-        assert!((t.enob - 12.0).abs() < 0.3, "enob {}", t.enob);
+        assert!((t.figures.unwrap().snr_db - want).abs() < 1.5, "snr {} want {want}", t.figures.unwrap().snr_db);
+        assert!((t.figures.unwrap().enob - 12.0).abs() < 0.3, "enob {}", t.figures.unwrap().enob);
         assert!(r.balance.irr_db > 60.0 && r.level.clipped_fraction == 0.0);
     }
 
@@ -742,7 +749,7 @@ mod tests {
         // a = 1000 codes, sigma = 10 per component: SNR = a^2 / (2 sigma^2) = 37.0 dB
         let s = signal(1 << 17, -0.2, 1000.0, 1.0, 0.0, (0.0, 0.0), 10.0);
         let t = analyze(&s, 1e6, 4096).unwrap().tone.unwrap();
-        assert!((t.snr_db - 36.99).abs() < 0.5, "snr {}", t.snr_db);
+        assert!((t.figures.unwrap().snr_db - 36.99).abs() < 0.5, "snr {}", t.figures.unwrap().snr_db);
         assert!((t.freq + 200e3).abs() < 30.0, "negative frequency kept: {}", t.freq);
     }
 
@@ -772,7 +779,7 @@ mod tests {
         assert!((r.balance.irr_db - want).abs() < 0.2, "irr {} want {want}", r.balance.irr_db);
         // the spectrum's image bin, measured independently, says the same
         let t = r.tone.as_ref().unwrap();
-        let m = t.mirror_dbc.expect("the tone is far from DC: a measurable mirror");
+        let m = t.figures.unwrap().mirror_dbc.expect("the tone is far from DC: a measurable mirror");
         assert!((m + want).abs() < 0.5, "mirror {m} dBc, want {}", -want);
         assert!(r.spurs.first().is_some_and(|s| s.kind == SpurKind::Mirror));
         assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("I/Q IMBALANCE")));
@@ -903,7 +910,7 @@ mod tests {
         let note = clipping_note(&r.level, Origin::Adc).expect("clipped: a note");
         assert_eq!(note, f[0]);
         assert!(note.contains(&format!("{:.4}%", 100.0 * r.level.clipped_fraction)), "{note}");
-        assert!(r.tone.as_ref().unwrap().sfdr_dbc < 40.0);
+        assert!(r.tone.as_ref().unwrap().figures.unwrap().sfdr_dbc < 40.0);
     }
 
     #[test]
@@ -947,7 +954,7 @@ mod tests {
                 let t = r.tone.as_ref().expect("a tone");
                 assert!((t.freq - f).abs() < r.rate / n as f64, "n {n} off {off}: freq {}", t.freq);
                 assert!((t.dbfs - want_db).abs() < 0.05, "n {n} off {off}: level {}", t.dbfs);
-                assert!((t.snr_db - 68.0).abs() < 2.0, "n {n} off {off}: snr {}", t.snr_db);
+                assert!((t.figures.unwrap().snr_db - 68.0).abs() < 2.0, "n {n} off {off}: snr {}", t.figures.unwrap().snr_db);
             }
         }
     }
@@ -961,16 +968,16 @@ mod tests {
         let s = signal(1 << 16, 9.4 / n as f64, 1500.0, 1.0, 0.0, (300.0, -200.0), 0.0);
         let r = analyze(&s, 1e6, n).unwrap();
         let t = r.tone.as_ref().unwrap();
-        assert!(t.mirror_dbc.is_none(), "mirror {:?} from DC leakage", t.mirror_dbc);
+        assert!(t.figures.unwrap().mirror_dbc.is_none(), "mirror {:?} from DC leakage", t.figures.unwrap().mirror_dbc);
         let f = findings(&r, Origin::Adc);
         assert!(!f.iter().any(|x| x.starts_with("MIRROR")), "{f:#?}");
         assert!(!r.spurs.iter().any(|s| s.kind == SpurKind::Mirror), "{:?}", r.spurs);
         // just outside the reach: 2 x LOBE = 16 bins from DC, the mirror is
         // still over the DC lobe; 17 bins and it is measurable
         let r16 = analyze(&signal(1 << 16, 16.0 / n as f64, 1500.0, 1.0, 0.0, (0.0, 0.0), 0.0), 1e6, n).unwrap();
-        assert!(r16.tone.as_ref().unwrap().mirror_dbc.is_none(), "bins touch at 16");
+        assert!(r16.tone.as_ref().unwrap().figures.unwrap().mirror_dbc.is_none(), "bins touch at 16");
         let r17 = analyze(&signal(1 << 16, 17.2 / n as f64, 1500.0, 1.0, 0.0, (0.0, 0.0), 0.0), 1e6, n).unwrap();
-        assert!(r17.tone.as_ref().unwrap().mirror_dbc.is_some(), "17 bins: disjoint");
+        assert!(r17.tone.as_ref().unwrap().figures.unwrap().mirror_dbc.is_some(), "17 bins: disjoint");
     }
 
     #[test]
@@ -980,13 +987,14 @@ mod tests {
         let n = 4096;
         let s = signal(1 << 16, 4.3 / n as f64, 1500.0, 1.0, 0.0, (300.0, -200.0), 0.0);
         let t = analyze(&s, 1e6, n).unwrap().tone.unwrap();
-        assert!(t.enob < 13.0 && t.enob > 8.0, "enob {}", t.enob);
+        assert!(t.figures.unwrap().enob < 13.0 && t.figures.unwrap().enob > 8.0, "enob {}", t.figures.unwrap().enob);
         assert!(t.share > 0.0 && t.share <= 1.0 + 1e-9, "share {}", t.share);
     }
 
     #[test]
     fn the_one_line_summary_gives_figures_for_a_dominant_tone_only() {
-        let t = |share| Tone { freq: 1e6, dbfs: -6.0, share, snr_db: 60.0, sinad_db: 59.0, sfdr_dbc: 70.0, enob: 9.5, mirror_dbc: None };
+        let x = Figures { snr_db: 60.0, sinad_db: 59.0, sfdr_dbc: 70.0, enob: 9.5, mirror_dbc: None };
+        let t = |share: f64| Tone { freq: 1e6, dbfs: -6.0, share, figures: (share >= SINGLE_TONE_SHARE).then_some(x) };
         assert!(tone_line(&t(0.95)).contains("ENOB 9.50"));
         let l = tone_line(&t(0.25));
         assert!(l.contains("25% of the power") && !l.contains("ENOB 9"), "{l}");
@@ -998,7 +1006,7 @@ mod tests {
         let r = analyze(&s, 30.72e6, 16384).unwrap();
         let t = r.tone.as_ref().unwrap();
         assert!(t.share < 0.9, "share {}", t.share);
-        assert!(t.enob.is_finite() && t.enob < 13.0, "enob {}", t.enob);
+        assert!(t.figures.is_none(), "several components: no converter figures");
         assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("SEVERAL COMPONENTS")));
         // negative control: a clean tone is one component
         let r1 = analyze(&signal(1 << 16, 0.1, 1500.0, 1.0, 0.0, (0.0, 0.0), 1.0), 1e6, 4096).unwrap();
@@ -1068,6 +1076,22 @@ mod tests {
         assert!(matches!(analyze(&noisy, 30.72e6, 4096).unwrap().floor, Floor::Measured { .. }));
         let aperiodic = signal(1 << 16, 0.1234567, a, 1.0, 0.0, (0.0, 0.0), 0.0);
         assert!(matches!(analyze(&aperiodic, 30.72e6, 4096).unwrap().floor, Floor::Measured { .. }));
+    }
+
+    /// U11's reach: b210-plot's report gave "SNR -13.7 dB, SFDR 2.1 dBc,
+    /// ENOB 6.88" for a -57 dBFS interferer in a wideband 2 m capture. A
+    /// tone 37 dB over the floor bin but holding a quarter of the power is
+    /// a TONE with no figures at all, so no report can print any.
+    #[test]
+    fn an_interferer_in_a_wideband_signal_has_no_converter_figures() {
+        let a = 2048.0 * 10f64.powf(-50.0 / 20.0);
+        let sigma = 2048.0 * 10f64.powf(-45.0 / 20.0) / 2f64.sqrt();
+        let s = signal(1 << 18, 0.1, a, 1.0, 0.0, (0.0, 0.0), sigma);
+        let r = analyze(&s, 1e6, 16384).unwrap();
+        let t = r.tone.as_ref().expect("30 dB over the floor bin: a tone");
+        assert!(t.share < 0.5 && t.figures.is_none(), "share {}: {:?}", t.share, t.figures);
+        assert!(!tone_line(t).contains("ENOB "), "{}", tone_line(t));
+        assert!(findings(&r, Origin::Adc).iter().all(|f| !f.starts_with("TONE") && !f.contains("dBc")));
     }
 
     #[test]
