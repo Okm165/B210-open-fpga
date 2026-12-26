@@ -45,10 +45,18 @@ enum Cmd {
     },
     /// The FX3 firmware's state (1 ready for an image, 2 configuring, 4 running)
     State,
-    /// Read a register (hex 0x.. or decimal address)
-    Read { addr: String },
-    /// Write a register
-    Write { addr: String, value: String },
+    /// Read a register (hex 0x.. or decimal; 16-bit address, PROTOCOL.md 6)
+    Read {
+        #[arg(value_parser = number::<u16>)]
+        addr: u16,
+    },
+    /// Write a register (16-bit address, 32-bit value)
+    Write {
+        #[arg(value_parser = number::<u16>)]
+        addr: u16,
+        #[arg(value_parser = number::<u32>)]
+        value: u32,
+    },
     /// Stream the pattern f(t); every sample and timestamp checked
     RxTest(StreamArgs),
     /// One timed tx burst through the FPGA loopback, back on rx at its tick
@@ -111,6 +119,17 @@ mod tests {
         let all: usize = (0..2000u64).map(|p| stream::within(first + p * per as u64, per, 0, u64::MAX).len()).sum();
         assert_eq!(all, 2000 * per);
     }
+
+    #[test]
+    fn a_register_address_is_16_bits_or_refused() {
+        assert_eq!(super::number::<u16>("0x030").unwrap(), 0x030);
+        assert_eq!(super::number::<u16>("65535").unwrap(), 0xFFFF);
+        assert!(super::number::<u16>("0x10030").is_err(), "would land on 0x030");
+        assert!(super::number::<u16>("65536").is_err());
+        assert_eq!(super::number::<u32>("0xFFFFFFFF").unwrap(), u32::MAX);
+        assert!(super::number::<u32>("0x100000000").is_err());
+    }
+
 }
 
 #[derive(Args)]
@@ -168,11 +187,14 @@ fn mbytes(s: Shape, rate: f64) -> f64 {
     rate * s.bytes_per_time() as f64 / 1e6
 }
 
-fn number(s: &str) -> Result<u32> {
-    Ok(match s.strip_prefix("0x") {
-        Some(h) => u32::from_str_radix(h, 16)?,
+/// A hex (0x..) or decimal number that fits T: a register address wider
+/// than 16 bits is refused, not truncated onto another register.
+fn number<T: TryFrom<u64>>(s: &str) -> Result<T> {
+    let n = match s.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16)?,
         None => s.parse()?,
-    })
+    };
+    T::try_from(n).map_err(|_| anyhow::anyhow!("{s} does not fit {} bits", 8 * std::mem::size_of::<T>()))
 }
 
 fn main() -> Result<()> {
@@ -196,8 +218,8 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Load { .. } => unreachable!("handled above"),
         Cmd::State => println!("{}", usb.ctrl.fx3_state()?),
-        Cmd::Read { addr } => println!("{:08x}", usb.ctrl.read(number(&addr)? as u16)?),
-        Cmd::Write { addr, value } => usb.ctrl.write(number(&addr)? as u16, number(&value)?)?,
+        Cmd::Read { addr } => println!("{:08x}", usb.ctrl.read(addr)?),
+        Cmd::Write { addr, value } => usb.ctrl.write(addr, value)?,
         Cmd::RxTest(a) => rx_test(&mut usb, &a)?,
         Cmd::LoopTest(a) => loop_test(&mut usb, &a)?,
         Cmd::Monitor { interval_ms } => monitor(&mut usb, interval_ms)?,
@@ -639,3 +661,4 @@ fn capture(usb: &mut Usb, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     }, paths[0].display());
     Ok(())
 }
+
