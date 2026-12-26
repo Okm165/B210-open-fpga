@@ -48,31 +48,45 @@ pub const DEGREE: u32 = 16;
 /// Share of ones a real PRBS keeps; outside this the stream is degenerate.
 pub const ONES_RANGE: (f64, f64) = (0.40, 0.60);
 
-/// The next bit from the last `DEGREE`, bit 0 the most recent.
-fn predict(history: u32) -> u32 {
-    // history bit 0 is the previous sample: distance d is bit d-1
-    TAPS.iter().fold(0, |p, tap| p ^ (history >> (tap - 1)) & 1)
-}
+/// Bits of each word the data port carries: the 12 data lines.
+const LINES: usize = 12;
 
 /// Accumulates the received bit stream and counts failures of the recurrence.
+///
+/// Sliced: the recurrence is the same for every data line, so the words
+/// `TAPS` back predict all 12 lines of the next word at once (their XOR).
+/// Each packet's words of one position are laid out behind that
+/// position's last `DEGREE`, and the prediction and the per-line counts
+/// are passes over that run, which the compiler vectorises. Usage run 13:
+/// twelve lines one bit at a time kept up with a quarter of 61.44 MS/s
+/// inside the rx loop, and the stream lost the rest.
 #[derive(Clone, Debug, Default)]
 pub struct Checker {
-    /// The last `DEGREE` bits of each word position (I0 Q0 I1 Q1), bit 0
-    /// the most recent; the chip runs one register per word position (I
-    /// and Q of each channel).
-    history: [u32; 4],
-    /// The same of data lines 1 .. 11 ([line][position], line 0 unused),
-    /// their mismatches and ones.
-    upper_history: [[u32; 4]; 12],
-    upper_mismatches: [u64; 12],
-    upper_ones: [u64; 12],
-    /// Bits received per position: a position is checked only once its
-    /// history holds `DEGREE` real bits.
+    /// The last `DEGREE` words of each word position (I0 Q0 I1 Q1), oldest
+    /// first; the chip runs one register per position (I and Q of each
+    /// channel).
+    history: [[u16; DEGREE as usize]; 4],
+    /// Words received per position: a word is checked only once
+    /// `DEGREE` real ones precede it.
     seen: [u64; 4],
-    /// Bits checked so far (each needs `DEGREE` bits before it).
+    /// Words received, all positions: line 0's bits.
     bits: u64,
-    ones: u64,
-    mismatches: u64,
+    ones: [u64; LINES],
+    mismatches: [u64; LINES],
+    /// One position's run: its history, then this packet's words.
+    run: Vec<u16>,
+    /// The run's prediction errors, one word per word checked.
+    wrong: Vec<u16>,
+}
+
+/// Per data line, the number of words in `words` with that bit set (in
+/// 8-bit sums of at most 255 words: one vector lane per word).
+fn count_lines(words: &[u16], into: &mut [u64; LINES]) {
+    for chunk in words.chunks(255) {
+        for (k, n) in into.iter_mut().enumerate() {
+            *n += chunk.iter().map(|w| (w >> k & 1) as u8).sum::<u8>() as u64;
+        }
+    }
 }
 
 impl Checker {
@@ -82,31 +96,37 @@ impl Checker {
     /// so the checker keeps one per word position.
     pub fn feed(&mut self, words: &[i16], channels: usize) {
         let nv = 2 * channels;              // words per sample time
-        for frame in words.chunks(nv) {
-            for (pos, word) in frame.iter().enumerate() {
-                self.bit(pos, (word & 1) as u32);
-                for line in 1..12 {
-                    let b = (*word as u16 >> line & 1) as u32;
-                    self.upper_ones[line] += b as u64;
-                    let h = &mut self.upper_history[line][pos];
-                    if self.seen[pos] > DEGREE as u64 && predict(*h) != b {
-                        self.upper_mismatches[line] += 1;
-                    }
-                    *h = (*h << 1 | b) & ((1 << DEGREE) - 1);
-                }
-            }
+        for pos in 0..nv.min(words.len()) {
+            self.position(pos, words[pos..].iter().step_by(nv).map(|w| *w as u16 & 0x0FFF));
         }
     }
 
-    /// One bit of the sequence at word position `pos`.
-    fn bit(&mut self, pos: usize, b: u32) {
-        self.ones += b as u64;
-        self.seen[pos] += 1;
-        if self.seen[pos] > DEGREE as u64 && predict(self.history[pos]) != b {
-            self.mismatches += 1;
+    /// The next words of position `pos`: line k's next bit is bit k.
+    fn position(&mut self, pos: usize, words: impl Iterator<Item = u16>) {
+        const D: usize = DEGREE as usize;
+        let mut run = std::mem::take(&mut self.run);
+        run.clear();
+        run.extend_from_slice(&self.history[pos]);
+        run.extend(words);
+        let n = run.len() - D;
+        // the first DEGREE words a position ever receives are not checked
+        let skip = (D as u64).saturating_sub(self.seen[pos]).min(n as u64) as usize;
+        let mut wrong = std::mem::take(&mut self.wrong);
+        wrong.clear();
+        // each word checked against the XOR of the words TAPS back: one
+        // pass per tap over the run
+        wrong.extend_from_slice(&run[D + skip..]);
+        for tap in TAPS {
+            for (w, back) in wrong.iter_mut().zip(&run[D + skip - tap as usize..]) {
+                *w ^= back;
+            }
         }
-        self.bits += 1;
-        self.history[pos] = (self.history[pos] << 1 | b) & ((1 << DEGREE) - 1);
+        count_lines(&wrong, &mut self.mismatches);
+        count_lines(&run[D..], &mut self.ones);
+        self.history[pos].copy_from_slice(&run[run.len() - D..]);
+        self.seen[pos] += n as u64;
+        self.bits += n as u64;
+        (self.run, self.wrong) = (run, wrong);
     }
 
     pub fn bits(&self) -> u64 {
@@ -114,19 +134,21 @@ impl Checker {
     }
 
     pub fn mismatches(&self) -> u64 {
-        self.mismatches
+        self.mismatches[0]
     }
 
     /// Share of ones, 0 ..= 1.
     pub fn ones(&self) -> f64 {
-        self.ones as f64 / self.bits.max(1) as f64
+        self.ones[0] as f64 / self.bits.max(1) as f64
     }
 
     /// Data lines 1 .. 11 (bits 1 .. 11 of each word), each run through
     /// the same recurrence: (mismatches, share of ones) per line, index 0
     /// unused. Reported, not judged (the module header).
     pub fn upper_lines(&self) -> [(u64, f64); 12] {
-        std::array::from_fn(|k| (self.upper_mismatches[k], self.upper_ones[k] as f64 / self.bits.max(1) as f64))
+        std::array::from_fn(|k| if k == 0 { (0, 0.0) } else {
+            (self.mismatches[k], self.ones[k] as f64 / self.bits.max(1) as f64)
+        })
     }
 
     /// `upper_lines` as one line of text.
@@ -139,7 +161,7 @@ impl Checker {
 
     /// No mismatch and not a degenerate stream.
     pub fn ok(&self) -> bool {
-        self.mismatches == 0
+        self.mismatches() == 0
             && self.bits > DEGREE as u64
             && (ONES_RANGE.0..=ONES_RANGE.1).contains(&self.ones())
     }
@@ -167,10 +189,96 @@ mod tests {
 
     fn feed(bits: &[i16]) -> Checker {
         let mut c = Checker::default();
-        for &b in bits {
-            c.bit(0, b as u32);
-        }
+        c.position(0, bits.iter().map(|b| *b as u16 & 1));
         c
+    }
+
+    /// The next bit from the last `DEGREE`, bit 0 the most recent.
+    fn predict(history: u32) -> u32 {
+        // history bit 0 is the previous sample: distance d is bit d-1
+        TAPS.iter().fold(0, |p, tap| p ^ (history >> (tap - 1)) & 1)
+    }
+
+    /// The checker as it was, one line at a time (660e398): the reference
+    /// the bit-sliced one must equal, count for count.
+    #[derive(Default)]
+    struct Reference {
+        history: [[u32; 4]; 12],
+        seen: [u64; 4],
+        bits: u64,
+        ones: [u64; 12],
+        mismatches: [u64; 12],
+    }
+
+    impl Reference {
+        fn feed(&mut self, words: &[i16], channels: usize) {
+            for frame in words.chunks(2 * channels) {
+                for (pos, word) in frame.iter().enumerate() {
+                    self.seen[pos] += 1;
+                    self.bits += 1;
+                    for line in 0..12 {
+                        let b = (*word as u16 >> line & 1) as u32;
+                        self.ones[line] += b as u64;
+                        let h = &mut self.history[line][pos];
+                        if self.seen[pos] > DEGREE as u64 && predict(*h) != b {
+                            self.mismatches[line] += 1;
+                        }
+                        *h = (*h << 1 | b) & ((1 << DEGREE) - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bit-sliced checker counts what the one-line-at-a-time one did,
+    /// line for line: on the sequence on every line, with errors, and on
+    /// noise, fed in packets of uneven length, one and two channels.
+    #[test]
+    fn the_sliced_checker_counts_what_the_reference_counts() {
+        let s = sequence(70_000);
+        let mut words: Vec<i16> = (0..s.len() - 12).map(|n| (0..12).fold(0i16, |w, k| w | s[n + k] << k)).collect();
+        for k in (500..words.len()).step_by(977) { words[k] ^= 1 << (k % 12); }
+        let mut x: u32 = 1;
+        let noise: Vec<i16> = (0..50_000).map(|_| { x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); ((x >> 16) & 0xFFF) as i16 - 2048 }).collect();
+        for data in [&words, &noise] {
+            for channels in [1, 2] {
+                let (mut c, mut r) = (Checker::default(), Reference::default());
+                for chunk in data.chunks(4 * 331) {
+                    c.feed(chunk, channels);
+                    r.feed(chunk, channels);
+                }
+                assert_eq!((c.bits(), c.mismatches(), c.ones[0]), (r.bits, r.mismatches[0], r.ones[0]));
+                for k in 1..12 {
+                    assert_eq!(c.upper_lines()[k], (r.mismatches[k], r.ones[k] as f64 / r.bits as f64), "line {k}");
+                }
+            }
+        }
+    }
+
+    /// Usage run 13: test-prbs lost 76% of 61.44 MS/s, steadily: the check
+    /// runs in the rx loop, and twelve lines one bit at a time managed 91 M
+    /// words/s here (under nice, load 100 on 64 threads), less than the
+    /// 122.88 M of 61.44 MS/s. It must keep up with the fastest one-channel
+    /// stream 1.5 times over on one core, a margin for the loop's other
+    /// work (a capture without the check keeps up). Release only
+    /// (`--release -- --ignored`); a debug build measures the compiler.
+    #[test]
+    #[ignore]
+    fn the_check_keeps_up_with_61_44_msps() {
+        let s = sequence(1 << 16);
+        let words: Vec<i16> = (0..s.len() - 12).map(|n| (0..12).fold(0i16, |w, k| w | s[n + k] << k)).collect();
+        let packet: Vec<i16> = words.iter().cycle().take(2 * 2040 * 64).copied().collect();
+        let mut c = Checker::default();
+        let t = std::time::Instant::now();
+        let mut n = 0u64;
+        while t.elapsed().as_secs_f64() < 1.0 {
+            c.feed(&packet, 1);
+            n += packet.len() as u64;
+        }
+        let rate = n as f64 / t.elapsed().as_secs_f64();
+        println!("{:.0} M words/s", rate / 1e6);
+        std::hint::black_box(&c);
+        assert!(rate > 1.5 * 2.0 * 61.44e6, "{:.0} M words/s < 1.5 x 122.88 M (I and Q of 61.44 MS/s)", rate / 1e6);
     }
 
     #[test]
