@@ -200,6 +200,20 @@ mod tests {
         }
     }
 
+    /// U28: --out /nonexistent/dir/x.raw printed the run header, then
+    /// "No such file or directory" without the path. The files are tried
+    /// before the board, and the error names the path.
+    #[test]
+    fn the_output_is_checked_before_the_board_and_named() {
+        let e = writable(std::path::Path::new("/nonexistent/dir/x.raw")).unwrap_err().to_string();
+        assert!(e.contains("/nonexistent/dir/x_ch0.raw"), "{e}");
+        let dir = std::env::temp_dir().join(format!("b210-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        writable(&dir.join("x.raw")).unwrap();
+        assert!(!dir.join("x_ch0.raw").exists(), "the probe leaves nothing behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// U36: every option says what it is.
     #[test]
     fn every_option_has_a_help_line() {
@@ -310,6 +324,27 @@ fn number<T: TryFrom<u64>>(s: &str) -> Result<T> {
     T::try_from(n).map_err(|_| anyhow::anyhow!("{s} does not fit {} bits", 8 * std::mem::size_of::<T>()))
 }
 
+/// The files a capture to `out` writes (each channel's and its sidecar;
+/// two channels, the most a stream has) can be written: each is opened for
+/// writing as it is (an existing one) or created and removed again, so a
+/// bad path is named before the board is touched and nothing is left.
+fn writable(out: &std::path::Path) -> Result<()> {
+    use b210::capture;
+    for ch in 0..2 {
+        let data = capture::channel_path(out, ch);
+        for path in [data.clone(), capture::meta_path(&data)] {
+            let tried = if path.exists() {
+                std::fs::OpenOptions::new().append(true).open(&path).map(drop)
+            } else {
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+                    .and_then(|f| { drop(f); std::fs::remove_file(&path) })
+            };
+            tried.with_context(|| format!("--out {}: cannot write {}", out.display(), path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// `b210 state`'s line, by what is on the bus: the FX3's ROM bootloader
 /// (after a power-up, before `b210 load`) is a state, not an error; with the
 /// firmware running, `fx3` reads its state (the number first, as before).
@@ -360,6 +395,11 @@ fn main() -> Result<()> {
         Cmd::RxTest(a) | Cmd::LoopTest(a) | Cmd::Capture { stream: a, .. } => a.depth_ms,
         _ => DEPTH_MS_DEFAULT,
     };
+    // the files a capture writes, before the board: a path that cannot be
+    // written must not cost a run
+    if let Cmd::Capture { capture: c, .. } = &cli.cmd {
+        writable(&c.out)?;
+    }
     // raw register access works on any image; everything else needs one of
     // this host's protocol
     let mut board = if matches!(cli.cmd, Cmd::Read { .. } | Cmd::Write { .. }) {
