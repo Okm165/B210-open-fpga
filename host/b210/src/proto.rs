@@ -353,6 +353,9 @@ pub enum Error {
     /// Values that do not fit one data buffer.
     #[error("a packet of {bytes} bytes, expected at most {DATA_BUFFER} (one data buffer)")]
     TooLong { bytes: usize },
+    /// A value that is no 12-bit code: the first, and its index.
+    #[error("value {value} at index {index} is no 12-bit code, expected {} ..= {}", CODES.start(), CODES.end())]
+    NotACode { index: usize, value: i16 },
 }
 
 impl Header {
@@ -483,6 +486,10 @@ pub fn lost(previous_time: u64, previous_times: usize, time: u64) -> i64 {
 
 // -- samples ------------------------------------------------------------------
 
+/// The AD9361's sample codes, 12-bit two's complement: what both formats
+/// carry (sc16 in its top 12 bits) and all `tx_packet` takes.
+pub const CODES: std::ops::RangeInclusive<i16> = -2048..=2047;
+
 /// The 12-bit two's-complement code in the low 12 bits of `x`, sign-extended.
 pub fn sext12(x: u16) -> i16 {
     ((x << 4) as i16) >> 4
@@ -490,7 +497,8 @@ pub fn sext12(x: u16) -> i16 {
 
 /// sc12: value v occupies bits [12 v, 12 v + 12) of the little-endian
 /// byte stream, low bit first; two values make three bytes. Whole pairs
-/// while both sides last (`tx_packet` sizes them).
+/// while both sides last (`tx_packet` sizes them); every value in `CODES`
+/// (`tx_packet` checks: the mask would turn any other into another code).
 fn pack_sc12(values: &[i16], out: &mut [u8]) {
     for (pair, b) in values.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<3>().0) {
         let (a, c) = (pair[0] as u16 & 0xFFF, pair[1] as u16 & 0xFFF);
@@ -509,7 +517,8 @@ fn unpack_sc12(bytes: &[u8], out: &mut [i16]) {
     }
 }
 
-/// sc16: each value the 16-bit word c << 4 (full scale 32768).
+/// sc16: each value the 16-bit word c << 4 (full scale 32768); every value
+/// in `CODES` (`tx_packet` checks: the shift would wrap any other).
 fn pack_sc16(values: &[i16], out: &mut [u8]) {
     for (v, b) in values.iter().zip(out.as_chunks_mut::<2>().0) {
         b.copy_from_slice(&(v << 4).to_le_bytes());
@@ -548,7 +557,8 @@ pub fn unpack(format: Format, bytes: &[u8], out: &mut Vec<i16>) -> Result<(), Er
 /// here: kind Tx) and the values of whole sample times (I0 Q0, or I0 Q0 I1
 /// Q1 per time), packed in `h.format`, zero-padded to the transfer size,
 /// which is returned. A header without a format or a channel, values that
-/// are not whole sample times or do not fit one buffer are errors.
+/// are not whole sample times, are no 12-bit codes (`CODES`) or do not fit
+/// one buffer are errors.
 pub fn tx_packet(mut h: Header, values: &[i16], out: &mut [u8; DATA_BUFFER]) -> Result<usize, Error> {
     let format = h.format.ok_or(Error::NoFormat)?;
     let per_time = 2 * h.channels.count();
@@ -557,6 +567,9 @@ pub fn tx_packet(mut h: Header, values: &[i16], out: &mut [u8; DATA_BUFFER]) -> 
     }
     if !values.len().is_multiple_of(per_time) {
         return Err(Error::PartialTime { values: values.len(), per_time });
+    }
+    if let Some(index) = values.iter().position(|v| !CODES.contains(v)) {
+        return Err(Error::NotACode { index, value: values[index] });
     }
     let length = HEADER + values.len() / 2 * format.bytes_per_time(1);
     h.length = Length::new(length).ok_or(Error::TooLong { bytes: length })?;
@@ -1276,6 +1289,38 @@ mod tests {
         assert_eq!(lost(1000, 2728, 3728 + 2728 * 3), 8184);
     }
 
+    /// D4: every i16 a caller can pass, both formats: a 12-bit code
+    /// (-2048 ..= 2047) packs and comes back as itself, anything else is
+    /// an error, never a different code on the wire (3000 went out as
+    /// -1096). The value sits in either half of an sc12 pair.
+    #[test]
+    fn every_i16_is_packed_exactly_or_refused() {
+        let mut out = [0; DATA_BUFFER];
+        let mut back = Vec::new();
+        let mut bad = Vec::new();
+        for format in [Format::Sc12, Format::Sc16] {
+            let h = Header { length: Length::MIN, kind: Kind::Tx, format: Some(format), channels: Channels::CH0,
+                             sequence: 0, flags: Flags::empty(), time: 0 };
+            for v in i16::MIN..=i16::MAX {
+                let code = (-2048..=2047).contains(&v);
+                for values in [[v, -1], [1, v]] {
+                    match tx_packet(h, &values, &mut out) {
+                        Ok(_) if code => {
+                            let d = Header::decode(&out).unwrap();
+                            unpack(format, &out[HEADER..d.length.get()], &mut back).unwrap();
+                            if back != values {
+                                bad.push(format!("{format} {values:?} came back {back:?}"));
+                            }
+                        }
+                        Err(_) if !code => {}
+                        r => bad.push(format!("{format} {values:?}: {r:?}")),
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of {} cases, the first: {:?}", bad.len(), 4 * 65536, &bad[..bad.len().min(4)]);
+    }
+
     /// Caller input that cannot make a packet or values is an error that
     /// says what was wrong, never a panic.
     #[test]
@@ -1286,6 +1331,9 @@ mod tests {
         assert_eq!(tx_packet(Header { format: None, ..h }, &[0; 4], &mut out), Err(Error::NoFormat));
         assert_eq!(tx_packet(Header { channels: Channels::NONE, ..h }, &[0; 4], &mut out), Err(Error::NoChannels));
         assert_eq!(tx_packet(h, &[0; 6], &mut out), Err(Error::PartialTime { values: 6, per_time: 4 }));
+        let e = tx_packet(h, &[0, 0, 3000, 0], &mut out).unwrap_err();
+        assert_eq!(e, Error::NotACode { index: 2, value: 3000 });
+        assert_eq!(e.to_string(), "value 3000 at index 2 is no 12-bit code, expected -2048 ..= 2047");
         let e = tx_packet(h, &[0; 4 * 2729], &mut out).unwrap_err();
         assert_eq!(e, Error::TooLong { bytes: HEADER + 2729 * 6 });
         assert!(e.to_string().contains("expected at most 16384"), "{e}");
