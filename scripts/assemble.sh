@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # assemble.sh - FASM -> frames -> .bit -> FX3-loadable .bin (one place for it).
 #
 #   scripts/assemble.sh <in.fasm> <out.bin>      (paths relative to the repo)

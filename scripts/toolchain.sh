@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # toolchain.sh - build every tool of this flow from pinned sources.
 #
 #   scripts/toolchain.sh        everything: the container image, the

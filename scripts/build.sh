@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # build.sh - the v2 FPGA (fpga/rtl, fpga/b210.xdc) -> FX3-loadable .bin.
 #
 #   scripts/build.sh                       build/fpga/usrp_v2.bin + usrp_v2.txt
