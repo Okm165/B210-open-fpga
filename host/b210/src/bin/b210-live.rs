@@ -259,6 +259,8 @@ struct Shared {
     /// each stream's `Check::loss_timing` that lost anything (one stream
     /// per configuration applied)
     loss_timing: Mutex<Vec<String>>,
+    /// a refused realtime priority (every stream gets the same answer)
+    not_realtime: Mutex<Option<String>>,
 }
 
 fn main() -> Result<()> {
@@ -345,6 +347,9 @@ fn main() -> Result<()> {
     for t in shared.loss_timing.lock().expect("the loss timing").iter() {
         println!("  {t}");
     }
+    if let Some(w) = shared.not_realtime.lock().expect("the refusal").as_ref() {
+        eprintln!("b210: warning: {w}");
+    }
     if (view.center, view.span) != began {
         println!("this view again: --center-hz {} --span-hz {}", view.center, view.span);
     }
@@ -399,9 +404,6 @@ struct Done {
 /// configuration.
 fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: SyncSender<Block>, spare: Receiver<Vec<i16>>) -> Result<Done> {
     let mut radio = board.bring_up().map_err(|(e, _)| e)?;
-    if let Err(e) = usb::set_realtime_priority() {
-        eprintln!("b210: warning: {e}");
-    }
     // Ctrl-C without a terminal (on one it is the key `q`'s byte): the same
     // end as the time running out
     let interrupted = stream::sigint();
@@ -460,6 +462,9 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
             Ok(shared.retune.load(Relaxed) || stop() || budget.up(c.sample_times, cfg.rate_hz))
         });
         seconds += run?;
+        if let Some(w) = check.not_realtime.take() {
+            *shared.not_realtime.lock().expect("the refusal") = Some(w);
+        }
         if let Some(t) = check.loss_timing(cfg.rate_hz) {
             shared.loss_timing.lock().expect("the loss timing").push(t);
         }

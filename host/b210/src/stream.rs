@@ -231,6 +231,10 @@ pub struct Check {
     pub gaps: Vec<(u64, u64)>,
     /// Gaps after the first `GAPS_TIMED`: counted, not timed.
     pub gaps_untimed: u64,
+    /// Why the rx loop ran as a normal thread: the kernel's refusal of
+    /// realtime priority and what raises it (`RxStream::run` asks for it),
+    /// for the caller to say. None: realtime, or not run.
+    pub not_realtime: Option<String>,
     /// The time and sequence the next packet must carry.
     pub next: Option<(u64, u16)>,
     /// The first [`REPORTED`] mismatching values.
@@ -282,6 +286,7 @@ impl Default for Check {
             first: None,
             gaps: Vec::new(),
             gaps_untimed: 0,
+            not_realtime: None,
             next: None,
             mismatches: Vec::new(),
             started: false,
@@ -661,6 +666,8 @@ impl<'a, T: Transport> RxStream<'a, T> {
         let s = self.shape;
         check.since = self.since;
         let mut values = Vec::new();
+        let realtime = crate::usb::Realtime::enter();
+        check.not_realtime = realtime.refused.clone();
         while !self.ended {
             if !self.stopped && self.stop_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
                 self.stop()?;
@@ -869,6 +876,9 @@ pub(crate) fn send(
     lead: Duration,
 ) -> Result<u64> {
     let wait = lead + TX_STALL;
+    // a refusal here is the rx loop's answer too (one process, one
+    // limit): said from its Check
+    let _realtime = crate::usb::Realtime::enter();
     let mut burst = TxBurst { tx, last: None, done: false };
     let mut scratch = [0u8; proto::DATA_BUFFER];
     let mut sent = 0;

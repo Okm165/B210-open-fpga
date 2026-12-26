@@ -98,6 +98,7 @@ fn main() -> Result<()> {
     println!("{} sample times in {streamed:.2} s; lost {}, bad values {}, bad headers {}, bad transfers {}, overflow flags {}",
              check.sample_times, check.lost, check.bad_values, check.bad_headers, check.bad_transfers, check.overflow_flags);
     if let Some(t) = check.loss_timing(rate) { println!("{t}"); }
+    if let Some(w) = &check.not_realtime { eprintln!("warning: {w}"); }
     if !check.clean() {
         bail!("the stream was not clean");
     }

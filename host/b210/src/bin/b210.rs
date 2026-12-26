@@ -434,11 +434,7 @@ fn main() -> Result<()> {
         eprintln!("b210: warning: {w}");
     }
     if matches!(cli.cmd, Cmd::RxTest(_) | Cmd::LoopTest(_) | Cmd::Capture { .. }) {
-        // this thread runs the rx loop; the tx threads get the same answer,
-        // said here once
-        if let Err(e) = usb::set_realtime_priority() {
-            eprintln!("b210: warning: {e}");
-        }
+        // (realtime priority: the stream layer's, around each loop)
         // Ctrl-C ends the stream as its time does: STOP, the files closed
         stream::sigint();
     }
@@ -567,7 +563,15 @@ fn report_interrupted() {
     }
 }
 
+/// A refused realtime priority, said on stderr beside a summary.
+fn report_not_realtime(c: &Check) {
+    if let Some(w) = &c.not_realtime {
+        eprintln!("b210: warning: {w}");
+    }
+}
+
 fn report_rx(c: &Check, seconds: f64, rate: f64) {
+    report_not_realtime(c);
     report_mismatches(c);
     println!("rx: {} packets, {} sample times in {seconds:.2} s = {:.3} MS/s", c.packets, c.sample_times,
              c.sample_times as f64 / seconds / 1e6);
@@ -630,7 +634,6 @@ fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let before = run.before();
     let (rx_result, tx_result) = std::thread::scope(|scope| {
         let sender = scope.spawn(move || {
-            let _ = usb::set_realtime_priority(); // said by the rx thread
             // Ctrl-C ends the burst too: the packets stop, the burst is closed
             let packets = stream::burst(s, at, n, burst_value).take_while(|_| !stream::sigint().load(Relaxed));
             tx.send(packets, Duration::from_secs_f64(LEAD))
@@ -857,7 +860,6 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
             Ok(kept)
         });
         let sender = (src == rx_source::LOOPBACK).then(|| scope.spawn(move || {
-            let _ = usb::set_realtime_priority(); // said by the rx thread
             // Ctrl-C ends the burst too: the packets stop, the burst is closed
             let packets = stream::burst(s, from, n, |i, v| tone.value(i, v)).take_while(|_| !stream::sigint().load(Relaxed));
             tx.send(packets, Duration::from_secs_f64(LEAD))
@@ -905,6 +907,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     println!("kept {kept} sample times per channel; rx lost {}, bad values {}, bad headers {}, bad transfers {}",
              check.lost, check.bad_values, check.bad_headers, check.bad_transfers);
     if let Some(t) = check.loss_timing(rate) { println!("rx {t}"); }
+    report_not_realtime(&check);
     if check.lost > 0 {
         // The protocol makes the two origins distinguishable, and they are
         // opposite diagnoses: OVERFLOW is the FPGA saying it dropped sample

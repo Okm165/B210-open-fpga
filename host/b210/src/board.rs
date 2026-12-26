@@ -723,6 +723,30 @@ mod tests {
         assert!(matches!(regs::settled_rate(&mut b.rx(), 30.72e6), Err(usb::Error::NoSampleClock)));
     }
 
+    /// U59: realtime priority was each tool's own request (four call
+    /// sites), so the minimal client (examples/stream.rs) streamed without
+    /// it. The stream layer asks for it around every rx loop and tx burst,
+    /// on the thread that runs it.
+    #[test]
+    fn the_stream_layer_asks_for_realtime_priority() {
+        let requests = || crate::usb::REALTIME_REQUESTS.with(|c| c.get());
+        let (mut b, _h) = board(Faults::default());
+        let before = requests();
+        let mut check = Check::default();
+        let mut n = 0;
+        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        assert_eq!(requests(), before + 1, "the rx loop");
+        // a refusal (this host's answer to an unprivileged test) is the
+        // caller's to say: the library prints nothing
+        if let Some(w) = &check.not_realtime {
+            assert!(w.starts_with("streaming threads stay normal threads"), "{w}");
+        }
+        let (mut rx, mut tx) = b.split();
+        let at = regs::now(&mut rx).unwrap() + 20_000;
+        tx.send(burst(TWO, at, 100, |_, _| 0), Duration::ZERO).unwrap();
+        assert_eq!(requests(), before + 2, "the tx burst");
+    }
+
     /// U59: examples/stream.rs lost sample times in 2 of 14 runs, and no
     /// summary said when: at start-up or mid-stream. Every loss is kept
     /// with its time, and the summary says the first and the last, in

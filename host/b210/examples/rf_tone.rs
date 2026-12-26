@@ -28,7 +28,7 @@ use b210::proto::{Channels, Format};
 use b210::quality;
 use b210::regs::{self, rx_source};
 use b210::stream::{self, Check, Shape};
-use b210::usb::{self, DEPTH_MS_DEFAULT};
+use b210::usb::DEPTH_MS_DEFAULT;
 use std::time::{Duration, Instant};
 
 /// The complex amplitude of a tone at `f` in interleaved I/Q samples, in
@@ -142,10 +142,6 @@ fn main() -> Result<()> {
         let begin = Instant::now();
         let (rx_result, tx_result) = std::thread::scope(|scope| {
             let sender = scope.spawn(move || {
-                // said once, for the first gain: every thread gets the same answer
-                if let (Err(e), 0) = (usb::set_realtime_priority(), k) {
-                    eprintln!("b210: warning: {e}");
-                }
                 tx.send(stream::burst(s, at, n, |i, k| tone.value(i, k)), Duration::from_secs_f64(LEAD))
             });
             // the burst is scheduled LEAD ahead: wait until it is flowing, so
@@ -184,6 +180,10 @@ fn main() -> Result<()> {
         let peak = r.strongest;
         println!("{:>6.0}  {:>10.2}  {:>9.2}  {:>7.4}%   {:>9.2}  {:>+9.3}  {:>7.1}",
                  g, tone, l.rms_dbfs, 100.0 * l.clipped_fraction, peak.dbfs, peak.freq / 1e6, peak.over_floor_db.unwrap_or(f64::NAN));
+        // said once, for the first gain: every stream gets the same answer
+        if let (Some(w), true) = (&check.not_realtime, tone_db.is_empty()) {
+            eprintln!("b210: warning: {w}");
+        }
         if !check.clean() {
             println!("  the rx stream was not clean: lost {}, bad values {}, bad headers {}, bad transfers {}",
                      check.lost, check.bad_values, check.bad_headers, check.bad_transfers);

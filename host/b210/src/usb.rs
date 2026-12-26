@@ -807,6 +807,60 @@ pub fn drain(ep: &mut impl Pipe) {
     }
 }
 
+/// Realtime priority for one streaming loop on the calling thread, held
+/// while it lives: the stream layer takes it around every rx loop and tx
+/// burst (`stream`), so every client, the minimal one included, gets what
+/// the tools get. The thread's own policy comes back on drop, so the
+/// analysis after a stream does not run at realtime priority. A refusal
+/// is kept for the caller to say (`stream::Check::not_realtime`): the
+/// library prints nothing.
+pub(crate) struct Realtime {
+    #[cfg(target_os = "linux")]
+    restore: Option<(i32, libc::sched_param)>,
+    /// The kernel's refusal and what raises it; None: realtime.
+    pub(crate) refused: Option<String>,
+}
+
+impl Realtime {
+    pub(crate) fn enter() -> Realtime {
+        #[cfg(test)]
+        REALTIME_REQUESTS.with(|c| c.set(c.get() + 1));
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: pid 0 is this thread; sched_getparam writes one
+            // sched_param through the pointer, read only on success.
+            let before = unsafe {
+                let policy = libc::sched_getscheduler(0);
+                let mut param = std::mem::MaybeUninit::<libc::sched_param>::uninit();
+                (policy >= 0 && libc::sched_getparam(0, param.as_mut_ptr()) == 0).then(|| (policy, param.assume_init()))
+            };
+            match set_realtime_priority() {
+                Ok(()) => Realtime { restore: before, refused: None },
+                Err(e) => Realtime { restore: None, refused: Some(e.to_string()) },
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Realtime { refused: None }
+    }
+}
+
+impl Drop for Realtime {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some((policy, param)) = self.restore.take() {
+            // SAFETY: as in `realtime`; the policy and param were this
+            // thread's own. A failure leaves it realtime: harmless.
+            unsafe { libc::sched_setscheduler(0, policy, &param) };
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Realtime requests made on this thread (tests).
+    pub(crate) static REALTIME_REQUESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// SCHED_FIFO at `RT_PRIORITY` for the calling thread, or why not.
 #[cfg(target_os = "linux")]
 fn realtime() -> std::io::Result<()> {
@@ -850,7 +904,7 @@ impl std::fmt::Display for NotRealtime {
 /// a completion to scheduling delay. The refusal is returned for the
 /// caller to say (once: every thread of a process gets the same answer).
 #[cfg(target_os = "linux")]
-pub fn set_realtime_priority() -> std::result::Result<(), NotRealtime> {
+fn set_realtime_priority() -> std::result::Result<(), NotRealtime> {
     let Err(err) = realtime() else { return Ok(()) };
     let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
     // SAFETY: getrlimit writes one `rlimit` through the pointer on
@@ -862,7 +916,7 @@ pub fn set_realtime_priority() -> std::result::Result<(), NotRealtime> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn set_realtime_priority() -> std::result::Result<(), NotRealtime> {
+fn set_realtime_priority() -> std::result::Result<(), NotRealtime> {
     Ok(())
 }
 
