@@ -80,6 +80,10 @@ pub struct Level {
     pub clipped_fraction: f64,
     /// Consecutive sample times with a value at a code limit (0: none).
     pub longest_clip: usize,
+    /// Every I and Q value exactly 0: no level at all (the dBFS fields then
+    /// hold `dsp::dbfs`'s floor for 0, not a measurement). An ADC's output
+    /// always moves by its own noise, so nothing drives the receive port.
+    pub all_zero: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -231,7 +235,10 @@ fn finish(m: &Moments, pairs: impl Iterator<Item = (i16, i16)>) -> Level {
         peak = peak.max(x);
     }
     pow /= n;
+    // the DC-removed peak 0 and the mean 0: every value is the mean, 0
+    let all_zero = peak == 0.0 && dc_i == 0.0 && dc_q == 0.0;
     Level {
+        all_zero,
         dc_i, dc_q,
         dc_dbfs: dsp::dbfs(dc_i * dc_i + dc_q * dc_q),
         rms_dbfs: dsp::dbfs(pow),
@@ -477,11 +484,20 @@ pub fn clipping_note(l: &Level, origin: Origin) -> Option<String> {
     }
 }
 
+/// The finding of a capture whose values are all 0, its only one.
+pub const ALL_ZERO: &str = "ALL ZERO: every I/Q value is exactly 0, which no ADC gives (its own noise moves the \
+    low bits): nothing drives the receive data port - the AD9361's loopback (b210-radio test ... loopback) with \
+    nothing transmitted, or a source that is off. There is no level, no spectrum and no gain to change.";
+
 /// What the numbers say, most serious first, each with its cause and fix;
 /// gain advice only for an ADC's values (`origin`).
 pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
     let mut out = Vec::new();
     let l = &r.level;
+    if l.all_zero {
+        // no signal to measure: every number below would describe nothing
+        return vec![ALL_ZERO.to_string()];
+    }
     if let Some(note) = clipping_note(l, origin) {
         out.push(note);
     } else if origin == Origin::Adc && l.peak_dbfs < -40.0 {
@@ -683,7 +699,7 @@ mod tests {
     #[test]
     fn clipping_is_refused_only_above_one_value_in_a_million() {
         let level = |clipped_fraction| Level { dc_i: 0.0, dc_q: 0.0, dc_dbfs: -200.0, rms_dbfs: -20.0,
-                                      peak_dbfs: 0.0, crest_db: 3.0, clipped_fraction, longest_clip: 1 };
+                                      peak_dbfs: 0.0, crest_db: 3.0, clipped_fraction, longest_clip: 1, all_zero: false };
         let limit = 1.0 / 1_000_000.0;
         assert!(!clipping_refuses(&level(0.0)));
         assert!(!clipping_refuses(&level(limit / 2.0)));
@@ -743,6 +759,24 @@ mod tests {
         let r = analyze(&s, 30.72e6, 4096).unwrap();
         let note = clipping_note(&r.level, Origin::of("radio", Some("prbs"))).unwrap();
         assert!(note.starts_with("AT THE RAILS"), "{note}");
+    }
+
+    /// U3: every value exactly 0 is no level. An ADC's output always moves
+    /// by its own noise, so all zeros mean nothing drives the receive data
+    /// port (the AD9361's loopback with nothing transmitted); "rms -200
+    /// dBFS" was a log(0) clamp, and its gain advice wrong.
+    #[test]
+    fn all_zero_values_are_no_level() {
+        let r = analyze(&vec![0i16; 2 << 14], 30.72e6, 4096).unwrap();
+        for origin in [Origin::Adc, Origin::Digital] {
+            let f = findings(&r, origin);
+            assert!(f[0].starts_with("ALL ZERO"), "{f:?}");
+            assert!(f.iter().all(|n| !n.contains("rx gain") && !n.contains("dBFS")), "{f:?}");
+        }
+        // negative control: one code of noise is a level
+        let mut s = vec![0i16; 2 << 14];
+        s[1000] = 1;
+        assert!(!findings(&analyze(&s, 30.72e6, 4096).unwrap(), Origin::Adc)[0].starts_with("ALL ZERO"));
     }
 
     #[test]

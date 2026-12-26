@@ -293,6 +293,10 @@ fn report_of(r: &quality::Report, origin: quality::Origin) -> Result<()> {
     let l = &r.level;
     let b = &r.balance;
     println!("REPORT  ({} sample times, {}-point spectrum)", r.frames, r.fft);
+    if l.all_zero {
+        println!("  {}", quality::ALL_ZERO);
+        return Ok(());
+    }
     println!("  level     rms {:.1} dBFS, peak {:.1} dBFS, crest factor {:.1} dB, clipped {} of values",
              l.rms_dbfs, l.peak_dbfs, l.crest_db, clipped_pct(l.clipped_fraction));
     println!("  DC        I {:+.2}, Q {:+.2} codes = {:.1} dBFS", l.dc_i, l.dc_q, l.dc_dbfs);
