@@ -66,8 +66,52 @@ enum Cmd {
     },
 }
 
+/// A command with everything it reads already read and checked: the
+/// configurations parsed and validated, the registers parsed.
+enum Job {
+    Id,
+    Reset,
+    Peek(Vec<u16>),
+    Apply { new: Config, old: Option<Config> },
+    Scan { cfg: Config, shape: Shape, seconds: f64 },
+    Test { cfg: Config, test: Test, mode: String },
+}
+
+/// Read and check what `cmd` needs, before any hardware: a configuration
+/// error needs no board, and says nothing of one.
+fn prepare(cmd: Cmd) -> Result<Job> {
+    Ok(match cmd {
+        Cmd::Id => Job::Id,
+        Cmd::Reset => Job::Reset,
+        Cmd::Peek { regs } => Job::Peek(regs.iter()
+            .map(|r| u16::from_str_radix(r.trim_start_matches("0x"), 16)
+                .with_context(|| format!("register {r}: a hexadecimal AD9361 register address")))
+            .collect::<Result<_>>()?),
+        Cmd::Apply { config, from } => Job::Apply { new: load(&config)?, old: from.as_deref().map(load).transpose()? },
+        Cmd::Scan { config, seconds } => {
+            let cfg = load(&config)?;
+            // the port's mode follows the configuration's rx channels; a
+            // valid config has one channel (ch0) or two
+            let Some(shape) = Shape::new(Format::Sc16, cfg.chains().rx) else {
+                bail!("{}: scan needs a [rx] section with channels", config.display());
+            };
+            Job::Scan { cfg, shape, seconds }
+        }
+        Cmd::Test { config, mode } => {
+            let test = match mode.as_str() {
+                "none" => Test::None,
+                "tone" => Test::Tone,
+                "prbs" => Test::Prbs,
+                _ => Test::Loopback,
+            };
+            Job::Test { cfg: load(&config)?, test, mode }
+        }
+    })
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    let job = prepare(args.cmd)?;
     // one handle: only the scan needs the data endpoints, and a second
     // open of the interface is refused by the kernel (EBUSY)
     let mut board = Board::open(DEPTH_MS_DEFAULT)?;
@@ -78,8 +122,8 @@ fn main() -> Result<()> {
     if let Some(i) = board.image() {
         println!("FPGA {i}");
     }
-    match args.cmd {
-        Cmd::Id => {
+    match job {
+        Job::Id => {
             let t = Instant::now();
             let id = device::reset(board.ctrl())?;
             println!("reset + read: {:.3} ms", ms(t));
@@ -90,29 +134,20 @@ fn main() -> Result<()> {
                 bail!("expected {:#04x}", device::PRODUCT_ID_VALUE);
             }
         }
-        Cmd::Peek { regs } => {
+        Job::Peek(regs) => {
             let mut spi = Spi::new(board.ctrl());
-            for r in regs {
-                let reg = u16::from_str_radix(r.trim_start_matches("0x"), 16).with_context(|| format!("register {r}"))?;
+            for reg in regs {
                 println!("{reg:#05x} = {:#04x}", spi.read([reg])?[0]);
             }
         }
-        Cmd::Reset => {
+        Job::Reset => {
             device::hold_reset(board.ctrl())?;
             println!("radio register {:#05x} = {:#x}: AD9361 held in reset", regs::RADIO, board.ctrl().read(regs::RADIO)?);
         }
-        Cmd::Apply { config, from } => {
-            let new = load(&config)?;
-            let old = from.as_deref().map(load).transpose()?;
+        Job::Apply { new, old } => {
             apply(board, old.as_ref(), &new)?.close()?;
         }
-        Cmd::Scan { config, seconds } => {
-            let cfg = load(&config)?;
-            // the port's mode follows the configuration's rx channels
-            // a valid config has one channel (ch0) or two
-            let Some(s) = Shape::new(Format::Sc16, cfg.chains().rx) else {
-                bail!("scan needs a [rx] section with channels");
-            };
+        Job::Scan { cfg, shape: s, seconds } => {
             let mut radio = apply(board, None, &cfg)?;
             radio.set_test(Test::Prbs)?;
             // Ctrl-C ends the point being streamed and the scan
@@ -154,14 +189,8 @@ fn main() -> Result<()> {
             radio.close()?;
             if ok == 0 { bail!("no delay pair carries the PRBS: the port is not working"); }
         }
-        Cmd::Test { config, mode } => {
-            let test = match mode.as_str() {
-                "none" => Test::None,
-                "tone" => Test::Tone,
-                "prbs" => Test::Prbs,
-                _ => Test::Loopback,
-            };
-            let mut radio = apply(board, None, &load(&config)?)?;
+        Job::Test { cfg, test, mode } => {
+            let mut radio = apply(board, None, &cfg)?;
             radio.set_test(test)?;
             println!("digital test mode {mode}: the AD9361 now drives its data port with it");
             println!("capture it with: b210 capture --source radio ...; any `apply` clears it");
@@ -314,5 +343,29 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "no help: {missing:?}");
+    }
+
+    /// U23: a config error printed "FPGA protocol 1 build 0" first: the
+    /// board was opened before the config was read, so checking a config
+    /// needed a board. Everything a command reads is checked first.
+    #[test]
+    fn a_config_is_checked_before_the_board() {
+        let dir = std::env::temp_dir().join(format!("b210-radio-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.toml");
+        std::fs::write(&bad, "rate_hz = 30.72e6\n[rx]\nlo_hz = 1e3\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n").unwrap();
+        let good = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/config.toml");
+        let cases = [
+            Cmd::Apply { config: bad.clone(), from: None },
+            Cmd::Apply { config: good.clone(), from: Some(dir.join("missing.toml")) },
+            Cmd::Test { config: bad.clone(), mode: "tone".into() },
+            Cmd::Scan { config: bad.clone(), seconds: 0.1 },
+            Cmd::Peek { regs: vec!["0x37".into(), "zz".into()] },
+        ];
+        for cmd in cases {
+            assert!(prepare(cmd).is_err());
+        }
+        assert!(prepare(Cmd::Apply { config: good.clone(), from: Some(good) }).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
