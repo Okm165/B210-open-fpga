@@ -221,10 +221,20 @@ hardware has confirmed it, and each closes what it opened when dropped,
 on the way out of an error or a panic as on success.
 
 ```text
-  Board::open        USB 3 checked: SuperSpeed and 1024-byte packets, else
+  usb::on_bus()      Bootloader (the token that loads the FX3 firmware),
+                     Running or Absent
+  Board::open_unidentified
+                     USB 3 checked: SuperSpeed and 1024-byte packets, else
                      refused before anything is sent (a USB 2 port gives
-                     512-byte packets, and the protocol's sizes do not hold)
-    .bring_up()  ->  Radio: RESETB, product id, init (every calibration)
+                     512-byte packets, and the protocol's sizes do not hold);
+                     raw register access only
+    .identify() / .load(image)
+                 ->  Board<Identified>: this project's image, this host's
+                     protocol (Board::open does both steps), or the
+                     unidentified board back with the error
+    .bring_up(cfg) -> Radio: RESETB, product id, init (every calibration),
+                     cfg applied; on an error the chip held in reset and
+                     the identified board back
       .apply(cfg)    only the differences; recorded once the chip answered
       drop           the transmitter muted (tx attenuation at maximum)
     .rx()            Rx, from a Board (the CLI: b210-radio configured the
@@ -236,8 +246,10 @@ on the way out of an error or a panic as on success.
                      or SIGINT asks; read to the END_OF_BURST
         drop         STOP if not sent, the endpoint read out (bounded),
                      every transfer collected: the next stream starts idle
-    .split()         Rx and Tx; Tx::send closes a broken or cut-short burst
-                     with a header-only END_OF_BURST
+    .split()         Rx and Tx from a Radio, which mutes on drop
+                     (split_unowned from a Board: nothing mutes); Tx::send
+                     closes a broken or cut-short burst with a header-only
+                     END_OF_BURST
 ```
 
 - What the driver remembers (the requested LO, rate, ADC clock: the skips

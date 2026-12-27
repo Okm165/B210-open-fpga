@@ -424,7 +424,8 @@ struct Done {
 /// Stream until `quit` or the time is up, stopping only to apply a changed
 /// configuration.
 fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: SyncSender<Block>, spare: Receiver<Vec<i16>>) -> Result<Done> {
-    let mut radio = board.bring_up().map_err(|(e, _)| e)?;
+    let first = view.lock().expect("the view").cfg.clone();
+    let mut radio = board.bring_up(&first).map_err(|(e, _)| e)?;
     // Ctrl-C without a terminal (on one it is the key `q`'s byte): the same
     // end as the time running out
     let interrupted = stream::sigint();

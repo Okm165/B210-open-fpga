@@ -5,15 +5,23 @@
 //! on every path (docs/DESIGN.md, Lifecycle).
 //!
 //! ```text
-//!   Board::open        the link checked (SuperSpeed, 1024-byte packets),
-//!                      the result transfers queued: registers, FPGA load
-//!     .bring_up()  ->  Radio: the AD9361 reset, identified, initialised
+//!   Board::open_unidentified
+//!                      the link checked (SuperSpeed, 1024-byte packets),
+//!                      the result transfers queued: raw registers only
+//!     .identify() / .load(image)
+//!                  ->  Board<Identified>, or the error and the board
+//!                      unidentified (Board::open opens and identifies)
+//!     .bring_up(cfg) -> Radio: the AD9361 reset, identified, initialised,
+//!                      cfg applied; on an error the chip held in reset
+//!                      and the identified board given back
 //!       .apply(cfg)    only the differences; any AD9361 error leaves the
 //!                      chip down and the next apply starts from reset
 //!       .close() / drop  the transmitter muted, or, if the chip is down
 //!                      or the mute fails, the chip held in reset;
 //!                      close reports a failure, drop cannot
-//!     .rx() / .split() Rx (and Tx), from a Board or a Radio
+//!     .rx()            Rx, from a Board or a Radio
+//!     .split()         Rx and Tx from a Radio, which owns the transmitter
+//!     .split_unowned() Rx and Tx from a Board: nothing mutes
 //!       Rx::stream ->  RxStream: START .. END_OF_BURST, closed on drop
 //!       Tx::send       a tx burst, closed on any error
 //! ```
@@ -33,7 +41,7 @@ use crate::sample::StreamChannels;
 use crate::units::MeasuredKsps;
 use crate::stream::{self, RxStream, Shape};
 use crate::usb::{self, Ctrl, Link, Nusb, Transport, Warning};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The FPGA image a board runs, as its registers identify it
 /// (PROTOCOL.md 6: id, version, build).
@@ -183,9 +191,58 @@ pub fn settled_rate(ctrl: &mut impl Registers, want: f64) -> Result<f64, Error> 
     Err(if got == 0.0 { Error::NoSampleClock } else { Error::Rate { got, want } })
 }
 
-/// The board, open: the control side and the two data endpoints.
-pub struct Board<T: Transport = Nusb> {
-    image: Option<Image>,
+/// A board whose FPGA image is not identified (the FPGA may hold none, or
+/// an image of another protocol): raw register access, the FX3's state,
+/// and the ways to an identified board (`identify`, `load`).
+pub struct Unidentified;
+
+/// A board whose FPGA runs this project's image of this host's protocol.
+pub struct Identified(Image);
+
+/// The board, open: the control side and the two data endpoints, in the
+/// state `S` of its FPGA image (`Unidentified`, `Identified`). What each
+/// state allows is all it has: raw register writes only unidentified;
+/// streams, AD9361 probes and the bring-up only identified (THT-10).
+///
+/// What a state lacks does not compile. An identified board has no raw
+/// access (its writes are typed, an AD9361 write is a configuration's):
+///
+/// ```compile_fail,E0599
+/// fn write(b: &mut b210::board::Board) { b.raw(); }
+/// ```
+///
+/// An unidentified board has no streams, no AD9361 and no bring-up:
+///
+/// ```compile_fail,E0599
+/// use b210::board::{Board, Unidentified};
+/// fn stream(b: &mut Board<b210::usb::Nusb, Unidentified>) { b.rx(); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use b210::board::{Board, Unidentified};
+/// fn probe(b: &mut Board<b210::usb::Nusb, Unidentified>) { let _ = b.ad9361_read([b210::ad9361::AdReg::new(0x037)]); }
+/// ```
+///
+/// nor through the bus beneath the driver (TYP-D1):
+///
+/// ```compile_fail,E0624
+/// use b210::board::{Board, Unidentified};
+/// fn write(b: &mut Board<b210::usb::Nusb, Unidentified>) { let _ = b210::device::Spi::new(b.raw()); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use b210::{board::{Board, Unidentified}, config::RadioConfig, usb::Nusb};
+/// fn up(b: Board<Nusb, Unidentified>, cfg: &RadioConfig) { let _ = b.bring_up(cfg); }
+/// ```
+///
+/// A board's transmitter has no owner that mutes it, and its `split` says
+/// so (`split_unowned`; a `Radio`'s `split` mutes):
+///
+/// ```compile_fail,E0599
+/// fn both(b: &mut b210::board::Board) { let _ = b.split(); }
+/// ```
+pub struct Board<T: Transport = Nusb, S = Identified> {
+    state: S,
     ctrl: Ctrl<T>,
     rx: T::In,
     tx: T::Out,
@@ -200,83 +257,151 @@ impl Board<Nusb> {
     pub fn open(depth_ms: f64) -> usb::Result<Self> {
         Board::new(usb::open(depth_ms)?)
     }
+}
 
+impl Board<Nusb, Unidentified> {
     /// Open the board and check its link, but not the FPGA image
-    /// (`Board::unloaded`): `b210 load`, `state`, `read`, `write`.
-    pub fn open_unloaded(depth_ms: f64) -> usb::Result<Self> {
-        Board::unloaded(usb::open(depth_ms)?)
+    /// (`Board::unidentified`): `b210 load`, `state`, `read`, `write`.
+    pub fn open_unidentified(depth_ms: f64) -> usb::Result<Self> {
+        Board::unidentified(usb::open(depth_ms)?)
     }
 }
 
-impl<T: Transport> Board<T> {
-    /// A board on `link`, refused below SuperSpeed (`Link::check`) before
-    /// anything is sent.
-    ///
-    /// Then the FPGA image is identified (`Board::identify`): one that is
-    /// not this project's, or speaks another protocol version, is refused
-    /// before anything is written to it.
-    pub fn new(link: Link<T>) -> usb::Result<Self> {
-        let mut b = Board::unloaded(link)?;
-        b.identify()?;
-        Ok(b)
-    }
-
-    /// A board on `link` whose FPGA is not identified: for loading an
-    /// image (the FPGA may hold none, or an old one), the FX3's state and
-    /// raw register access. Nothing but `load_fpga` identifies it later.
-    pub fn unloaded(link: Link<T>) -> usb::Result<Self> {
-        link.check()?;
-        let Link { transport, tx, rx, cmd, rsp, depth, warnings } = link;
-        Ok(Board { image: None, ctrl: Ctrl::start(transport, cmd, rsp), rx, tx, depth, warnings })
-    }
-
-    /// The image identified at open or load; None for a board opened
-    /// `unloaded` and not loaded since.
-    pub fn image(&self) -> Option<Image> {
-        self.image
-    }
-
-    /// Read id, version and build in one command and refuse an image that
-    /// is not this project's ([`usb::Error::NotOurImage`]) or speaks a
-    /// protocol other than [`regs::PROTOCOL_VERSION`] ([`usb::Error::Protocol`]).
-    /// An FPGA that does not answer is [`usb::Error::NoImage`].
-    fn identify(&mut self) -> usb::Result<Image> {
-        let r = match self.ctrl.read_all(&[regs::ID, regs::VERSION, regs::BUILD]) {
-            Ok(r) => r,
-            Err(e @ (usb::Error::Timeout(..) | usb::Error::NotTaken(..))) => return Err(usb::Error::NoImage(Box::new(e))),
-            Err(e) => return Err(e),
-        };
-        if r[0] != regs::ID_VALUE {
-            return Err(usb::Error::NotOurImage(r[0]));
-        }
-        let image = Image { protocol: (r[1] >> 16) as u16, build: r[1] as u16, commit: r[2] };
-        if image.protocol != regs::PROTOCOL_VERSION {
-            return Err(usb::Error::Protocol { image: image.protocol, build: image.build, commit: image.commit, host: regs::PROTOCOL_VERSION });
-        }
-        self.image = Some(image);
-        Ok(image)
-    }
-
+impl<T: Transport, S> Board<T, S> {
     /// What opening found working but not as planned, for the caller to
     /// say.
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
 
-    /// Load an FPGA image, start the bus, wait until the image answers
-    /// (`Ctrl::sync`, reading its id) and identify it (`identify`: an image
-    /// of another protocol is loaded, but refused).
-    pub fn load_fpga(&mut self, image: &[u8]) -> usb::Result<Image> {
-        self.image = None;
-        self.ctrl.load_fpga(image)?;
-        self.ctrl.sync(Op::Read { addr: regs::ID })?;
-        self.identify()
+    /// Transfers planned per data direction.
+    pub fn depth(&self) -> usize {
+        self.depth
     }
 
-    /// The control side: FPGA registers (read and write), the FPGA load,
-    /// the FX3's state, events.
-    pub fn ctrl(&mut self) -> &mut Ctrl<T> {
+    /// The control side, for the crate's tests.
+    #[cfg(test)]
+    pub(crate) fn ctrl(&mut self) -> &mut Ctrl<T> {
         &mut self.ctrl
+    }
+
+    fn with_state<N>(self, state: N) -> Board<T, N> {
+        let Board { ctrl, rx, tx, depth, warnings, .. } = self;
+        Board { state, ctrl, rx, tx, depth, warnings }
+    }
+}
+
+impl<T: Transport> Board<T, Unidentified> {
+    /// A board on `link` whose FPGA is not identified, refused below
+    /// SuperSpeed (`Link::check`) before anything is sent.
+    pub fn unidentified(link: Link<T>) -> usb::Result<Self> {
+        link.check()?;
+        let Link { transport, tx, rx, cmd, rsp, depth, warnings } = link;
+        Ok(Board { state: Unidentified, ctrl: Ctrl::start(transport, cmd, rsp), rx, tx, depth, warnings })
+    }
+
+    /// Read id, version and build in one command and refuse an image that
+    /// is not this project's ([`usb::Error::NotOurImage`]) or speaks a
+    /// protocol other than [`regs::PROTOCOL_VERSION`] ([`usb::Error::Protocol`]).
+    /// An FPGA that does not answer is [`usb::Error::NoImage`]. Refused,
+    /// the board comes back unidentified.
+    // the board comes back by value, as `Device::bring_up` gives back its
+    // transport (R1-PROC): no Box on the rare path
+    #[allow(clippy::result_large_err)]
+    pub fn identify(mut self) -> Result<Board<T>, (usb::Error, Self)> {
+        match identify(&mut self.ctrl) {
+            Ok(image) => Ok(self.with_state(Identified(image))),
+            Err(e) => Err((e, self)),
+        }
+    }
+
+    /// Load an FPGA image, start the bus, wait until the image answers
+    /// (`Ctrl::sync`, reading its id) and identify it (an image of another
+    /// protocol is loaded, but refused: the board comes back unidentified).
+    // the board comes back by value, as `Device::bring_up` gives back its
+    // transport (R1-PROC): no Box on the rare path
+    #[allow(clippy::result_large_err)]
+    pub fn load(mut self, image: &[u8]) -> Result<Board<T>, (usb::Error, Self)> {
+        let loaded = self.ctrl.load_fpga(image).and_then(|_| self.ctrl.sync(Op::Read { addr: regs::ID }));
+        match loaded {
+            Ok(_) => self.identify(),
+            Err(e) => Err((e, self)),
+        }
+    }
+
+    /// Raw access: every mapped FPGA register, read or written (`regs::MAP`
+    /// refuses the rest), the FX3's state. Only on an unidentified board:
+    /// an identified one writes through its typed calls.
+    pub fn raw(&mut self) -> &mut Ctrl<T> {
+        &mut self.ctrl
+    }
+}
+
+/// Read id, version and build in one command; the image if it is this
+/// project's, of this host's protocol (`Board::identify`).
+fn identify<T: Transport>(ctrl: &mut Ctrl<T>) -> usb::Result<Image> {
+    let r = match ctrl.read_all(&[regs::ID, regs::VERSION, regs::BUILD]) {
+        Ok(r) => r,
+        Err(e @ (usb::Error::Timeout(..) | usb::Error::NotTaken(..))) => return Err(usb::Error::NoImage(Box::new(e))),
+        Err(e) => return Err(e),
+    };
+    if r[0] != regs::ID_VALUE {
+        return Err(usb::Error::NotOurImage(r[0]));
+    }
+    let image = Image { protocol: (r[1] >> 16) as u16, build: r[1] as u16, commit: r[2] };
+    if image.protocol != regs::PROTOCOL_VERSION {
+        return Err(usb::Error::Protocol { image: image.protocol, build: image.build, commit: image.commit, host: regs::PROTOCOL_VERSION });
+    }
+    Ok(image)
+}
+
+/// What `Board::bring_up_with` shows its observer, with the time it took
+/// and a probe of the chip: the chip up (reset, product id, init), each
+/// change of the configuration (`Radio::apply_with`), or the error that
+/// ended it, before the chip is held in reset.
+pub enum Progress<'c> {
+    Up,
+    Change(&'c Change),
+    Failed(&'c device::Error),
+}
+
+impl<T: Transport> Board<T> {
+    /// A board on `link`, refused below SuperSpeed (`Link::check`) before
+    /// anything is sent, its FPGA image identified (`identify`): one that
+    /// is not this project's, or speaks another protocol version, is
+    /// refused before anything is written to it.
+    pub fn new(link: Link<T>) -> usb::Result<Self> {
+        Board::unidentified(link)?.identify().map_err(|(e, _)| e)
+    }
+
+    /// The image identified at open or load.
+    pub fn image(&self) -> Image {
+        self.state.0
+    }
+
+    /// The FPGA's health registers, read at one moment (`board::health`).
+    pub fn health(&mut self) -> usb::Result<regs::Health> {
+        health(&mut self.ctrl)
+    }
+
+    /// The ring high-water marks cleared (`RX_HWM`, `TX_HWM`): the only
+    /// FPGA writes outside a stream's own and the radio's (`b210 monitor`).
+    pub fn clear_ring_marks(&mut self) -> usb::Result<()> {
+        self.ctrl.write(regs::RX_HWM, 0)?;
+        self.ctrl.write(regs::TX_HWM, 0)
+    }
+
+    /// The FPGA's RADIO register: the AD9361's reset pin and the data
+    /// port's mode.
+    pub fn radio_reg(&mut self) -> usb::Result<RadioReg> {
+        Ok(RadioReg::decode(self.ctrl.read(regs::RADIO)?))
+    }
+
+    /// AD9361 registers, read over SPI: a probe, nothing written (an
+    /// AD9361 write goes through a `Radio`'s configuration, TYP-D1).
+    pub fn ad9361_read<const N: usize>(&mut self, regs: [ad9361::AdReg; N]) -> Result<[u8; N], device::Error> {
+        use crate::ad9361::Bus;
+        Ok(device::Spi::new(&mut self.ctrl).read(regs)?)
     }
 
     /// The rx sample rate the AD9361 runs at, read back from its registers
@@ -299,18 +424,15 @@ impl<T: Transport> Board<T> {
         device::rx_readback(&mut self.ctrl)
     }
 
-    /// Transfers planned per data direction.
-    pub fn depth(&self) -> usize {
-        self.depth
-    }
-
     /// The rx side: streams and register reads.
     pub fn rx(&mut self) -> Rx<'_, T> {
         Rx { ctrl: &mut self.ctrl, pipe: &mut self.rx, depth: self.depth }
     }
 
-    /// Both sides, for a tx burst on its own thread while rx streams.
-    pub fn split(&mut self) -> (Rx<'_, T>, Tx<'_, T>) {
+    /// Both sides, for a tx burst on its own thread while rx streams, from
+    /// a board whose AD9361 this process did not configure: nothing here
+    /// owns its transmitter or mutes it (a `Radio`'s `split` does).
+    pub fn split_unowned(&mut self) -> (Rx<'_, T>, Tx<'_, T>) {
         (Rx { ctrl: &mut self.ctrl, pipe: &mut self.rx, depth: self.depth }, Tx { pipe: &mut self.tx, depth: self.depth })
     }
 
@@ -329,21 +451,94 @@ impl<T: Transport> Board<T> {
         Ok(device::hold_reset(&mut self.ctrl)?)
     }
 
-    /// Reset the AD9361, require its product id and run its initialisation
-    /// (every calibration; FDD; TX1 on at maximum attenuation). An rx
-    /// stream left running is stopped and read out first
-    /// (`stream::stop_left_running`: a reset under it can hold the sample
-    /// path in reset). On an error the board comes back with it (boxed: the
-    /// error is the common case's size).
-    pub fn bring_up(mut self) -> Result<Radio<T>, (device::Error, Box<Board<T>>)> {
+    /// Reset the AD9361, require its product id, run its initialisation
+    /// and apply `cfg` (`Radio::apply`): the radio configured, never up
+    /// and unconfigured (h6-design 2.1). An rx stream left running is
+    /// stopped and read out first (`stream::stop_left_running`: a reset
+    /// under it can hold the sample path in reset). On an error the chip is
+    /// held in reset and the identified board comes back with it.
+    // the board comes back by value, as `Device::bring_up` gives back its
+    // transport (R1-PROC): no Box on the rare path
+    #[allow(clippy::result_large_err)]
+    pub fn bring_up(self, cfg: &RadioConfig) -> Result<Radio<T>, (device::Error, Board<T>)> {
+        self.bring_up_with(cfg, |_, _, _| {})
+    }
+
+    /// `bring_up`, calling `after` once the chip is up, after each change
+    /// of the configuration, and with the error that ends it (each with
+    /// its time and a probe of the chip).
+    // the board comes back by value, as `Device::bring_up` gives back its
+    // transport (R1-PROC): no Box on the rare path
+    #[allow(clippy::result_large_err)]
+    pub fn bring_up_with(mut self, cfg: &RadioConfig, mut after: impl FnMut(Progress<'_>, Duration, &mut Probe<'_, Ctrl<T>>))
+        -> Result<Radio<T>, (device::Error, Board<T>)> {
+        let t = Instant::now();
         if let Err(e) = stream::stop_left_running(&mut self.ctrl, &mut self.rx) {
-            return Err((e.into(), Box::new(self)));
+            return Err((e.into(), self));
         }
-        let Board { ctrl, rx, tx, depth, warnings, .. } = self;
+        let Board { state, ctrl, mut rx, tx, depth, warnings } = self;
+        let mut dev = match Device::bring_up(ctrl) {
+            Ok(dev) => dev,
+            Err((e, ctrl)) => return Err((e, Board { state, ctrl, rx, tx, depth, warnings })),
+        };
+        after(Progress::Up, t.elapsed(), &mut dev.probe());
+        let mut step = Instant::now();
+        let applied = apply_retrying(&mut dev, &mut rx, cfg, &mut |c, took, p| {
+            after(Progress::Change(c), took, p);
+            step = Instant::now();
+        });
+        match applied {
+            Ok(tx_quad_retry) => Ok(Radio { dev, rx, tx, depth, closed: false, tx_quad_retry }),
+            Err(e) => {
+                after(Progress::Failed(&e), step.elapsed(), &mut dev.probe());
+                // nothing transmits from the board given back: a failed
+                // apply leaves the chip down, and down it is held in reset
+                // (a failure of that too is the failure Drop of a Radio
+                // ignores; the apply's error is the one returned)
+                let _ = dev.quiesce();
+                Err((e, Board { state, ctrl: dev.into_ctrl(), rx, tx, depth, warnings }))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl<T: Transport> Board<T> {
+    /// The chip reset, identified and initialised, no configuration
+    /// applied: the state `bring_up` never returns (h6-design 2.1), for
+    /// the crate's tests that measure an apply from it.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn bring_up_bare(mut self) -> Result<Radio<T>, (device::Error, Board<T>)> {
+        if let Err(e) = stream::stop_left_running(&mut self.ctrl, &mut self.rx) {
+            return Err((e.into(), self));
+        }
+        let Board { state, ctrl, rx, tx, depth, warnings } = self;
         match Device::bring_up(ctrl) {
             Ok(dev) => Ok(Radio { dev, rx, tx, depth, closed: false, tx_quad_retry: None }),
-            Err((e, ctrl)) => Err((e, Box::new(Board { image: None, ctrl, rx, tx, depth, warnings }))),
+            Err((e, ctrl)) => Err((e, Board { state, ctrl, rx, tx, depth, warnings })),
         }
+    }
+}
+
+/// `Device::apply_with`, a stream left running stopped before a reset; a
+/// TX quadrature calibration of the port in use that misses at every RX
+/// NCO phase retried once after a reset (`Radio::apply_with`); the retry,
+/// if one was needed.
+fn apply_retrying<T: Transport>(dev: &mut Device<Ctrl<T>>, rx: &mut T::In, cfg: &RadioConfig,
+                                after: &mut impl FnMut(&Change, Duration, &mut Probe<'_, Ctrl<T>>))
+    -> Result<Option<TxQuadRetry>, device::Error> {
+    if dev.is_down() {
+        // the apply begins with the reset
+        stream::stop_left_running(dev.ctrl(), rx)?;
+    }
+    match dev.apply_with(cfg, &mut *after) {
+        Err(device::Error::Ad9361(crate::ad9361::Error::TxQuadCal { port, status })) => {
+            stream::stop_left_running(dev.ctrl(), rx)?;
+            dev.restart()?;
+            dev.apply_with(cfg, &mut *after)?;
+            Ok(Some(TxQuadRetry { port, status }))
+        }
+        r => r.map(|()| None),
     }
 }
 
@@ -399,19 +594,8 @@ impl<T: Transport> Radio<T> {
     pub fn apply_with(&mut self, cfg: &RadioConfig, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, Ctrl<T>>))
         -> Result<(), device::Error> {
         self.tx_quad_retry = None;
-        if self.dev.is_down() {
-            // the apply begins with the reset
-            stream::stop_left_running(self.dev.ctrl(), &mut self.rx)?;
-        }
-        match self.dev.apply_with(cfg, &mut after) {
-            Err(device::Error::Ad9361(crate::ad9361::Error::TxQuadCal { port, status })) => {
-                self.restart()?;
-                self.dev.apply_with(cfg, &mut after)?;
-                self.tx_quad_retry = Some(TxQuadRetry { port, status });
-                Ok(())
-            }
-            r => r,
-        }
+        self.tx_quad_retry = apply_retrying(&mut self.dev, &mut self.rx, cfg, &mut after)?;
+        Ok(())
     }
 
     /// The configuration the chip holds, if known.
@@ -602,7 +786,7 @@ mod tests {
     fn radio(faults: Faults) -> (Radio<Fake>, Handle) {
         let (link, model) = fake::link(faults, DEPTH);
         let Ok(b) = Board::new(link) else { panic!("the fake's link is SuperSpeed") };
-        let Ok(r) = b.bring_up() else { panic!("bring-up on the fake") };
+        let Ok(r) = b.bring_up_bare() else { panic!("bring-up on the fake") };
         (r, model)
     }
 
@@ -845,7 +1029,7 @@ mod tests {
         let Ok(mut b) = Board::new(link) else { panic!() };
         b.ctrl().write(regs::RADIO, RadioReg::RUN.encode()).unwrap();
         m(&h).leave_running(8);
-        let Ok(mut r) = b.bring_up() else { panic!("bring-up") };
+        let Ok(mut r) = b.bring_up_bare() else { panic!("bring-up") };
         {
             let model = m(&h);
             let reset = model.writes.iter().position(|&(a, d)| a == regs::RADIO.addr() && d & 1 == 0).expect("the reset");
@@ -926,7 +1110,7 @@ mod tests {
         if let Some(w) = &check.not_realtime {
             assert!(w.starts_with("streaming threads stay normal threads"), "{w}");
         }
-        let (mut rx, mut tx) = b.split();
+        let (mut rx, mut tx) = b.split_unowned();
         let at = now(&mut rx).unwrap() + 20_000;
         tx.send(burst(TWO, at, 100, |_, _| 0), Duration::ZERO).unwrap();
         assert_eq!(requests(), before + 2, "the tx burst");
@@ -1044,10 +1228,10 @@ mod tests {
         // the BBPLL never locks: bring-up fails and the board comes back
         let (link, h) = fake::link(Faults { stuck: vec![0x05E], ..Faults::default() }, DEPTH);
         let Ok(b) = Board::new(link) else { panic!() };
-        let Err((e, b)) = b.bring_up() else { panic!("bring-up without a BBPLL lock") };
+        let Err((e, b)) = b.bring_up_bare() else { panic!("bring-up without a BBPLL lock") };
         assert!(matches!(e, device::Error::Ad9361(crate::ad9361::Error::Poll { reg: 0x05E, mask: 0x80, want: 0x80, value: 0 })), "{e}");
         m(&h).faults.stuck.clear();
-        let Ok(mut r) = b.bring_up() else { panic!("bring-up once the BBPLL locks") };
+        let Ok(mut r) = b.bring_up_bare() else { panic!("bring-up once the BBPLL locks") };
         // a calibration that never finishes during an apply
         let cfg = RadioConfig::parse(RX_ONLY).unwrap();
         m(&h).faults.stuck = vec![0x016];
@@ -1303,7 +1487,7 @@ mod tests {
     #[test]
     fn a_late_burst_counts_late_and_no_ack() {
         let (mut b, h) = board(Faults::default());
-        let (mut rx, mut tx) = b.split();
+        let (mut rx, mut tx) = b.split_unowned();
         let t = now(&mut rx).unwrap();
         tx.send(burst(ONE, t - 1, 100, |_, _| 1), Duration::ZERO).unwrap();
         wait_until(&mut rx, t + 5000, 30.72e6).unwrap();
@@ -1329,11 +1513,11 @@ mod tests {
         // the board's time when the burst is scheduled is 1000 + a command per
         // step; the gaps are placed relative to it
         let (mut b, h) = board(Faults::default());
-        let (mut rx, _) = b.split();
+        let (mut rx, _) = b.split_unowned();
         let at = now(&mut rx).unwrap() + 20_000;
         m(&h).faults.tx_late = vec![(4, 500)];
         m(&h).faults.rx_gaps = vec![(at + 8 * TWO.spp() as u64, 700)];
-        let (mut rx, mut tx) = b.split();
+        let (mut rx, mut tx) = b.split_unowned();
         tx.send(burst(TWO, at, n, |i, k| tone.value(i, k)), Duration::ZERO).unwrap();
         let expect = |t: u64| -> [i16; 4] {
             if t >= at && t < at + n { std::array::from_fn(|k| tone.value(t - at, k)) } else { [0; 4] }
@@ -1350,7 +1534,7 @@ mod tests {
         assert_eq!(check.tx_gap_times, 500);
         // negative control: a value that differs still counts
         m(&h).faults.tx_late.clear();
-        let (mut rx, mut tx) = b.split();
+        let (mut rx, mut tx) = b.split_unowned();
         let at = now(&mut rx).unwrap() + 20_000;
         tx.send(burst(TWO, at, n, |i, k| tone.value(i, k) ^ (i == 100 && k == 2) as i16), Duration::ZERO).unwrap();
         let expect = |t: u64| -> [i16; 4] {
@@ -1371,7 +1555,7 @@ mod tests {
         let value = |i: u64, v: usize| (i as i16 + v as i16) & 0x7FF;
         // the second transfer fails
         let (mut b, h) = board(Faults { tx_errors: vec![2], ..Faults::default() });
-        let (_, mut tx) = b.split();
+        let (_, mut tx) = b.split_unowned();
         let r = tx.send(burst(s, 1000, n, value), Duration::ZERO);
         assert!(matches!(r, Err(StreamError::Transfer(_))), "{r:?}");
         let end = *m(&h).tx.last().unwrap();
@@ -1381,7 +1565,7 @@ mod tests {
         // a panic in the packets' source
         let (mut b, h) = board(Faults::default());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (_, mut tx) = b.split();
+            let (_, mut tx) = b.split_unowned();
             tx.send(burst(s, 1000, n, value).map(|(h, v)| if h.sequence == 2 { panic!("the source") } else { (h, v) }), Duration::ZERO)
         }));
         assert!(r.is_err());
@@ -1392,7 +1576,7 @@ mod tests {
         assert_eq!(b.tx.pending(), 0);
         // packets that stop early (Ctrl-C): the burst is closed after them
         let (mut b, h) = board(Faults::default());
-        let (_, mut tx) = b.split();
+        let (_, mut tx) = b.split_unowned();
         assert_eq!(tx.send(burst(s, 1000, n, value).take(2), Duration::ZERO).unwrap(), 2);
         let m2 = m(&h);
         assert_eq!(m2.tx.len(), 3);
@@ -1401,7 +1585,7 @@ mod tests {
         assert_eq!(b.tx.pending(), 0);
         // negative control: a whole burst is not closed again
         let (mut b, h) = board(Faults::default());
-        let (_, mut tx) = b.split();
+        let (_, mut tx) = b.split_unowned();
         assert_eq!(tx.send(burst(s, 1000, n, value), Duration::ZERO).unwrap(), 5);
         assert_eq!(m(&h).tx.len(), 5);
         assert!(m(&h).tx[4].flags.contains(Flags::END_OF_BURST));
@@ -1417,7 +1601,7 @@ mod tests {
         assert_eq!(format!("{:#010x}", regs::ID_VALUE), "0x42323130", "the id the refusal names");
         let (link, h) = fake::link(Faults::default(), DEPTH);
         let b = Board::new(link).unwrap();
-        let i = b.image().expect("identified");
+        let i = b.image();
         assert_eq!((i.protocol, i.build, i.commit), (2, 9, 0x744_100E));
         // U12: every tool names the fields alike
         assert_eq!(i.to_string(), "protocol 2, build 9, commit 0744100e");
@@ -1435,11 +1619,57 @@ mod tests {
             assert!(m(&h).writes.is_empty(), "nothing written to a refused image");
         }
         // loading an image identifies the one loaded
-        let (link, _) = fake::link(Faults { version: 1 << 16, ..Faults::default() }, DEPTH);
-        let mut b = Board::unloaded(link).unwrap();
-        assert!(b.image().is_none());
-        let Err(e) = b.load_fpga(&[0; 64]) else { panic!("a protocol-1 image accepted after its load") };
+        let (link, h) = fake::link(Faults { version: 1 << 16, ..Faults::default() }, DEPTH);
+        let b = Board::unidentified(link).unwrap();
+        let Err((e, b)) = b.load(&[0; 64]) else { panic!("a protocol-1 image accepted after its load") };
         assert!(e.to_string().contains("speaks protocol 1, this host speaks 2"), "{e}");
+        // refused, the board comes back unidentified, and loads again
+        m(&h).faults.version = (regs::PROTOCOL_VERSION as u32) << 16 | 9;
+        let Ok(b) = b.load(&[0; 64]) else { panic!("this host's protocol refused") };
+        assert_eq!((b.image().protocol, b.image().build), (regs::PROTOCOL_VERSION, 9));
+    }
+
+    /// h6-design 2.1: `bring_up` takes the configuration, so no radio is
+    /// up and unconfigured (TX1 on at maximum attenuation, as init leaves
+    /// it); a bring-up that fails gives the board back identified, the chip
+    /// held in reset (R1-PROC; it used to forget the image).
+    #[test]
+    fn bring_up_applies_the_configuration_or_gives_back_the_identified_board() {
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
+        let said = |seen: &mut Vec<String>, p: Progress<'_>| seen.push(match p {
+            Progress::Up => "up".into(),
+            Progress::Change(c) => c.to_string(),
+            Progress::Failed(e) => format!("failed: {e}"),
+        });
+        let (link, h) = fake::link(Faults::default(), DEPTH);
+        let b = Board::new(link).unwrap();
+        let mut seen = Vec::new();
+        let Ok(mut r) = b.bring_up_with(&example, |p, _, _| said(&mut seen, p)) else { panic!("bring-up") };
+        assert_eq!(r.config(), Some(&example));
+        let plan: Vec<String> = RadioConfig::changes(None, &example).iter().map(|c| c.to_string()).collect();
+        assert_eq!(seen[0], "up");
+        assert_eq!(seen[1..], plan[..], "the observer sees the chip up, then every change of the plan");
+        // negative control: nothing is left to apply
+        let n = m(&h).commands.len();
+        r.apply(&example).unwrap();
+        assert_eq!(m(&h).commands.len(), n);
+        drop(r);
+
+        // the TX quadrature calibration misses, and again after the reset
+        let (link, h) = fake::link(Faults { quad_missed: vec![1, 2, 3], ..Faults::default() }, DEPTH);
+        let b = Board::new(link).unwrap();
+        let image = b.image();
+        let mut seen = Vec::new();
+        let Err((e, mut b)) = b.bring_up_with(&example, |p, _, _| said(&mut seen, p)) else { panic!("bring-up passed") };
+        assert!(matches!(e, device::Error::Ad9361(crate::ad9361::Error::TxQuadCal { .. })), "{e}");
+        assert_eq!(seen.last().unwrap(), &format!("failed: {e}"));
+        assert_eq!(m(&h).commands.last().unwrap(), &[Op::Write { addr: regs::RADIO, data: 0 }], "the chip held in reset");
+        assert_eq!(b.image(), image, "the board given back identified");
+        assert_eq!(b.radio_reg().unwrap(), RadioReg::decode(0));
+        // the board given back brings the radio up once the calibration converges
+        m(&h).faults.quad_missed.clear();
+        let Ok(r) = b.bring_up(&example) else { panic!("bring-up after the miss") };
+        assert_eq!(r.config(), Some(&example));
     }
 
     /// Phase 2c: rx_ctrl bit 2, read after every START in the same command:
@@ -1470,8 +1700,9 @@ mod tests {
     fn sync_waits_for_the_fpga_to_answer() {
         // the first three commands after the load go unanswered
         let (link, h) = fake::link(Faults { drop_results: vec![1, 2, 3], ..Faults::default() }, DEPTH);
-        let Ok(mut b) = Board::unloaded(link) else { panic!() };
-        assert_eq!(b.load_fpga(&[0; 1500]).unwrap().protocol, regs::PROTOCOL_VERSION);
+        let Ok(b) = Board::unidentified(link) else { panic!() };
+        let Ok(b) = b.load(&[0; 1500]) else { panic!("the load") };
+        assert_eq!(b.image().protocol, regs::PROTOCOL_VERSION);
         let m = m(&h);
         assert_eq!(m.commands.len(), 5, "three tries unanswered, the fourth answered, then one identifying the image");
         assert_eq!(m.vendor.iter().filter(|&&r| r == 0x12).count(), 3, "1500 bytes in 512-byte requests");

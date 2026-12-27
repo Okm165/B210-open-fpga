@@ -6,8 +6,8 @@
 //! in the order the hardware requires:
 //!
 //!   Board::open          the interface, its link checked (USB 3)
-//!   Board::bring_up      RESETB pulse, product id, every AD9361 calibration
-//!   Radio::apply         only the differences from the chip's state
+//!   Board::bring_up      RESETB pulse, product id, the configuration
+//!                        applied with every AD9361 calibration
 //!   Rx::stream           rx source = the radio, transfers queued, START
 //!   RxStream::run        packet checks, the callback; STOP at the end
 //!
@@ -58,8 +58,7 @@ fn main() -> Result<()> {
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }
-    let mut radio = board.bring_up().map_err(|(e, _)| e)?;
-    radio.apply(&cfg)?;
+    let mut radio = board.bring_up(&cfg).map_err(|(e, _)| e)?;
 
     // the same checks every command makes
     let mut rx = radio.rx();

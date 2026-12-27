@@ -5,11 +5,11 @@
 //! step with each step's time, the driver's polls and the PLL lock bits.
 
 use anyhow::{Context, Result, bail};
-use b210::ad9361::{self, AdReg, Bus, Test};
-use b210::board::{Board, Radio};
-use b210::config::RadioConfig;
-use b210::device::{self, PollRecord, Spi};
-use b210::usb::DEPTH_MS_DEFAULT;
+use b210::ad9361::{self, AdReg, Test};
+use b210::board::{Board, Progress, Radio};
+use b210::config::{Change, RadioConfig};
+use b210::device::{self, PollRecord, Probe, Stats};
+use b210::usb::{Ctrl, Nusb, DEPTH_MS_DEFAULT};
 use b210::sample::StreamChannels;
 use b210::stream::{self, Check, Shape};
 use b210::prbs::Checker;
@@ -18,7 +18,7 @@ use b210::regs::{self, RxSource};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(name = "b210-radio", version = b210::VERSION, about = "Configure the B210's AD9361")]
@@ -128,9 +128,7 @@ fn main() -> Result<()> {
         eprintln!("b210: warning: {w}");
     }
     // Board::open identified the image (and refused another protocol)
-    if let Some(i) = board.image() {
-        println!("FPGA {i}");
-    }
+    println!("FPGA {}", board.image());
     match job {
         Job::Id => {
             let t = Instant::now();
@@ -138,19 +136,18 @@ fn main() -> Result<()> {
             println!("reset + read: {:.3} ms", ms(t));
             println!("AD9361 product id {PRODUCT:#05x} = {id:#04x} (product {:#04x}, revision {})", id & 0xF8, id & 7,
                      PRODUCT = device::PRODUCT_ID);
-            println!("radio register {:#05x} = {:#x}", regs::RADIO, board.ctrl().read(regs::RADIO)?);
+            println!("radio register {:#05x} = {:#x}", regs::RADIO, board.radio_reg()?.encode());
             // the driver's one check: product 0x08, any revision
             ad9361::ProductId::parse(id)?;
         }
         Job::Peek(regs) => {
-            let mut spi = Spi::new(board.ctrl());
             for reg in regs {
-                println!("{reg:#05x} = {:#04x}", spi.read([reg])?[0]);
+                println!("{reg:#05x} = {:#04x}", board.ad9361_read([reg])?[0]);
             }
         }
         Job::Reset => {
             board.hold_chip_in_reset()?;
-            println!("radio register {:#05x} = {:#x}: AD9361 held in reset", regs::RADIO, board.ctrl().read(regs::RADIO)?);
+            println!("radio register {:#05x} = {:#x}: AD9361 held in reset", regs::RADIO, board.radio_reg()?.encode());
         }
         Job::Apply { new, old, verbose } => {
             apply(board, old.as_ref(), &new, verbose)?.close()?;
@@ -311,60 +308,54 @@ fn apply(board: Board, old: Option<&RadioConfig>, new: &RadioConfig, verbose: bo
         before = Some(*c);
     }
     // the polls and the status are always printed when a step fails
-    let polls = |p: Vec<PollRecord>| if verbose { print_polls(p) };
-
+    let mut report = Report { verbose, k: 0, last: Stats::default(), failed: None, polls_ok: true };
+    let (first_name, first) = configs[0];
+    let rest = &configs[1..];
     if verbose { println!("bring-up (RESETB pulse, product id, Ad9361::init):"); }
-    let t = Instant::now();
-    let mut radio = match board.bring_up() {
+    let mut up = false;
+    let r = board.bring_up_with(first, |progress, took, probe| match progress {
+        Progress::Up => {
+            up = true;
+            let stats = probe.stats();
+            let p = probe.take_polls();
+            if verbose { print_polls(p) }
+            match probe.read(STATUS_REGS) {
+                Ok(status) if verbose => println!("  {:.1} ms, {} packets, {} operations; {}", took.as_secs_f64() * 1e3,
+                                                  stats.packets, stats.ops, status_line(status)),
+                Ok(_) => println!("bring-up {:.0} ms", took.as_secs_f64() * 1e3),
+                Err(e) => report.failed = Some(e),
+            }
+            if verbose { println!("apply {first_name}:"); }
+            report.begin(probe.stats());
+        }
+        Progress::Change(change) => report.change(change, took, probe),
+        Progress::Failed(e) => report.fail(e, probe),
+    });
+    let mut radio = match r {
         Ok(radio) => radio,
         Err((e, mut board)) => {
-            print_status_after_error(Spi::new(board.ctrl()).read(STATUS_REGS));
+            // a failed apply was reported with the chip's polls and status
+            // as it failed; a failed bring-up has only the registers
+            if !up {
+                print_status_after_error(board.ad9361_read(STATUS_REGS));
+            }
             return Err(e.into());
         }
     };
-    let elapsed = ms(t);
-    let stats = radio.stats();
-    polls(radio.take_polls());
-    let status = radio.read(STATUS_REGS)?;
-    if verbose { println!("  {elapsed:.1} ms, {} packets, {} operations; {}", stats.packets, stats.ops, status_line(status)); }
-    else { println!("bring-up {elapsed:.0} ms"); }
-
-    let mut polls_ok = true;
-    for (name, c) in configs {
+    report.done(&radio)?;
+    for (name, c) in rest {
         if verbose { println!("apply {name}:"); }
-        let mut k = 0;
-        let mut last = radio.stats();
-        let mut failed = None;
-        let r = radio.apply_with(c, |change, took, probe| {
-            k += 1;
-            let s = probe.stats();
-            let p = probe.take_polls();
-            polls_ok &= p.iter().all(|p| p.ok);
-            if verbose {
-                println!("  {k:>2}. {change}: {:.1} ms, {} packets, {} operations", took.as_secs_f64() * 1e3,
-                         s.packets - last.packets, s.ops - last.ops);
-                print_polls(p);
-                match probe.read(STATUS_REGS) {
-                    Ok(v) => println!("      {}", status_line(v)),
-                    Err(e) => failed = Some(e),
-                }
-            }
-            last = probe.stats();
-        });
+        report.begin(radio.stats());
+        let r = radio.apply_with(c, |change, took, probe| report.change(change, took, probe));
         if let Err(e) = r {
-            println!("  {:>2}. failed: {e}", k + 1);
+            println!("  {:>2}. failed: {e}", report.k + 1);
             print_polls(radio.take_polls());
             print_status_after_error(radio.read(STATUS_REGS));
             return Err(e.into());
         }
-        if let Some(e) = failed {
-            return Err(e.into());
-        }
-        // never silent: the apply needed its one retry (Radio::apply_with)
-        if let Some(retry) = radio.tx_quadrature_retry() {
-            println!("note: {retry}");
-        }
+        report.done(&radio)?;
     }
+    let mut polls_ok = report.polls_ok;
     polls_ok &= radio.take_polls().iter().all(|p| p.ok);
     // U66: reported, not fatal (a transmitting configuration's own
     // calibration is an error if it does not converge)
@@ -378,6 +369,63 @@ fn apply(board: Board, old: Option<&RadioConfig>, new: &RadioConfig, verbose: bo
     }
     println!("done: every poll {}", if polls_ok { "succeeded" } else { "did not succeed" });
     Ok(radio)
+}
+
+/// What `apply` prints of each configuration's changes.
+struct Report {
+    verbose: bool,
+    /// The change's number in its configuration's plan.
+    k: usize,
+    /// The bus's counts after the last change.
+    last: Stats,
+    /// A status read after a change that failed (the apply itself did not).
+    failed: Option<ad9361::Error>,
+    polls_ok: bool,
+}
+
+impl Report {
+    /// A configuration's plan begins, the bus at `stats`.
+    fn begin(&mut self, stats: Stats) {
+        (self.k, self.last) = (0, stats);
+    }
+
+    fn change(&mut self, change: &Change, took: Duration, probe: &mut Probe<'_, Ctrl<Nusb>>) {
+        self.k += 1;
+        let s = probe.stats();
+        let p = probe.take_polls();
+        self.polls_ok &= p.iter().all(|p| p.ok);
+        if self.verbose {
+            println!("  {:>2}. {change}: {:.1} ms, {} packets, {} operations", self.k, took.as_secs_f64() * 1e3,
+                     s.packets - self.last.packets, s.ops - self.last.ops);
+            print_polls(p);
+            match probe.read(STATUS_REGS) {
+                Ok(v) => println!("      {}", status_line(v)),
+                Err(e) => self.failed = Some(e),
+            }
+        }
+        self.last = probe.stats();
+    }
+
+    /// The change after the last one failed with `e`: its polls and the
+    /// chip's status as it failed.
+    fn fail(&mut self, e: &device::Error, probe: &mut Probe<'_, Ctrl<Nusb>>) {
+        println!("  {:>2}. failed: {e}", self.k + 1);
+        print_polls(probe.take_polls());
+        print_status_after_error(probe.read(STATUS_REGS));
+    }
+
+    /// A configuration applied: a status read that failed is the error; a
+    /// retry it needed is said (Radio::apply_with).
+    fn done(&mut self, radio: &Radio) -> Result<()> {
+        if let Some(e) = self.failed.take() {
+            return Err(e.into());
+        }
+        // never silent: the apply needed its one retry
+        if let Some(retry) = radio.tx_quadrature_retry() {
+            println!("note: {retry}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

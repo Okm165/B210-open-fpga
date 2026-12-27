@@ -159,7 +159,7 @@ mod tests {
     /// before `b210 load`, not an error; only an absent board is.
     #[test]
     fn the_bootloader_is_a_state() {
-        let line = state(OnBus::Bootloader, || panic!("no firmware to ask")).unwrap();
+        let line = state(OnBus::Bootloader(usb::Bootloader::for_tests()), || panic!("no firmware to ask")).unwrap();
         assert!(line.contains("bootloader") && line.contains("b210 load"), "{line}");
         assert!(state(OnBus::Running, || Ok(4)).unwrap().starts_with('4'));
         assert!(state(OnBus::Absent, || panic!("no board")).is_err());
@@ -385,7 +385,7 @@ fn state(on_bus: OnBus, fx3: impl FnOnce() -> Result<u8>) -> Result<String> {
             "no B210 on USB: neither the firmware ({:04x}:{:04x}) nor the FX3 bootloader ({:04x}:{:04x})",
             usb::VID, usb::PID, usb::BOOT_VID, usb::BOOT_PID
         ),
-        OnBus::Bootloader => format!("bootloader: the FX3's ROM ({:04x}:{:04x}), no firmware yet; `b210 load IMAGE` \
+        OnBus::Bootloader(_) => format!("bootloader: the FX3's ROM ({:04x}:{:04x}), no firmware yet; `b210 load IMAGE` \
                                       loads the firmware, then the image", usb::BOOT_VID, usb::BOOT_PID),
         OnBus::Running => match fx3()? {
             n @ 1 => format!("{n}: firmware running, ready for an FPGA image (`b210 load IMAGE`)"),
@@ -426,7 +426,7 @@ fn main() -> Result<()> {
     }
     // `state` too: from the bootloader there is no firmware to open
     if let Cmd::State = cli.cmd {
-        println!("{}", state(usb::on_bus()?, || Ok(Board::open_unloaded(DEPTH_MS_DEFAULT)?.ctrl().fx3_state()?))?);
+        println!("{}", state(usb::on_bus()?, || Ok(Board::open_unidentified(DEPTH_MS_DEFAULT)?.raw().fx3_state()?))?);
         return Ok(());
     }
     // Buffering is planned before the endpoints open; commands that do not
@@ -440,13 +440,20 @@ fn main() -> Result<()> {
     if let Cmd::Capture { capture: c, .. } = &cli.cmd {
         writable(&c.out)?;
     }
-    // raw register access works on any image; everything else needs one of
-    // this host's protocol
-    let mut board = if matches!(cli.cmd, Cmd::Read { .. } | Cmd::Write { .. }) {
-        Board::open_unloaded(depth_ms)?
-    } else {
-        Board::open(depth_ms)?
-    };
+    // raw register access works on any image, on a board not identified;
+    // everything else needs an image of this host's protocol
+    if let Cmd::Read { addr } | Cmd::Write { addr, .. } = cli.cmd {
+        let mut board = Board::open_unidentified(depth_ms)?;
+        for w in board.warnings() {
+            eprintln!("b210: warning: {w}");
+        }
+        match cli.cmd {
+            Cmd::Write { value, .. } => board.raw().write(register_arg(addr, true)?, value)?,
+            _ => println!("{:08x}", board.raw().read(register_arg(addr, false)?)?),
+        }
+        return Ok(());
+    }
+    let mut board = Board::open(depth_ms)?;
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }
@@ -458,8 +465,7 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Load { .. } => unreachable!("handled above"),
         Cmd::State => unreachable!("handled above"),
-        Cmd::Read { addr } => println!("{:08x}", board.ctrl().read(register_arg(addr, false)?)?),
-        Cmd::Write { addr, value } => board.ctrl().write(register_arg(addr, true)?, value)?,
+        Cmd::Read { .. } | Cmd::Write { .. } => unreachable!("handled above"),
         Cmd::RxTest(a) => rx_test(&mut board, &a)?,
         Cmd::LoopTest(a) => loop_test(&mut board, &a)?,
         Cmd::Monitor { interval_ms } => monitor(&mut board, interval_ms)?,
@@ -485,7 +491,7 @@ fn load(image: &std::path::Path, firmware: Option<&std::path::Path>) -> Result<(
     let bytes = read_image(image)?;
     match usb::on_bus()? {
         OnBus::Running => println!("FX3 firmware: already running ({:04x}:{:04x})", usb::VID, usb::PID),
-        OnBus::Bootloader => {
+        OnBus::Bootloader(boot) => {
             let Some(firmware) = firmware else {
                 bail!("the FX3 runs its ROM bootloader and needs its firmware: --firmware FILE or {}=FILE \
                        (`scripts/toolchain.sh firmware` fetches it; `just load` passes scripts/env.sh's path)",
@@ -497,7 +503,7 @@ fn load(image: &std::path::Path, firmware: Option<&std::path::Path>) -> Result<(
                      firmware.display(), usb::FIRMWARE_SHA256, fw.bytes(), fw.chunks.len(), fw.entry,
                      t.elapsed().as_secs_f64());
             let t = Instant::now();
-            usb::download_firmware(&fw)?;
+            boot.download_firmware(&fw)?;
             println!("FX3 firmware: written to the bootloader and started ({:.2} s)", t.elapsed().as_secs_f64());
             let t = Instant::now();
             usb::wait_firmware(usb::FIRMWARE_BOOT_WAIT)?;
@@ -509,13 +515,13 @@ fn load(image: &std::path::Path, firmware: Option<&std::path::Path>) -> Result<(
         ),
     }
     // the FPGA may hold no image, or one of another protocol: not identified
-    let mut board = Board::open_unloaded(DEPTH_MS_DEFAULT)?;
+    let board = Board::open_unidentified(DEPTH_MS_DEFAULT)?;
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }
     let start = Instant::now();
     // identified once loaded: refused if not this project's or protocol
-    let i = board.load_fpga(&bytes)?;
+    let i = board.load(&bytes).map_err(|(e, _)| e)?.image();
     println!("loaded {} ({} bytes) in {:.1} s; {i}", image.display(), bytes.len(), start.elapsed().as_secs_f64());
     Ok(())
 }
@@ -630,7 +636,7 @@ fn burst_value(i: u64, k: usize) -> i16 {
 const BURST_COUNTERS: Counters = Counters { burst_ack: 1, overflow: 0, underflow: 0, late: 0, seq_error: 0, bad_packet: 0, rx_cdc_lost: 0 };
 
 fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
-    let (mut rx, mut tx) = board.split();
+    let (mut rx, mut tx) = board.split_unowned();
     let s = shape(a, rx.port_channels()?)?;
     let rate = board::sample_rate(&mut rx)?;
     s.check_bus_full_duplex(rate)?;
@@ -683,20 +689,17 @@ fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
 /// burst, LATE = a burst came after its time, SEQ_ERR / BAD_PKT = broken tx
 /// packets, cdc_lost = a design error, cmd_drop = malformed commands.
 fn monitor(board: &mut Board, interval_ms: u64) -> Result<()> {
-    let ctrl = board.ctrl();
     // fast enough to see a burst or a fault; the 17 reads per line take a
     // few microseconds of the bus, so even 50 ms costs nothing
     let interval = Duration::from_millis(interval_ms.max(50));
     let ring = |used: u32, words: u32| 100.0 * used as f64 / words as f64;
-    let mut last = board::health(ctrl)?;
-    ctrl.write(regs::RX_HWM, 0)?;
-    ctrl.write(regs::TX_HWM, 0)?;
+    let mut last = board.health()?;
+    board.clear_ring_marks()?;
     println!("lock clk  rate MS/s  rx ring % (max)  tx ring % (max)  OVERFLOW UNDERFLOW LATE SEQ_ERR BURST_ACK BAD_PKT cdc_lost cmd_drop");
     loop {
         std::thread::sleep(interval);
-        let h = board::health(ctrl)?;
-        ctrl.write(regs::RX_HWM, 0)?;
-        ctrl.write(regs::TX_HWM, 0)?;
+        let h = board.health()?;
+        board.clear_ring_marks()?;
         let rise = h.counters.since(last.counters).words();
         let d: [u32; 8] = std::array::from_fn(|i| if i < 7 { rise[i] } else { h.cmd_dropped.wrapping_sub(last.cmd_dropped) });
         println!("{:>4} {:>3}  {:>9.3}  {:>6.1} ({:>5.1})   {:>6.1} ({:>5.1})   {:>8} {:>9} {:>4} {:>7} {:>9} {:>7} {:>8} {:>8}{}",
@@ -709,7 +712,7 @@ fn monitor(board: &mut Board, interval_ms: u64) -> Result<()> {
         if h.time <= last.time && h.status.sample_running() {
             println!("  the sample tick did not advance ({} -> {}) with the clock reported running", last.time, h.time);
         }
-        for e in ctrl.drain_events() {
+        for e in board.rx().drain_events() {
             println!("  event {} +{} at tick {}", e.code, e.count, e.time);
         }
         last = h;
@@ -774,14 +777,13 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     // what the recording states of the radio: the LO, gains and bandwidth
     // the chip holds, read back (not the configuration asked for)
     let rx_back = if c.source == RxSource::Radio { Some(board.rx_readback()?) } else { None };
-    let hw = format!("Ettus Research USRP B210 (AD9361), open FPGA image{}",
-                     board.image().map_or(String::new(), |i| format!(" {i}")));
+    let hw = format!("Ettus Research USRP B210 (AD9361), open FPGA image {}", board.image());
     if c.prbs && chip_test != Test::Prbs {
         bail!("--prbs checks the AD9361's BIST PRBS, but its test mode is {}: `b210-radio test CONFIG prbs` first",
               chip_test.name().unwrap_or("none"));
     }
     let origin = quality::Origin::of(&c.source.to_string(), chip_test.name());
-    let (mut rx, mut tx) = board.split();
+    let (mut rx, mut tx) = board.split_unowned();
     let measured = board::settled_rate(&mut rx, rate)?;
     s.check_bus(rate)?;
     println!("sample rate {rate:.3} Hz (the AD9361's registers); the FPGA counts {:.0} kS/s", measured / 1e3);

@@ -115,7 +115,8 @@ fn main() -> Result<()> {
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }
-    let mut radio = board.bring_up().map_err(|(e, _)| e)?;
+    // each gain is then applied to it: only the gain changes
+    let mut radio = board.bring_up(&base).map_err(|(e, _)| e)?;
     let s = Shape::new(Format::Sc12, StreamChannels::Ch0);
     // peak: the strongest component outside DC, a TONE (30 dB over the
     // floor bin) or not; "over" is how far its bin stands over the floor

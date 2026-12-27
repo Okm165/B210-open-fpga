@@ -213,7 +213,7 @@ fn describe(ops: &[Op]) -> String {
 }
 
 impl<E: Exec> Spi<E> {
-    pub fn new(ctrl: E) -> Self {
+    pub(crate) fn new(ctrl: E) -> Self {
         Spi { ctrl, queue: Vec::with_capacity(proto::MAX_OPS), values: Vec::new(), failed: None, polls: Vec::new(), stats: Stats::default() }
     }
 
@@ -595,6 +595,11 @@ impl<E: Exec> Device<E> {
     /// The transport back (every public call leaves nothing queued).
     pub fn into_ctrl(self) -> E {
         self.spi.into_ctrl()
+    }
+
+    /// A probe of the chip (its bus counts, polls and registers).
+    pub fn probe(&mut self) -> Probe<'_, E> {
+        Probe(&mut self.spi)
     }
 
     /// The configuration the chip holds, if known.

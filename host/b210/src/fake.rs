@@ -73,7 +73,7 @@ use std::time::Duration;
 
 /// The FPGA's registers as docs/PROTOCOL.md section 6 lists them (the
 /// fake's own reading, compared with fpga/rtl/regs.v below).
-pub(crate) mod map {
+pub mod map {
     pub const ID: u16 = 0x000;
     /// "B210" in ASCII, high byte first.
     pub const ID_VALUE: u32 = 0x4232_3130;
@@ -162,7 +162,7 @@ mod ad {
 }
 
 /// The fault plan; every count is 1-based, from the model's creation.
-pub(crate) struct Faults {
+pub struct Faults {
     pub speed: Option<Speed>,
     pub max_packet: usize,
     /// Whether the RF synthesizer programmed by tune n (n = 1, 2, ...: each
@@ -255,7 +255,7 @@ struct Stream {
 }
 
 /// The FPGA (and the AD9361's registers) behind the fake endpoints.
-pub(crate) struct Model {
+pub struct Model {
     pub faults: Faults,
     /// Every register WRITE executed, in order.
     pub writes: Vec<(u16, u32)>,
@@ -336,7 +336,7 @@ enum Source {
 }
 
 /// The fake's handle for a test: the model, shared with the endpoints.
-pub(crate) type Handle = Arc<Mutex<Model>>;
+pub type Handle = Arc<Mutex<Model>>;
 
 impl Model {
     pub fn new(faults: Faults) -> Model {
@@ -854,7 +854,7 @@ fn pack(format: Format, values: &[i16]) -> Vec<u8> {
 /// The model, also after a test's failed assertion poisoned its lock: the
 /// board's drop (STOP, mute) still runs, and the test reports its own
 /// failure instead of a panic inside a drop.
-pub(crate) fn lock(model: &Handle) -> MutexGuard<'_, Model> {
+pub fn lock(model: &Handle) -> MutexGuard<'_, Model> {
     model.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -876,7 +876,7 @@ struct Queued {
 }
 
 /// One fake bulk endpoint.
-pub(crate) struct FakePipe {
+pub struct FakePipe {
     ep: Ep,
     model: Handle,
     queue: VecDeque<Queued>,
@@ -986,7 +986,7 @@ impl Pipe for FakePipe {
 }
 
 /// The fake device: its speed and vendor requests.
-pub(crate) struct Fake {
+pub struct Fake {
     model: Handle,
 }
 
@@ -1019,7 +1019,7 @@ impl Transport for Fake {
 
 /// A fake board's endpoints, `depth` transfers per data direction, and
 /// the model behind them.
-pub(crate) fn link(faults: Faults, depth: usize) -> (Link<Fake>, Handle) {
+pub fn link(faults: Faults, depth: usize) -> (Link<Fake>, Handle) {
     let model = Arc::new(Mutex::new(Model::new(faults)));
     let pipe = |ep| FakePipe { ep, model: Arc::clone(&model), queue: VecDeque::new() };
     let link = Link { tx: pipe(Ep::Tx), rx: pipe(Ep::Rx), cmd: pipe(Ep::Cmd), rsp: pipe(Ep::Rsp), transport: Fake { model: Arc::clone(&model) }, depth, warnings: Vec::new() };

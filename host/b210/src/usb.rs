@@ -18,8 +18,9 @@
 //! and is discarded. Completions wake the wait through the kernel's event:
 //! nothing polls.
 //!
-//! Before any of that, [`load_firmware`] brings the FX3 from its ROM
-//! bootloader to Ettus's stock firmware (section "FX3 boot" below).
+//! Before any of that, [`Bootloader::load_firmware`] (on the token
+//! [`on_bus`] gives) brings the FX3 from its ROM bootloader to Ettus's
+//! stock firmware (section "FX3 boot" below).
 //!
 //! The device is reached through [`Transport`] (vendor requests, the speed)
 //! and [`Pipe`] (one bulk endpoint: buffers, submit, wait, cancel): [`Nusb`]
@@ -599,7 +600,7 @@ impl<T: Transport> Ctrl<T> {
 
     /// Load an FPGA image (the .bin the build writes) and start the bus.
     /// The image answers only once its clocks run: [`Ctrl::sync`] waits for
-    /// that (`board::Board::load_fpga` does both).
+    /// that (`board::Board::load` does both).
     pub fn load_fpga(&mut self, image: &[u8]) -> Result<()> {
         self.transport.vendor_out(VREQ_FPGA_CONFIG, &[0])?;
         self.wait_state(STATE_FPGA_READY, FX3_READY_WAIT)?;
@@ -964,13 +965,52 @@ pub const FIRMWARE_ENV: &str = "B210_FIRMWARE";
 pub const FIRMWARE_SHA256: &str = "cc8e4bc968d91d1a67c63871ce5b2c1613c49676fe363bf2f6e336059899ae5c";
 
 /// What is on the bus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum OnBus {
     /// 2500:0020 with the stock firmware running.
     Running,
-    /// The FX3 ROM bootloader, waiting for firmware.
-    Bootloader,
+    /// The FX3 ROM bootloader, waiting for firmware: the token that
+    /// downloads it.
+    Bootloader(Bootloader),
     Absent,
+}
+
+/// The FX3's ROM bootloader, as `on_bus` found it: firmware is downloaded
+/// through it and nothing else (h6-design 2.3 #22). It is not made outside
+/// this module, and there is no download without it:
+///
+/// ```compile_fail,E0603
+/// let _ = b210::usb::Bootloader(());
+/// ```
+///
+/// ```compile_fail,E0603
+/// fn load(image: &b210::usb::FirmwareImage) { let _ = b210::usb::download_firmware(image); }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct Bootloader(());
+
+impl Bootloader {
+    /// A token for tests of what is printed for each state.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn for_tests() -> Bootloader {
+        Bootloader(())
+    }
+
+    /// Write `image` into the bootloader's RAM and jump to it. Returns once
+    /// the jump is sent; the firmware is not up yet (see [`wait_firmware`]).
+    pub fn download_firmware(self, image: &FirmwareImage) -> Result<()> {
+        download_firmware(image)
+    }
+
+    /// Bring the FX3 from its ROM bootloader to the stock firmware: verify
+    /// and parse `hex`, download it, start it and wait up to
+    /// [`FIRMWARE_BOOT_WAIT`] for 2500:0020.
+    pub fn load_firmware(self, hex: &Path) -> Result<()> {
+        let image = read_firmware(hex)?;
+        download_firmware(&image)?;
+        wait_firmware(FIRMWARE_BOOT_WAIT)
+    }
 }
 
 fn firmware_running(d: &nusb::DeviceInfo) -> bool {
@@ -992,7 +1032,7 @@ pub fn on_bus() -> Result<OnBus> {
             return Ok(OnBus::Running);
         }
         if in_bootloader(&d) {
-            found = OnBus::Bootloader;
+            found = OnBus::Bootloader(Bootloader(()));
         }
     }
     Ok(found)
@@ -1157,9 +1197,8 @@ fn boot_write(device: &nusb::Device, addr: u32, data: &[u8]) -> Result<()> {
     Ok(device.control_out(c, BOOT_WRITE_TIMEOUT).wait()?)
 }
 
-/// Write `image` into the bootloader's RAM and jump to it. Returns once the
-/// jump is sent; the firmware is not up yet (see [`wait_firmware`]).
-pub fn download_firmware(image: &FirmwareImage) -> Result<()> {
+/// `Bootloader::download_firmware`.
+fn download_firmware(image: &FirmwareImage) -> Result<()> {
     let info = nusb::list_devices().wait()?.find(in_bootloader).ok_or(Error::NoBootloader)?;
     let device = open_device(&info)?;
     for (addr, data) in &image.chunks {
@@ -1190,14 +1229,6 @@ pub fn wait_firmware(limit: Duration) -> Result<()> {
     }
 }
 
-/// Bring the FX3 from its ROM bootloader to the stock firmware: verify and
-/// parse `hex`, download it, start it and wait up to
-/// [`FIRMWARE_BOOT_WAIT`] for 2500:0020.
-pub fn load_firmware(hex: &Path) -> Result<()> {
-    let image = read_firmware(hex)?;
-    download_firmware(&image)?;
-    wait_firmware(FIRMWARE_BOOT_WAIT)
-}
 
 #[cfg(test)]
 mod tests {
