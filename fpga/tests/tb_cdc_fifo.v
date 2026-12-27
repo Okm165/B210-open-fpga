@@ -110,6 +110,22 @@ module tb_cdc_fifo;
     $finish;
   end
   initial begin #50_000_000; $display("RESULT: FAIL (timeout at %0d of %0d)", rn, N); $finish; end
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t", t_err);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
+  end
 endmodule
 
 `default_nettype wire

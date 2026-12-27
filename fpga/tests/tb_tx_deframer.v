@@ -42,6 +42,13 @@
 //     tx_deframer must leave s_valid 0 and r_take 0 the cycle after, the
 //     counters unchanged; the model drops its pending entries and closes
 //     its burst, and everything after is checked as before (cov_reset).
+//   - sample-path reset in flight (path_rst, b210's x_rst): with a burst's
+//     first packet stalled, path_rst high must drop s_valid at the next
+//     edge, skip the rest of that packet and start no other while it is
+//     high, counters unchanged; the burst's next packet, sent meanwhile,
+//     waits in the ring and after path_rst falls is an orphan (bad + 1):
+//     no part of a burst open at a sample-path reset plays afterwards
+//     (cov_path).
 //
 // tx_deframer has no overflow-on-last-packet logic: OVERFLOW is an rx-only
 // flag (PROTOCOL.md 2) and is ignored on a tx packet. The bench sends one
@@ -63,6 +70,8 @@
 //          START_OF_BURST + END_OF_BURST makes a plain END_OF_BURST entry.
 // FAULT 4: the header-only START_OF_BURST rule disabled (`sob_empty`
 //          forced 0): such a packet is accepted and opens a burst.
+// FAULT 5: the sample-path reset ignored (path_rst forced 0 inside the
+//          deframer): the stalled burst plays on after it.
 `timescale 1ns/1ps
 `default_nettype none
 
@@ -81,12 +90,12 @@ module tb_tx_deframer;
   wire [31:0] r_data, bad_packets, seq_errors;
   wire [63:0] s_at;
   wire [47:0] s_data;
-  reg         w_valid = 0, w_last = 0, s_full = 1;
+  reg         w_valid = 0, w_last = 0, s_full = 1, path_rst = 0;
   reg  [31:0] w_data = 0;
-  packet_fifo #(.AW(14), .MAX(4096)) ring (.clk(clk), .rst(rst), .w_room(w_room), .w_valid(w_valid),
+  packet_fifo #(.AW(14), .MAX(4096)) ring (.clk(clk), .rst(rst), .w_cancel(1'b0), .w_room(w_room), .w_valid(w_valid),
     .w_last(w_last), .w_data(w_data), .w_used(), .r_avail(r_avail), .r_data(r_data),
     .r_last(r_last), .r_take(r_take), .r_used());
-  tx_deframer dut (.clk(clk), .rst(rst), .r_avail(r_avail), .r_data(r_data), .r_last(r_last), .r_take(r_take),
+  tx_deframer dut (.clk(clk), .rst(rst), .path_rst(path_rst), .r_avail(r_avail), .r_data(r_data), .r_last(r_last), .r_take(r_take),
     .s_valid(s_valid), .s_full(s_full), .s_present(s_present), .s_sob(s_sob), .s_eob(s_eob),
     .s_timed(s_timed), .s_at(s_at), .s_data(s_data),
     .bad_packets(bad_packets), .seq_errors(seq_errors));
@@ -446,11 +455,55 @@ module tb_tx_deframer;
     end
   endtask
 
+  // sample-path reset in flight (see the header)
+  integer cov_path = 0, k_p;
+  task path_rst_case;
+    reg [115:0] pe;
+    begin
+      while (r_avail || dut.state != S_IDLE) @(posedge clk);
+      repeat (100) @(posedge clk);
+      if (qr != qw) begin
+        errors = errors + 1; $display("%0t before the sample-path reset: %0d expected entries never came", $time, qw - qr);
+      end
+      hold_full = 1;
+      good(1, 3, 300, 1, 0, 1, 16'h2468, 64'h0000_00CD_0000_0000);    put_pkt;
+      while (!(s_valid && s_full && qw - qr > 1)) @(posedge clk);
+      bad0 = bad_packets; seq0 = seq_errors;
+      #1 path_rst = 1;
+      @(posedge clk); #1;
+      if (s_valid !== 1'b0) begin errors = errors + 1; $display("%0t sample-path reset: s_valid still high", $time); end
+      // the model: the burst's pending entries never come, the burst is closed
+      while (qr != qw) begin
+        pe = q[qr % QN]; qr = qr + 1;
+        if (pe[115] && pe[114] && pe[112]) exp_sobt = exp_sobt - 1;
+        else if (pe[115] && pe[114]) exp_sobu = exp_sobu - 1;
+      end
+      m_burst = 0;
+      // the burst's next packet, sent during the reset: an orphan (the model counts it)
+      good(1, 3, 40, 0, 1, 0, 16'h2469, 64'd0);                         put_pkt;
+      for (k_p = 0; k_p < 400; k_p = k_p + 1) begin
+        @(posedge clk); #1;
+        if (s_valid || (dut.state != S_IDLE && dut.state != S_SKIP)) begin
+          errors = errors + 1; k_p = 400;
+          $display("%0t sample-path reset: s_valid %b state %0d (a packet begun)", $time, s_valid, dut.state);
+        end
+      end
+      if (bad_packets !== bad0 || seq_errors !== seq0 || !r_avail) begin
+        errors = errors + 1;
+        $display("%0t sample-path reset: bad %0d/%0d seq %0d/%0d, next packet waiting %b", $time, bad_packets, bad0,
+                 seq_errors, seq0, r_avail);
+      end
+      path_rst = 0; hold_full = 0;
+      cov_path = cov_path + 1;
+    end
+  endtask
+
   initial begin
     wait (!rst);
     directed;
     for (i = 0; i < N / 2; i = i + 1) begin gen; put_pkt; end
     reset_case;
+    path_rst_case;
     for (i = N / 2; i < N; i = i + 1) begin gen; put_pkt; end
     all_sent = 1;
   end
@@ -499,6 +552,7 @@ module tb_tx_deframer;
   end
   initial if (FAULT == 3) begin force dut.open = 0; force dut.abort = 0; end
   initial if (FAULT == 4) force dut.sob_empty = 0;
+  initial if (FAULT == 5) force dut.path_rst = 0;
 
   // -- drain and verdict ------------------------------------------------------------------
   integer idle;
@@ -543,6 +597,7 @@ module tb_tx_deframer;
     if (cov_ovf == 0)   begin errors = errors + 1; $display("coverage: no tx packet with OVERFLOW"); end
     if (bad_packets == 0) begin errors = errors + 1; $display("coverage: no BAD packet"); end
     if (cov_reset != 1) begin errors = errors + 1; $display("coverage: the reset in flight did not run"); end
+    if (cov_path != 1) begin errors = errors + 1; $display("coverage: the sample-path reset in flight did not run"); end
     if (state_seen[S_IDLE] !== 1'b1)     begin errors = errors + 1; $display("coverage: state IDLE never entered"); end
     if (state_seen[S_HEAD] !== 1'b1)     begin errors = errors + 1; $display("coverage: state HEAD never entered"); end
     if (state_seen[S_CHECK] !== 1'b1)    begin errors = errors + 1; $display("coverage: state CHECK never entered"); end
@@ -556,6 +611,22 @@ module tb_tx_deframer;
              cov_cut_open, cov_cut_eob, cov_hdr_abort, cov_sob_empty, cov_reset);
     $display("RESULT: %0s", errors == 0 ? "PASS" : "FAIL");
     $finish;
+  end
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t", t_err);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
   end
 endmodule
 

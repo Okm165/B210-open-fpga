@@ -297,6 +297,22 @@ module tb_fx3_master;
     $display("RESULT: %0s", fx3.errors + errors == 0 ? "PASS" : "FAIL");
     $finish;
   end
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors + fx3.errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t", t_err);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
+  end
 endmodule
 
 `default_nettype wire

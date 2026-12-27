@@ -15,10 +15,15 @@
 // expectation: the reference queue counts the words offered and the packets
 // closed by a `last` mark.
 //
-// The writer never presents a word for a packet that does not fit whole
-// (queue length + packet length <= ROOM, the module's room), so the queue
-// never holds more than ROOM words; if a word is presented with no room the
-// bench fails, which is the writer's side of the room promise. The reader behaves like fx3_master: it
+// The writer is exactly as strict as the module's contract and no more: it
+// checks w_room only in the cycle of a packet's first word, then writes the
+// whole packet (up to MAX words) whatever the room says. The bench fails if
+// a packet is begun without room (the writer's side of the promise) or if a
+// word is ever lost because the memory is full (the module's side: such a
+// packet always fits, for every depth >= MAX).
+// Every eighth random packet is abandoned part-way with w_cancel (on some a
+// word is presented at the cancelling edge too): its words must vanish, the
+// whole packets before it stay. The reader behaves like fx3_master: it
 // starts only on r_avail, then takes a packet one word per cycle to its
 // `last`, never pausing inside one - a packet whose words are not all there
 // when it starts, or that runs out mid-way, is a failure of the whole-packet
@@ -59,21 +64,22 @@
 module tb_packet_fifo;
   parameter AW = 9, MAX = 256, N = 300, SEED = 1, GAPS = 1, FAULT = 0;
   localparam DEPTH = 1 << AW;
-  localparam ROOM  = (DEPTH - MAX) > MAX ? (DEPTH - MAX) : MAX;   // as the module
+  // as the module's header states it
+  localparam ROOM  = (DEPTH - MAX) >= MAX ? (DEPTH - MAX) : (DEPTH - MAX + 1);
   localparam QN    = 1 << 16;         // reference queue, more than 2 * depth
 
   reg clk = 0;
   always #5 clk = ~clk;
   reg rst = 1;
 
-  reg         w_valid = 0, w_last = 0, r_take = 0;
+  reg         w_valid = 0, w_last = 0, r_take = 0, w_cancel = 0;
   reg  [31:0] w_data = 0;
   wire        w_room, r_avail, r_last;
   wire [31:0] r_data;
   wire [AW:0] w_used, r_used;
 
   packet_fifo #(.AW(AW), .MAX(MAX)) dut (.clk(clk), .rst(rst),
-    .w_valid(w_valid), .w_last(w_last), .w_data(w_data), .w_room(w_room), .w_used(w_used),
+    .w_cancel(w_cancel), .w_valid(w_valid), .w_last(w_last), .w_data(w_data), .w_room(w_room), .w_used(w_used),
     .r_take(r_take), .r_avail(r_avail), .r_last(r_last), .r_data(r_data), .r_used(r_used));
 
   integer errors = 0, seed = SEED, rseed = SEED + 1000;
@@ -95,7 +101,7 @@ module tb_packet_fifo;
   integer    phase = 0;               // 0 corners, 1 random packets, 2 done
   reg        busy = 0;                // the reader is inside a packet
   reg        overrun = 0;             // the writer breaks its room promise on purpose
-  integer    resets = 0, reset_lost = 0;
+  integer    resets = 0, reset_lost = 0, cancels = 0;
   integer    mc1 = 0, mc2 = 0, mc3 = 0; // mc as it was 1, 2, 3 samples ago
   localparam LATENCY = 3;             // packet_fifo's header: commit, fetch, buffer
 
@@ -117,11 +123,13 @@ module tb_packet_fifo;
     end
     if (busy && !r_avail) err("the reader ran out of words inside a packet");
     // the transfers at this edge
-    if (w_valid && mn >= ROOM && !overrun) err("a word was written with no room left for it");
-    if (w_valid && mn < DEPTH) begin
+    if (w_valid && mn >= ROOM && !overrun && mw == mc) err("a packet was begun with no room left for it");
+    if (w_valid && mn >= DEPTH && !overrun && !w_cancel) err("a word was lost: the packet did not fit");
+    if (w_valid && mn < DEPTH && !w_cancel) begin
       mq[mw % QN] = {w_last, w_data}; mw = mw + 1; mn = mn + 1;
       if (w_last) mc = mw;
     end
+    if (w_cancel) begin mn = mn - (mw - mc); mw = mc; cancels = cancels + 1; end
     if (r_take && r_avail) begin
       if (mr == mc) begin err("a read was taken with no word of a complete packet"); end
       else begin mr = mr + 1; mn = mn - 1; end
@@ -229,14 +237,16 @@ module tb_packet_fifo;
     r_take = 0;
 
     // overrun: DEPTH + 4 one-word packets, no reads; the memory keeps DEPTH
-    overrun = 1;
+    // (the writer breaks its promise on purpose: packet_fifo's own
+    // simulation check of it is off for this phase)
+    overrun = 1; dut.sim_contract_off = 1;
     for (j = 0; j < DEPTH + 4; j = j + 1) begin
       @(negedge clk);
       w_valid = 1; w_last = 1; w_data = {16'hF200, j[15:0]};
     end
     @(negedge clk);
     w_valid = 0; w_last = 0;
-    overrun = 0;
+    overrun = 0; dut.sim_contract_off = 0;
     @(negedge clk);
     if (w_used !== DEPTH || r_used !== DEPTH) begin err("used after an overrun"); $display("  %0d, %0d expected", w_used, DEPTH); end
     if (mn != DEPTH) err("the reference queue after an overrun");
@@ -253,13 +263,15 @@ module tb_packet_fifo;
     for (sent = 0; sent < N; sent = sent + 1) begin
       len = rnd(4) == 0 ? MAX : rnd(4) == 0 ? 1 + rnd(3) : 1 + rnd(MAX);
       @(negedge clk);
-      while (mn + len > ROOM) @(negedge clk);     // the whole packet must fit
+      // the contract: room in the cycle of the first word, nothing more
+      while (!w_room) @(negedge clk);
       for (w = 0; w < len; w = w + 1) begin
         if (GAPS && rnd(3) == 0) begin
           w_valid = 0;
           repeat (1 + rnd(3)) @(negedge clk);
         end
-        if (resets == 0 && sent >= N / 2 && w == len / 2 && mc > mr) begin
+        // (a depth of MAX takes a packet only when empty: none is queued)
+        if (resets == 0 && sent >= N / 2 && w == len / 2 && (mc > mr || DEPTH == MAX)) begin
           // reset mid-packet, whole packets queued: the FIFO and the
           // reference queue empty, this packet is abandoned
           rst = 1; w_valid = 0; w_last = 0; r_take = 0; phase = 3;
@@ -272,6 +284,13 @@ module tb_packet_fifo;
           end
           phase = 1; resets = 1;
           w = len;                      // the next packet starts fresh
+        end else if (sent % 8 == 3 && w == len / 2) begin
+          // abandon this packet: its words so far vanish (a word presented
+          // at the cancelling edge too, on every other one)
+          w_valid = sent % 16 == 3; w_last = 0; w_data = {pseq[15:0], 16'hCCCC}; w_cancel = 1;
+          @(negedge clk);
+          w_cancel = 0;
+          w = len;
         end else begin
           w_valid = 1; w_last = w == len - 1; w_data = {pseq[15:0], w[15:0]};
           @(negedge clk);
@@ -289,7 +308,9 @@ module tb_packet_fifo;
     if (mn != 0) err("words left in the FIFO");
     if (mw != mr) err("words written and read differ");
     if (resets != 1) err("the mid-packet reset never happened");
-    $display("%0d packets, %0d words, most held %0d of %0d, reset with %0d words in", sent, mw, held_max, MAX, reset_lost);
+    if (cancels == 0) err("no packet was cancelled");
+    $display("%0d packets, %0d words, most held %0d of %0d (room %0d), reset with %0d words in, %0d cancelled",
+             sent, mw, held_max, DEPTH, ROOM, reset_lost, cancels);
     $display("RESULT: %0s", errors == 0 ? "PASS" : "FAIL");
     $finish;
   end
@@ -300,6 +321,22 @@ module tb_packet_fifo;
     errors = errors + 1; $display("%0t timeout at word %0d", $time, mw);
     $display("RESULT: %0s", errors == 0 ? "PASS" : "FAIL");
     $finish;
+  end
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t", t_err);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
   end
 endmodule
 

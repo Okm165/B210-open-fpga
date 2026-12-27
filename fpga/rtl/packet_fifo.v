@@ -24,19 +24,28 @@
 // Write side:
 //   w_valid, w_data, w_last   one word; w_last marks a packet's last word.
 //   w_room   there is room for one more packet: the FIFO holds fewer than
-//            ROOM words, where ROOM = MAX when the depth is 2*MAX or less
-//            and depth - MAX when it is deeper (deeper than 2*MAX, a FIFO
-//            buffers several packets and the room is what is left for one
-//            more). Check it in the cycle before the first word of a packet
-//            (or with it); a packet has at most MAX words, so it then always
-//            fits - the FIFO holds 2*MAX - 1 words at most when
-//            depth <= 2*MAX and depth - 1 at most otherwise.
-//            A word is taken at an edge with w_valid && w_room. The room
-//            check is the writer's promise, as it was in the two-clock
-//            version; the module takes a word with w_valid as long as the
-//            memory has a slot (fewer than 2^AW words in), which a writer
-//            that keeps its promise never reaches, and a writer that breaks
-//            it loses the word rather than writing over an unread one.
+//            ROOM words. ROOM = depth - MAX when the depth is 2*MAX or more
+//            (a FIFO that buffers several packets: the room is what is left
+//            for one more) and depth - MAX + 1 below that (depth MAX: room
+//            only when empty). Check it in the cycle before the first word
+//            of a packet (or with it), with no earlier word still to be
+//            presented; a packet has at most MAX words, so it then always
+//            fits: the FIFO holds at most ROOM - 1 + MAX <= depth words, for
+//            every depth >= MAX (the elaboration refuses a smaller one).
+//            With a depth of 2*MAX or more the check may also be made with
+//            the previous packet's last word still in flight (rx_framer,
+//            command): ROOM + MAX <= depth. What a packet needs, exactly,
+//            is at most depth - MAX words in at its first word. The room check is the writer's promise, as it
+//            was in the two-clock version; the module takes a word with
+//            w_valid as long as the memory has a slot (fewer than 2^AW
+//            words in), which a writer that keeps its promise never
+//            reaches, and a writer that breaks it loses the word rather
+//            than writing over an unread one.
+//   w_cancel the packet being written is abandoned: at an edge with
+//            w_cancel its words written so far (and a word presented at that
+//            edge) are discarded, as if never written; whole packets are not
+//            touched. A packet was never visible before its last word, so
+//            the reader cannot notice.
 //   w_used   words in the FIFO in this cycle, before this cycle's write; a
 //            high-water register can follow it.
 //   A packet must be written whole: no other packet's words in between.
@@ -79,6 +88,9 @@
 // never read and written at the same address in the same cycle.
 //
 // Reset: synchronous, one clock, active high; it empties the FIFO.
+//
+// In simulation (not SYNTHESIS, not FORMAL) the module also checks its
+// writer's contract and ends the run if it is broken (at the end).
 `default_nettype none
 
 module packet_fifo #(
@@ -90,6 +102,7 @@ module packet_fifo #(
   // write side
   input  wire          w_valid,
   input  wire          w_last,
+  input  wire          w_cancel, // abandon the packet being written
   input  wire [31:0]   w_data,
   output wire          w_room,   // room for a whole more packet
   output wire [AW:0]   w_used,   // words in the FIFO
@@ -101,9 +114,10 @@ module packet_fifo #(
   output wire [AW:0]   r_used
 );
   localparam DEPTH = 1 << AW;
-  // room for one more packet: the whole depth less one packet, but never
-  // less than one packet itself (a depth of 2*MAX or less holds one)
-  localparam ROOM  = (DEPTH - MAX) > MAX ? (DEPTH - MAX) : MAX;
+  // room for one more packet: the whole depth less one packet; below a
+  // depth of 2*MAX, one word more (so that ROOM - 1 + MAX <= DEPTH holds,
+  // and a depth of MAX takes a packet when empty)
+  localparam ROOM  = (DEPTH - MAX) >= MAX ? (DEPTH - MAX) : (DEPTH - MAX + 1);
   generate if (MAX > DEPTH) begin : max_exceeds_depth
     initial begin $display("packet_fifo: MAX %0d > depth %0d", MAX, DEPTH); $finish; end
   end endgenerate
@@ -141,14 +155,47 @@ module packet_fifo #(
     if (rst) begin
       wp <= 0; wc <= 0; ra <= 0; rp <= 0; q_valid <= 0; count <= 0;
     end else begin
-      wp <= wp + w_en;
-      if (w_en && w_last) wc <= wp + 1;           // the packet is whole
+      wp <= w_cancel ? wc : wp + w_en;
+      if (w_en && w_last && !w_cancel) wc <= wp + 1;   // the packet is whole
       ra <= ra + fetch;
       q_valid <= fetch;
       rp <= rp + take;
       count <= kept + q_valid;
     end
   end
+
+`ifndef SYNTHESIS
+`ifndef FORMAL
+  // Simulation only: the writer's side of the promise, checked at every
+  // instance in every bench (fpga/formal proves the module's side). When a
+  // packet's first word is presented, at most DEPTH - MAX words may be in,
+  // so that a packet of MAX words fits; and no packet is longer than MAX.
+  // (A writer that checks w_room as above meets the first: ROOM - 1 <=
+  // DEPTH - MAX; with one word of its previous packet still in flight, as
+  // rx_framer and command do, ROOM <= DEPTH - MAX, true for DEPTH >= 2 MAX.)
+  // A bench whose writer breaks it ends at once with RESULT: FAIL, whatever
+  // else it checks: a wrong room check that never overflows this FIFO is
+  // still wrong. sim_contract_off: a bench that breaks it on purpose.
+  reg        sim_contract_off = 0;
+  reg        sim_mid = 0;
+  integer    sim_len = 0;
+  always @(posedge clk) begin
+    if (rst || w_cancel) begin sim_mid <= 0; sim_len = 0; end
+    else if (w_valid) begin
+      if (!sim_mid && used > DEPTH - MAX && !sim_contract_off) begin
+        $display("RESULT: FAIL (%m: a packet begun with %0d words in, more than depth - MAX = %0d)", used, DEPTH - MAX);
+        $finish;
+      end
+      sim_len = w_last ? 0 : sim_len + 1;
+      if (sim_len >= MAX && !sim_contract_off) begin
+        $display("RESULT: FAIL (%m: a packet longer than MAX = %0d words)", MAX);
+        $finish;
+      end
+      sim_mid <= !w_last;
+    end
+  end
+`endif
+`endif
 endmodule
 
 `default_nettype wire

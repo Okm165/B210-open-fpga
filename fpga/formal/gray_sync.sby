@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# gray_sync: b == gray2bin(g_in 4 clocks ago), for every input (scripts/formal.sh)
+# k-induction (smtbmc): the state is a function of the last 4 inputs, so
+# the property is inductive at depth 5; PDR has to rediscover the XOR
+# chains and does not finish in minutes.
+[tasks]
+w16
+w64
+cover
+
+[options]
+w16: mode prove
+w64: mode prove
+cover: mode cover
+depth 6
+
+[engines]
+smtbmc yices
+
+[script]
+w16: read -formal -D W_=16 gray_sync.v gray_sync_props.sv
+w64: read -formal -D W_=64 gray_sync.v gray_sync_props.sv
+cover: read -formal -D W_=16 gray_sync.v gray_sync_props.sv
+prep -top gray_sync_props
+
+[files]
+fpga/rtl/gray_sync.v
+fpga/formal/gray_sync_props.sv

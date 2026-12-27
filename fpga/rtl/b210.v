@@ -60,16 +60,28 @@
 // srst falls, and the bus side's tx entries wait in the crossing.
 //
 // The sample clock lost (status bit 1 falls 10.24 us after DATA_CLK
-// stops), RESETB written 0, or a bus reset ends a running rx stream: while
-// x_rst is high rx_framer is held stopped and fed zero sample times, so the
-// packet in progress is completed with zeros and the stream closes with
-// its END_OF_BURST packet (as for a stop write, PROTOCOL.md 3.2); x_rst
-// stays high until the framer is idle (that needs ring room, i.e. a host
-// that reads). A start while x_rst is high ends at once: an untimed one in
-// a header-only START + END_OF_BURST packet, a timed one with no packet
-// (rx_framer's rules for a stop before the first sample). The next stream starts clean on the restarted
-// clock, with the time back at 0 (srst). A tx burst's entries in the
-// crossing are lost; the rest of it waits in the tx ring for the clock.
+// stops) or RESETB written 0 ends a running rx stream: while x_rst is high
+// rx_framer is held stopped (`lost`): a data packet it has begun is
+// abandoned in the rx ring and counted as dropped (OVERFLOW), and the
+// stream closes with a header-only END_OF_BURST, carrying OVERFLOW if a
+// packet was abandoned (PROTOCOL.md 3.2); no sample time the radio did not
+// deliver is sent. (A bus reset is not this case: rst resets the framer
+// and both rings with the rest of the bus side, so a running stream ends
+// with no packet and the rings' contents are gone.) It
+// is fed zero sample times meanwhile, only so that a packet being dropped
+// for lack of room or a stream waiting at its start can finish; x_rst stays
+// high until the framer is idle (that needs ring room, i.e. a host that
+// reads). A start while x_rst is high ends at once: an untimed one in a
+// header-only START + END_OF_BURST packet, a timed one with no packet
+// (rx_framer's rules for a stop before the first sample). The next stream
+// starts clean on the restarted clock, with the time back at 0 (srst).
+// x_rst is a tx burst boundary too: the deframer drops the packet in
+// progress and closes its burst (path_rst), the crossing's entries are
+// lost and the sample side goes idle, so nothing of a burst open at the
+// reset plays on the restarted timeline; packets that continued it are
+// orphans (BAD_PACKET), and the burst gets no BURST_ACK. Packets not yet
+// begun wait in the tx ring for the clock (not at a bus reset, which
+// empties the ring).
 //
 // The AD9361 stays in reset (RESETB low) until the radio register (0x030)
 // releases it; its SPI and the ADF4001's are spi_master's, deselected between
@@ -91,8 +103,8 @@
 
 module b210 #(
   parameter integer IFCLK_STEPS  = 66,
-  parameter [15:0]  BUILD_NUMBER = 0,
-  parameter [31:0]  BUILD_COMMIT = 0
+  parameter [15:0]  BUILD_NUMBER = 0,   // 0x001 [15:0]: the RTL's hash, first 16 bits (scripts/build.sh)
+  parameter [31:0]  BUILD_COMMIT = 0    // 0x002: the source commit, first 32 bits (scripts/build.sh)
 ) (
   input  wire        codec_main_clk_p, codec_main_clk_n,
   // FX3
@@ -198,10 +210,10 @@ module b210 #(
   wire [63:0] txd_at;
   wire [47:0] txd_data;
   wire [16:0] tx_used;
-  packet_fifo #(.AW(16), .MAX(4096)) tx_ring (.clk(bus_clk), .rst(rst), .w_room(out_room[0]),
+  packet_fifo #(.AW(16), .MAX(4096)) tx_ring (.clk(bus_clk), .rst(rst), .w_cancel(1'b0), .w_room(out_room[0]),
     .w_valid(out_valid[0]), .w_last(out_last), .w_data(out_data), .w_used(tx_used),
     .r_avail(txr_avail), .r_data(txr_data), .r_last(txr_last), .r_take(txr_take), .r_used());
-  tx_deframer deframer (.clk(bus_clk), .rst(rst),
+  tx_deframer deframer (.clk(bus_clk), .rst(rst), .path_rst(x_rst),
     .r_avail(txr_avail), .r_data(txr_data), .r_last(txr_last), .r_take(txr_take),
     .s_valid(txd_valid), .s_full(txd_full), .s_present(txd_present), .s_sob(txd_sob), .s_eob(txd_eob),
     .s_timed(txd_timed), .s_at(txd_at), .s_data(txd_data),
@@ -209,6 +221,7 @@ module b210 #(
   wire         txs_valid, txs_take;
   wire [115:0] txs_entry;
   // while x_rst is high the crossing takes nothing: the deframer sees it full
+  // (and has dropped its burst: path_rst)
   wire         txc_full;
   assign txd_full = txc_full || x_rst;
   cdc_fifo #(.W(116), .AW(4)) tx_cross (.wclk(bus_clk), .w_rst(x_rst), .w_valid(txd_valid),
@@ -220,8 +233,8 @@ module b210 #(
   wire [63:0]  time_set, now_gray;
   wire         time_req, time_ack, rxs_valid, rxs_full, tx_active, sclk_alive;
   wire [111:0] rxs_entry;
-  wire [15:0]  cdc_lost_g, underflow_g, late_g, burst_ack_g;
-  sample_domain sample (.sclk(dclk), .srst(srst), .stb(stb), .adc(adc), .dac(dac), .rx_source_async(rx_source),
+  wire [15:0]  cdc_lost_g, underflow_g, late_g, burst_ack_g, ticks_g;
+  sample_domain sample (.sclk(dclk), .srst(srst), .stb(stb), .tick(io_stb), .ticks_gray(ticks_g), .adc(adc), .dac(dac), .rx_source_async(rx_source),
     .time_set(time_set), .time_req(time_req), .time_ack(time_ack), .now_gray(now_gray),
     .rx_valid(rxs_valid), .rx_entry(rxs_entry), .rx_full(rxs_full),
     .tx_valid(txs_valid), .tx_entry(txs_entry), .tx_take(txs_take),
@@ -233,16 +246,16 @@ module b210 #(
   wire [111:0] rxb_entry, rxc_entry;
   cdc_fifo #(.W(112), .AW(4)) rx_cross (.wclk(dclk), .w_rst(srst), .w_valid(rxs_valid), .w_data(rxs_entry),
     .w_full(rxs_full), .rclk(bus_clk), .r_rst(x_rst), .r_valid(rxc_valid), .r_data(rxc_entry), .r_take(rxb_take));
-  // While x_rst is high the framer is told to stop and, from the cycle after
-  // it rose (stop seen first), gets a zero sample time every cycle - never
-  // the crossing's, whose sample-side pointer may be frozen. They complete
-  // the packet in progress, then are discarded; x_rst falls only once the
-  // stream has closed.
+  // While x_rst is high the framer is told to stop (and abandons a begun
+  // data packet) and, from the cycle after it rose, gets a zero sample time
+  // every cycle - never the crossing's, whose sample-side pointer may be
+  // frozen. They only let a dropped packet or a waiting start finish and
+  // are discarded; x_rst falls only once the stream has closed.
   reg x_rst_p = 1;
   always @(posedge bus_clk) x_rst_p <= x_rst;
   assign rxb_valid = x_rst ? x_rst_p : rxc_valid;
   assign rxb_entry = x_rst ? 112'd0 : rxc_entry;
-  wire        rx_start, rx_stop, rx_timed, rxr_room, rxr_valid, rxr_last;
+  wire        rx_start, rx_stop, rx_timed, rxr_room, rxr_valid, rxr_last, rxr_cancel, rx_refused;
   wire [3:0]  rx_format;
   wire [1:0]  rx_channels;
   wire [31:0] rx_count, rx_framer_overflows, rxr_data;
@@ -250,11 +263,12 @@ module b210 #(
   wire [12:0] rx_spp;
   rx_framer framer (.clk(bus_clk), .rst(rst), .s_valid(rxb_valid), .s_time(rxb_entry[111:48]),
     .s_data(rxb_entry[47:0]), .s_take(rxb_take), .format(rx_format), .channels(rx_channels), .spp(rx_spp),
-    .start(rx_start), .stop(rx_stop || x_rst), .timed(rx_timed), .at(rx_at), .count(rx_count),
-    .w_room(rxr_room), .w_valid(rxr_valid), .w_last(rxr_last), .w_data(rxr_data), .running(rx_running),
-    .overflows(rx_framer_overflows));
+    .mode_2r2t(two),
+    .start(rx_start), .stop(rx_stop || x_rst), .lost(x_rst), .timed(rx_timed), .at(rx_at), .count(rx_count),
+    .w_room(rxr_room), .w_valid(rxr_valid), .w_last(rxr_last), .w_cancel(rxr_cancel), .w_data(rxr_data), .running(rx_running),
+    .refused(rx_refused), .overflows(rx_framer_overflows));
   wire [17:0] rx_used;
-  packet_fifo #(.AW(17), .MAX(4096)) rx_ring (.clk(bus_clk), .rst(rst), .w_room(rxr_room), .w_valid(rxr_valid),
+  packet_fifo #(.AW(17), .MAX(4096)) rx_ring (.clk(bus_clk), .rst(rst), .w_cancel(rxr_cancel), .w_room(rxr_room), .w_valid(rxr_valid),
     .w_last(rxr_last), .w_data(rxr_data), .w_used(rx_used), .r_avail(in_avail[0]), .r_data(in_data[31:0]),
     .r_last(in_last[0]), .r_take(in_take[0]), .r_used());
 
@@ -269,7 +283,7 @@ module b210 #(
   wire [23:0] spi_word;
   wire [7:0]  spi_rdata;
   wire [4:0]  bands;
-  packet_fifo #(.AW(9), .MAX(256)) cmd_fifo (.clk(bus_clk), .rst(rst), .w_room(out_room[1]),
+  packet_fifo #(.AW(9), .MAX(256)) cmd_fifo (.clk(bus_clk), .rst(rst), .w_cancel(1'b0), .w_room(out_room[1]),
     .w_valid(out_valid[1]), .w_last(out_last), .w_data(out_data), .w_used(),
     .r_avail(cmd_avail), .r_data(cmd_data), .r_last(cmd_last), .r_take(cmd_take), .r_used());
   command commands (.clk(bus_clk), .rst(rst),
@@ -282,7 +296,7 @@ module b210 #(
     .rdata(spi_rdata), .cat_ce(cat_ce), .cat_sclk(cat_sclk), .cat_mosi(cat_mosi), .cat_miso(cat_miso),
     .pll_ce(pll_ce), .pll_sclk(pll_sclk), .pll_mosi(pll_mosi));
   packet_fifo #(.AW(9), .MAX(256)) result_fifo (.clk(bus_clk), .rst(rst),
-    .w_room(res_w_room), .w_valid(res_w_valid), .w_last(res_w_last), .w_data(res_w_data), .w_used(),
+    .w_cancel(1'b0), .w_room(res_w_room), .w_valid(res_w_valid), .w_last(res_w_last), .w_data(res_w_data), .w_used(),
     .r_avail(res_r_avail), .r_data(res_r_data), .r_last(res_r_last), .r_take(res_r_take), .r_used());
 
   // time and the sample side's counters, read on the bus clock
@@ -293,6 +307,8 @@ module b210 #(
   gray_sync #(.W(16)) g_underflow (.clk(bus_clk), .g_in(underflow_g), .b(underflow16));
   gray_sync #(.W(16)) g_late      (.clk(bus_clk), .g_in(late_g),      .b(late16));
   gray_sync #(.W(16)) g_burst_ack (.clk(bus_clk), .g_in(burst_ack_g), .b(burst_ack16));
+  wire [15:0] ticks16;
+  gray_sync #(.W(16)) g_ticks     (.clk(bus_clk), .g_in(ticks_g),     .b(ticks16));
   // extended to 32 bits: add each change modulo 2^16 (a change between two
   // bus cycles is far below 2^15)
   reg [15:0] cdc_lost_p = 0, underflow_p = 0, late_p = 0, burst_ack_p = 0;
@@ -314,7 +330,7 @@ module b210 #(
   events ev (.clk(bus_clk), .rst(rst), .counts(counts), .now(now), .w_room(ev_w_room), .w_valid(ev_w_valid),
     .w_last(ev_w_last), .w_data(ev_w_data));
   packet_fifo #(.AW(7), .MAX(32)) event_fifo (.clk(bus_clk), .rst(rst),
-    .w_room(ev_w_room), .w_valid(ev_w_valid), .w_last(ev_w_last), .w_data(ev_w_data), .w_used(),
+    .w_cancel(1'b0), .w_room(ev_w_room), .w_valid(ev_w_valid), .w_last(ev_w_last), .w_data(ev_w_data), .w_used(),
     .r_avail(ev_r_avail), .r_data(ev_r_data), .r_last(ev_r_last), .r_take(ev_r_take), .r_used());
   packet_mux to_host (.clk(bus_clk), .rst(rst),
     .a_avail(res_r_avail), .a_last(res_r_last), .a_data(res_r_data), .a_take(res_r_take),
@@ -325,21 +341,24 @@ module b210 #(
   // sclk_alive toggles every 2 dclk cycles, also in reset) moved within the
   // last 1023 bus cycles = 10.24 us, so a strobe every other cycle cannot
   // look like a stopped clock and a stopped clock cannot look alive
-  reg [63:0] now_p = 0;
+  reg [15:0] ticks_p = 0;           // the strobe count one bus cycle ago (sample rate, below)
   (* ASYNC_REG = "TRUE", keep *) reg alive1 = 0, alive2 = 0, alive_p = 0;
   reg [9:0]  still = 0;
   wire alive_change = alive2 != alive_p;
   always @(posedge bus_clk) begin
-    now_p <= now; alive1 <= sclk_alive; alive2 <= alive1; alive_p <= alive2;
+    ticks_p <= ticks16; alive1 <= sclk_alive; alive2 <= alive1; alive_p <= alive2;
     still <= alive_change ? 10'd0 : still == 10'h3FF ? still : still + 1;
   end
   assign sample_running = still != 10'h3FF;
-  // sample rate: strobes in the last 100 000 bus cycles (1 ms at 100 MHz).
-  // The 16-bit difference is exact: fewer than 2^16 strobes fit in 1 ms at
-  // any rate this design allows.
+  // sample rate: strobes in the last 100 000 bus cycles (1 ms at 100 MHz),
+  // from sample_domain's strobe counter, which nothing resets or sets (the
+  // time `now` jumps at a time set and at a sample-path reset, so its
+  // differences would not be a rate). Each bus cycle adds the 16-bit
+  // change since the last; a change is at most a few strobes, far below
+  // 2^16, so the modulo-2^16 difference is exact.
   reg [16:0] rate_cnt = 0, sample_ksps = 0;
   reg [16:0] ms = 0;
-  wire [15:0] tick_delta = now[15:0] - now_p[15:0];
+  wire [15:0] tick_delta = ticks16 - ticks_p;
   always @(posedge bus_clk) begin
     ms <= ms + 1;
     if (ms == 100_000 - 1) begin sample_ksps <= rate_cnt + tick_delta; rate_cnt <= 0; ms <= 0; end
@@ -354,11 +373,16 @@ module b210 #(
     time_ack1 <= time_ack; time_ack2 <= time_ack1; time_ack3 <= time_ack2; time_ack4 <= time_ack3;
   end
 
+  // status bit 0 ("clocks locked") is !rst, LOCKED's own reset bridge, not
+  // LOCKED itself: an MMCM output is asynchronous to bus_clk and must not
+  // reach a register through logic (scripts/cdc_lint.py). The two differ
+  // only for the 2 cycles after lock, in which rst holds regs anyway.
   regs #(.BUILD_NUMBER(BUILD_NUMBER), .BUILD_COMMIT(BUILD_COMMIT)) registers (.clk(bus_clk), .rst(rst),
     .reg_we(reg_we), .reg_re(reg_re), .reg_addr(reg_addr), .reg_wdata(reg_wdata), .reg_rdata(reg_rdata),
-    .locked(locked), .sample_running(sample_running), .now(now), .time_set(time_set), .time_req(time_req),
+    .locked(!rst), .sample_running(sample_running), .now(now), .time_set(time_set), .time_req(time_req),
     .time_ack(time_ack4), .rx_start(rx_start), .rx_stop(rx_stop), .rx_timed(rx_timed), .rx_format(rx_format),
     .rx_channels(rx_channels), .rx_count(rx_count), .rx_at(rx_at), .rx_spp(rx_spp), .rx_running(rx_running),
+    .rx_refused(rx_refused),
     .counts(counts), .rx_cdc_lost(rx_cdc_lost), .cmd_dropped(cmd_dropped),
     .rx_used(rx_used), .tx_used(tx_used), .sample_ksps(sample_ksps),
     .delay_ready(ready2), .sample_ready(!x_rst), .resetb(resetb), .two(two), .bands(bands), .rx_source(rx_source));

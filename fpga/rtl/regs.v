@@ -5,7 +5,9 @@
 // is on reg_rdata in the next cycle (0 for an address not listed).
 //
 //   0x000 id          r   0x42323130 "B210"
-//   0x001 version     r   protocol version [31:16], build number [15:0]
+//   0x001 version     r   protocol version [31:16]; [15:0] the image's RTL
+//                         hash, first 16 bits (the build record's `rtl`
+//                         line; 0: not stamped)
 //   0x002 build       r   first 32 bits of the source commit
 //   0x003 scratch     rw  free, for bus tests
 //   0x004 status      r   [0] clocks locked, [1] sample clock running,

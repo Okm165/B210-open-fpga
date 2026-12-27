@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# cdc_fifo under every clock ratio and phase (scripts/formal.sh)
+[tasks]
+prove
+cover
+
+[options]
+multiclock on
+prove: mode prove
+cover: mode cover
+cover: depth 80
+
+[engines]
+prove: abc pdr
+cover: smtbmc
+
+[script]
+read -formal cdc_fifo.v cdc_fifo_props.sv
+prep -top cdc_fifo_props
+
+[files]
+fpga/rtl/cdc_fifo.v
+fpga/formal/cdc_fifo_props.sv

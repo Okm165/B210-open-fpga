@@ -17,13 +17,15 @@
 # that exists afterwards came from this run; what it was built from is
 # recorded beside it in $NAME.txt.
 #
-# Flow: yosys (container image from container/Dockerfile) -> nextpnr-himbaechel
+# Flow: yosys (container image from container/Dockerfile) -> the crossing
+# lint (scripts/cdc_lint.py on the netlist, list in fpga/crossings.txt;
+# CROSSINGS_LIST below) -> nextpnr-himbaechel
 # (scripts/toolchain.sh, on the host) -> scripts/assemble.sh (frames/bit/bin).
 # The host needs only the container runtime and the engine: every Python step
 # runs in the image.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
-case "${1:-}" in -h|--help) sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+case "${1:-}" in -h|--help) sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
 TOP=b210
 XDC=fpga/b210.xdc
 NAME="${NAME:-b210}"
@@ -35,8 +37,18 @@ SRCS="$(echo fpga/rtl/*.v)"
 # file: the build takes hours and the repository moves on meanwhile.
 HEAD="$(git rev-parse HEAD)"
 SOURCE="$HEAD$([[ -z "$(git status --porcelain -- fpga scripts container)" ]] || echo ' + uncommitted changes')"
-# The commit register: from git, never typed by hand.
+# ... and what exactly: the RTL and pins as read (the sha256 of their
+# sha256sum list), the uncommitted change to fpga/ against HEAD (sha256 of
+# `git diff HEAD -- fpga`, empty when clean), the protocol version
+RTL_SHA="$(sha256sum fpga/rtl/* "$XDC" | sha256sum | cut -c1-16)"
+DIFF_SHA="$(git diff HEAD -- fpga | sha256sum | cut -c1-16)"
+PROTO="$(sed -n "s/^localparam \[15:0\] PROTOCOL_VERSION = 16'd\([0-9]*\);.*/\1/p" fpga/rtl/protocol.vh)"
+# The identity registers: from git and the files, never typed by hand.
+# 0x002 the commit; 0x001 [15:0] the RTL's own hash (RTL_SHA's first 16
+# bits), which tells apart images of one commit with different uncommitted
+# RTL and ties the register to this build's record (the `rtl` line).
 [[ " ${PARAMS:-} " == *" BUILD_COMMIT="* ]] || PARAMS="BUILD_COMMIT=$((16#${HEAD:0:8}))${PARAMS:+ $PARAMS}"
+[[ " ${PARAMS:-} " == *" BUILD_NUMBER="* ]] || PARAMS="BUILD_NUMBER=$((16#${RTL_SHA:0:4})) $PARAMS"
 for tool in "$NEXTPNR" "$CHIPDB"; do
   [[ -s "$tool" ]] || { echo "build: missing $tool (scripts/toolchain.sh engine builds it)" >&2; exit 2; }
 done
@@ -50,6 +62,17 @@ CHP=""; for kv in $PARAMS; do CHP+="chparam -set ${kv%%=*} ${kv#*=} $TOP; "; don
 fpga_run -- bash -c \
   "yosys -p 'read_verilog -I fpga/rtl $SRCS; $CHP synth_xilinx -flatten -abc9 -family xc7 -top $TOP; write_json $OUT/synth/$NAME.json' > $LOGS/$NAME-synth.log 2>&1" \
   || { tail -20 $LOGS/$NAME-synth.log; exit 1; }
+
+# Clock-domain crossings by structure, on the synthesised netlist: every one
+# must be listed in fpga/crossings.txt and have the listed shape (a two-flop
+# synchroniser fed by one register, a reset bridge, or a named bundle);
+# scripts/cdc_lint.py says what each kind means. The lint's own negative
+# controls run first: a lint that cannot fail checks nothing. In the image.
+CROSSINGS_LIST=fpga/crossings.txt
+fpga_run -- bash -c "python3 scripts/test_cdc_lint.py > $LOGS/$NAME-cdc.log 2>&1 &&
+  python3 scripts/cdc_lint.py $OUT/synth/$NAME.json $CROSSINGS_LIST $TOP >> $LOGS/$NAME-cdc.log 2>&1" \
+  || { grep -E "^FAIL|wrong" $LOGS/$NAME-cdc.log; echo "build: clock-domain crossings ($LOGS/$NAME-cdc.log)" >&2; exit 1; }
+CDC="cdc      $(tail -1 $LOGS/$NAME-cdc.log) ($CROSSINGS_LIST $(sha256sum $CROSSINGS_LIST | cut -c1-16))"
 
 # A fixed thread count: the router splits the device by it, so the routed
 # result is a function of this number and must not follow the host.
@@ -99,6 +122,8 @@ scripts/assemble.sh $OUT/pnr/$NAME.fasm $OUT/$NAME.bin
   echo "design   $TOP ${PARAMS:-}"
   echo "xdc      $XDC"
   echo "source   $SOURCE"
+  echo "rtl      $RTL_SHA (sha256 of: sha256sum fpga/rtl/* $XDC; 0x001 [15:0] = 0x${RTL_SHA:0:4})$([[ -z "$(git status --porcelain -- fpga)" ]] || echo "; git diff HEAD -- fpga: $DIFF_SHA")"
+  echo "protocol $PROTO (fpga/rtl/protocol.vh PROTOCOL_VERSION, register 0x001 [31:16])"
   echo "nextpnr  $NEXTPNR_REV $(sha256sum "$NEXTPNR" | cut -c1-16) chipdb $(sha256sum "$CHIPDB" | cut -c1-16) threads $THREADS"
   echo "database $(git -C "$PRJXRAY_DB" rev-parse HEAD) patch $(git -C "$PRJXRAY_DB" diff | sha256sum | cut -c1-16)"
   echo "yosys    $(fpga_run -- yosys -V)"
@@ -106,6 +131,7 @@ scripts/assemble.sh $OUT/pnr/$NAME.fasm $OUT/$NAME.bin
   echo "env      $(sha256sum scripts/env.sh | cut -c1-16)"
   [[ -z "${PNR_EXTRA:-}" ]] || echo "pnr opts $PNR_EXTRA"
   echo "$TIMING"
+  echo "$CDC"
   echo "built    $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > $OUT/$NAME.txt
 echo "built: $OUT/$NAME.bin  (record: $OUT/$NAME.txt)"

@@ -62,9 +62,9 @@ module tb_events;
   wire r_room;
   events #(.INTERVAL(INTERVAL)) dut (.clk(clk), .rst(rst), .counts(counts), .now(now),
     .w_room(e_room), .w_valid(e_valid), .w_last(e_last), .w_data(e_data));
-  packet_fifo #(.AW(7), .MAX(32)) ef (.clk(clk), .rst(rst), .w_room(e_room), .w_valid(e_valid), .w_last(e_last),
+  packet_fifo #(.AW(7), .MAX(32)) ef (.clk(clk), .rst(rst), .w_cancel(1'b0), .w_room(e_room), .w_valid(e_valid), .w_last(e_last),
     .w_data(e_data), .w_used(),  .r_avail(ea), .r_data(ed), .r_last(el), .r_take(eta), .r_used());
-  packet_fifo #(.AW(9), .MAX(256)) rf (.clk(clk), .rst(rst), .w_room(r_room), .w_valid(r_valid), .w_last(r_last),
+  packet_fifo #(.AW(9), .MAX(256)) rf (.clk(clk), .rst(rst), .w_cancel(1'b0), .w_room(r_room), .w_valid(r_valid), .w_last(r_last),
     .w_data(r_data), .w_used(),  .r_avail(ra), .r_data(rd), .r_last(rl), .r_take(rta), .r_used());
   packet_mux mux (.clk(clk), .rst(rst), .a_avail(ra), .a_last(rl), .a_data(rd), .a_take(rta),
     .b_avail(ea), .b_last(el), .b_data(ed), .b_take(eta), .o_avail(o_avail), .o_last(o_last), .o_data(o_data), .o_take(o_take));
@@ -215,6 +215,22 @@ module tb_events;
     $display("after the directed stretches: %0d result packets, %0d event packets", got_r, got_e);
     $display("RESULT: %0s", errors == 0 ? "PASS" : "FAIL");
     $finish;
+  end
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t", t_err);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
   end
 endmodule
 

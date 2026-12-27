@@ -80,7 +80,7 @@ module tb_sample_domain;
   wire [63:0]  now_gray, now_b;
   wire [15:0]  cdc_lost_g, underflow_g, late_g, burst_ack_g;
   wire [47:0]  dac;
-  sample_domain dut (.sclk(sclk), .srst(srst), .stb(stb), .adc(48'hBAD_BAD_BAD_BAD), .dac(dac), .rx_source_async(rx_source),
+  sample_domain dut (.sclk(sclk), .srst(srst), .stb(stb), .tick(stb), .ticks_gray(), .adc(48'hBAD_BAD_BAD_BAD), .dac(dac), .rx_source_async(rx_source),
     .time_set(time_set), .time_req(time_req), .time_ack(time_ack), .now_gray(now_gray),
     .rx_valid(rx_valid_s), .rx_entry(rx_entry_s), .rx_full(rx_full),
     .tx_valid(tx_valid_s), .tx_entry(tx_entry_s), .tx_take(tx_take),
@@ -465,6 +465,22 @@ module tb_sample_domain;
     phase3;
     $display("RESULT: %0s", errors == 0 ? "PASS" : "FAIL");
     $finish;
+  end
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t", t_err);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
   end
 endmodule
 

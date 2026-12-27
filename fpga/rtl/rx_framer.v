@@ -44,6 +44,16 @@
 //     the dropped samples are consumed, then the 16-byte END_OF_BURST
 //     carries OVERFLOW; if the stream's count was used up by a dropped
 //     packet, that header-only packet is the stream's only one.
+//   sample path lost (`lost`, b210's x_rst: the sample clock stopped, the
+//     AD9361 or the bus reset) while a data packet is begun (HEAD/BODY with
+//     sample times still to take): its samples will never come, so the
+//     packet is abandoned in the fifo (w_cancel: its words vanish, it was
+//     never visible) and treated as dropped for lack of room - its n sample
+//     times counted in `overflows`, its sequence number not used, OVERFLOW
+//     on the next packet; `lost` also stops the stream (b210 ORs it into
+//     stop), so that next packet is the header-only END_OF_BURST (with
+//     START_OF_BURST if the abandoned packet was the first). No sample time
+//     the radio did not deliver ever reaches the host.
 // A header-only packet's time is t_end, the time just after the stream's
 // last sample (0 after reset: a stream that never sent a sample has no
 // last sample and the field carries the previous stream's t_end).
@@ -54,11 +64,18 @@
 // Configuration is checked when start is seen, from the values that would be
 // latched: format must be 1 (sc16) or 2 (sc12) and channels must be nonzero
 // (the port is 2 bits, so bits outside [1:0] cannot reach this module; 0 is
-// the only invalid value). Otherwise start is ignored - the framer stays
-// IDLE, running stays low, nothing is latched and no packet is written, so
-// the host reads rx_ctrl's running bit as 0. A stream that does run was
-// checked at its start, and it uses only its latched run_* copies, so no
-// invalid configuration can reach a packet; the check is not repeated.
+// the only invalid value), and the stream must fit the framer's word rate:
+// two channels in sc16 are 2 words per sample time, and in 1R1T
+// (mode_2r2t low) the sample strobe can come every DATA_CLK cycle, up to
+// 61.44 M/s = 122.9 M words/s against the framer's 100 M (one word per
+// bus cycle), so sc16 with two channels needs 2R2T (at most 30.72 M sample
+// times/s). (sc12 with two channels is 1.5 words, 92.2 M words/s: it fits.)
+// Otherwise start is ignored - the framer stays IDLE, running stays low,
+// nothing is latched and no packet is written - and `refused` is set, so the
+// host reads rx_ctrl's running bit as 0 and its refused bit as 1; the next
+// start that is taken clears it. A stream that does run was checked at its
+// start, and it uses only its latched run_* copies, so no invalid
+// configuration can reach a packet; the check is not repeated.
 // Overflow: if the packet_fifo has no room when a packet would start, its
 // n samples are dropped (counted in `overflows`) and the next packet carries
 // OVERFLOW; if that was the stream's last packet, a header-only END_OF_BURST
@@ -81,8 +98,10 @@ module rx_framer (
   input  wire [3:0]  format,      // 1 sc16, 2 sc12
   input  wire [1:0]  channels,    // bit c: channel c
   input  wire [12:0] spp,         // sample times per packet (clamped to 16 .. a full packet)
+  input  wire        mode_2r2t,   // the data port's mode: 1 a strobe every other DATA_CLK cycle
   // control: one-cycle strobes
   input  wire        start, stop,
+  input  wire        lost,        // the sample path is in reset: abandon a begun packet
   input  wire        timed,       // start at `at`, else at once
   input  wire [63:0] at,
   input  wire [31:0] count,
@@ -90,9 +109,11 @@ module rx_framer (
   input  wire        w_room,
   output reg         w_valid = 0,
   output reg         w_last = 0,
+  output reg         w_cancel = 0,  // abandon the packet being written (packet_fifo)
   output reg  [31:0] w_data = 0,
   // status
   output wire        running,
+  output reg         refused = 0,     // the last start was ignored: configuration invalid
   output reg  [31:0] overflows = 0   // sample times dropped for lack of room (event OVERFLOW)
 );
   `include "protocol.vh"
@@ -109,7 +130,8 @@ module rx_framer (
   wire       two   = run_channels == 2'b11;
   // a start is taken only with a configuration the host can be given: the
   // latched copies are only ever written by a start that passed this
-  wire       cfg_ok = (format == 4'd1 || format == 4'd2) && channels != 2'b00;
+  wire       cfg_ok = (format == 4'd1 || format == 4'd2) && channels != 2'b00 &&
+                      !(format == 4'd1 && channels == 2'b11 && !mode_2r2t);
   wire [6:0] vbits = sc12 ? 7'd12 : 7'd16;             // bits per value
   wire [6:0] tbits = two ? vbits << 2 : vbits << 1;    // bits per sample time: 24 32 48 64
   // the selected values of one sample time, low first; bits above
@@ -179,7 +201,10 @@ module rx_framer (
   wire in_body   = state == BODY;
   wire emit_data = in_body && (nb >= 32 || (n == 0 && words != 0));
   wire [6:0] nb1 = emit_data ? (nb >= 32 ? nb - 7'd32 : 7'd0) : nb;
-  wire take_body = in_body && n != 0 && s_valid && nb1 + tbits <= 96;
+  wire take_body = in_body && n != 0 && s_valid && nb1 + tbits <= 96 && !lost;
+  // a data packet whose samples will not come: abandoned (header-only
+  // packets need no samples and are finished)
+  wire abandon   = lost && (state == HEAD || state == BODY) && n != 0 && h0[15:0] != 16'd16;
   // samples consumed outside a packet: discarded (idle, before the start
   // time, dropped for lack of room)
   wire take_skip = s_valid && (state == IDLE || eob_owed ||
@@ -188,14 +213,25 @@ module rx_framer (
   assign s_take = take_body || take_skip;
 
   always @(posedge clk) begin
-    w_valid <= 0; w_last <= 0;
+    w_valid <= 0; w_last <= 0; w_cancel <= 0;
     if (rst) begin
-      state <= IDLE; nb <= 0;
+      state <= IDLE; nb <= 0; refused <= 0;
     end else begin
       if (stop && state != IDLE) stopping <= 1;
       if (age != 4) age <= age + 1;               // a later `age <= 0` wins
+      if (abandon) begin
+        // as a packet dropped for lack of room, after the fact: its words
+        // vanish from the fifo, its n samples count as dropped, its
+        // sequence and first-packet mark go to the next packet
+        w_cancel <= 1;
+        overflows <= overflows + {19'd0, t_end[12:0] - t0[12:0]}; overflow <= 1;
+        seq <= h1[15:0]; first <= h1[START_OF_BURST]; stopping <= 1;
+        state <= START;
+      end else
       case (state)
-        IDLE: if (start && cfg_ok) begin
+        IDLE: if (start && !cfg_ok) refused <= 1;
+        else if (start) begin
+          refused <= 0;
           first <= 1; overflow <= 0; stopping <= 0; seq <= 0;
           endless <= count == 0; left <= count; age <= 0; state <= ARMED;
           run_format <= format; run_channels <= channels; run_spp <= spp;

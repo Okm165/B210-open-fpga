@@ -119,6 +119,7 @@ after the stream's last sample (dropped samples included).
 | stop while a packet is being dropped | a header-only END_OF_BURST with OVERFLOW |
 | count reached | the last data packet carries END_OF_BURST |
 | count used up by a dropped packet | a header-only END_OF_BURST with OVERFLOW (START_OF_BURST too if nothing was sent) |
+| sample path lost (status bit 3 falls: DATA_CLK stopped, RESETB written 0; not a bus reset, which resets the rings) | the packet in progress, if begun, is dropped like a packet with no ring room (its samples counted in event 1, its sequence number not used); then a header-only END_OF_BURST, with OVERFLOW if a packet was dropped (START_OF_BURST too if nothing was sent). No sample time the radio did not deliver is sent: the gap before the closing packet is the number lost |
 
 ### 3.3 tx bursts
 
@@ -171,6 +172,17 @@ no tx configuration register. Rules, as built:
   BURST_ACK. The host must treat UNDERFLOW as a broken burst and start a
   new one. A burst that never sends its END_OF_BURST ends in an UNDERFLOW.
 - Outside bursts the DAC gets 0.
+- **Sample-path reset** (status bit 3 falls: DATA_CLK stopped, RESETB
+  written 0; not a bus reset, which empties the tx ring) ends any open
+  burst, on both sides of the clock crossing: the packet being played is
+  dropped at once (nothing counted for it), the samples already in the
+  crossing are lost, and the time restarts from 0 when the path comes
+  back. Nothing of that burst plays afterwards, it gets no BURST_ACK (and
+  no UNDERFLOW), and each later packet of it is malformed (samples with no
+  burst to continue: BAD_PACKET). Packets the FPGA had not begun wait in
+  the ring; one with START_OF_BURST starts a new burst on the restarted
+  time. A host that sees status bit 3 fall during a
+  burst must treat the burst as lost.
 
 ## 4. Commands and results (EP4, EP8)
 
@@ -224,7 +236,7 @@ most 6 events, 112 bytes):
 
 | Code | Name | Counts |
 | --- | --- | --- |
-| 1 | OVERFLOW | rx sample times dropped for lack of ring room + `rx_cdc_lost` (0x086) |
+| 1 | OVERFLOW | rx sample times dropped for lack of ring room or with the packet in progress when the sample path was lost (3.2) + `rx_cdc_lost` (0x086) |
 | 2 | UNDERFLOW | tx gaps inside a burst |
 | 3 | LATE | tx bursts whose START_OF_BURST came after its time |
 | 4 | SEQ_ERROR | tx sequence jumps within a burst |
@@ -242,19 +254,31 @@ The map as built (`fpga/rtl/regs.v`); an address not listed reads 0 and
 ignores writes, and writes to read-only registers are ignored. A reset
 returns every writable register to the value given.
 
+The protocol version (0x001 [31:16], `PROTOCOL_VERSION` in
+`fpga/rtl/protocol.vh`) counts changes of the protocol as a whole; the
+packet header's `version` field (section 2) counts changes of the packet
+layout and stays 1.
+
+- Version 2: a start the FPGA cannot sustain (sc16, both channels, 1R1T)
+  is refused and rx_ctrl (0x020) bit 2 says so; a lost sample path
+  abandons the rx packet in progress (version 1 sent it zero-filled) and
+  ends any tx burst; a time set copies its value when it is accepted, and
+  a sample-path reset cancels it; 0x005 counts strobes, undisturbed by a
+  time set.
+
 | Address | Name | Access | Content |
 | --- | --- | --- | --- |
 | 0x000 | id | r | 0x42323130 ("B210") |
-| 0x001 | version | r | protocol version [31:16] (2), build number [15:0] |
-| 0x002 | build | r | first 32 bits of the source commit |
+| 0x001 | version | r | protocol version [31:16] (2); [15:0] the first 16 bits of the image's RTL hash, the `rtl` line of its build record (build/fpga/NAME.txt): it tells apart images of one commit built with different uncommitted RTL. 0: not stamped (every image before this field was stamped, v1 and the first v2 included) |
+| 0x002 | build | r | first 32 bits of the source commit (the build record says whether the tree had uncommitted changes) |
 | 0x003 | scratch | rw | free, for bus tests |
 | 0x004 | status | r | clocks locked [0]; sample clock running [1] (the AD9361's DATA_CLK toggled within the last 10.24 us); input delays calibrated [2] (IDELAYCTRL ready); sample path out of reset [3]: streams and bursts can run (DATA_CLK has run for 10.2 us with RESETB high and the delays calibrated; a stream ended by losing the clock has closed) |
-| 0x005 | sample_rate | r | [16:0] sample strobes in the last 1 ms = the sample rate in kS/s (wrong for the 1 ms window in which the time is set) |
+| 0x005 | sample_rate | r | [16:0] sample strobes in the last 1 ms = the sample rate in kS/s, from a strobe counter nothing resets or sets (a time set or a sample-path reset does not disturb it) |
 | 0x010 | time_lo | r | time now [31:0]; reading it latches time_hi |
 | 0x011 | time_hi | r | time [63:32] as of the last time_lo read |
-| 0x012 / 0x013 | time_set_lo / hi | rw | the time to set (0) |
-| 0x014 | time_ctrl | w / r | write [0] = 1: set the time at the next sample (ignored while a set is pending); read [0]: a set is pending |
-| 0x020 | rx_ctrl | rw | write: start [0], stop [1] (strobes), timed [3], format [7:4], channels [9:8] (sc16, channel 0); read: [9:3] as written, [2] = the last start was refused, [0] = a stream runs. A start with format not 1 or 2, or channels 0, or sc16 with both channels in 1R1T (2 words per sample time at up to 61.44 MS/s exceeds the FPGA's 100 M words/s; use 2R2T or sc12), is refused: no stream, [2] set until a start that runs; a start while a stream runs is ignored |
+| 0x012 / 0x013 | time_set_lo / hi | rw | the time to set (0); copied when a set is accepted, so writes while a set is pending apply only to the next set |
+| 0x014 | time_ctrl | w / r | write [0] = 1: set the time at the next sample to 0x012/0x013 as they are now; ignored while a set is pending or while the sample path is in reset (status bit 3 low: the time restarts from 0 there anyway). A sample-path reset cancels a pending set. Read [0]: a set is pending (always 0 while status bit 3 is low) |
+| 0x020 | rx_ctrl | rw | write: start [0], stop [1] (strobes), timed [3], format [7:4], channels [9:8] (sc16, channel 0); read: [9:3] as written, [2] = the last start was refused, [0] = a stream runs. A start with format not 1 or 2, or channels 0, or sc16 with both channels in 1R1T (2 words per sample time at up to 61.44 MS/s exceeds the FPGA's 100 M words/s; use 2R2T or sc12), is refused: no stream, [2] set until a start that runs (or a bus reset); a start while a stream runs is ignored and does not set [2] |
 | 0x021 | rx_count | rw | sample times in the stream, 0 = until stopped (0) |
 | 0x022 / 0x023 | rx_at_lo / hi | rw | start time (with timed) (0) |
 | 0x024 | rx_spp | rw | [12:0] sample times per packet: a write above 8191 saturates to 8191; the stream clamps it to 16 .. the full count of section 3 (4096) |

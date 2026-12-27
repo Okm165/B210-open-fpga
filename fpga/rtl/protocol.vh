@@ -12,9 +12,13 @@
 // packet header version, header word 0 bits 31:28 (the packet layout)
 localparam [3:0] VERSION   = 4'd1;
 // The protocol's version as a whole (registers, rules), register 0x001
-// [31:16] (regs.v): what a host checks before it uses an image.
-//   2: rx_ctrl bit 2 reads "the last start was refused", and a start of
-//      sc16 with two channels in 1R1T is refused (PROTOCOL.md 6)
+// [31:16] (regs.v): what a host can check before it uses an image (the
+// host does not check it yet).
+//   2: a start of sc16 with two channels in 1R1T is refused and rx_ctrl
+//      bit 2 says so; a lost sample path abandons the rx packet in
+//      progress (1 sent it zero-filled) and ends any tx burst; a time set
+//      copies its value when accepted, and a sample-path reset cancels it;
+//      0x005 counts strobes, undisturbed by a time set (PROTOCOL.md 6)
 localparam [15:0] PROTOCOL_VERSION = 16'd2;
 // packet types, header word 0 bits 19:16
 localparam [3:0] T_RX      = 4'd0;

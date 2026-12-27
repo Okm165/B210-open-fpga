@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Every clock-domain crossing of the b210 top, as the synthesised netlist
+# must show it (scripts/cdc_lint.py, run by scripts/build.sh after yosys).
+# Domains: bus_clk (MMCM), dclk (the AD9361's DATA_CLK), async (MMCM LOCKED,
+# IDELAYCTRL RDY). A crossing the netlist has and this list lacks, or a line
+# that matches nothing, fails the build.
+#
+#   sync    PATTERN = the first synchroniser stage (flattened register name):
+#           an FDRE fed by one flip-flop of the other domain, no logic between,
+#           driving only the second stage
+#   reset   PATTERN = a flop whose PRE/CLR is set from the other domain: a
+#           reset bridge (asynchronous assertion, release on its own clock)
+#   bundle  PATTERN = the SOURCE (data held stable by a qualifier that crosses
+#           on its own sync line); any structure, owner says who guarantees it
+#
+# kind   pattern               owner           what
+sync     g_now.g1              gray_sync       sample_domain's time `now`, registered Gray (now_g)
+sync     g_cdc_lost.g1         gray_sync       rx crossing losses, registered Gray (cdc_lost_g)
+sync     g_underflow.g1        gray_sync       UNDERFLOW count, registered Gray
+sync     g_late.g1             gray_sync       LATE count, registered Gray
+sync     g_burst_ack.g1        gray_sync       BURST_ACK count, registered Gray
+sync     g_ticks.g1            gray_sync       free-running strobe count for the sample-rate register
+sync     rx_cross.wp_g1        cdc_fifo        rx crossing write pointer, registered Gray
+sync     rx_cross.rp_g1        cdc_fifo        rx crossing read pointer, registered Gray
+sync     tx_cross.wp_g1        cdc_fifo        tx crossing write pointer, registered Gray
+sync     tx_cross.rp_g1        cdc_fifo        tx crossing read pointer, registered Gray
+sync     sample.time_req1      sample_domain   time-set request toggle (regs.time_req)
+sync     time_ack1             b210            time-set acknowledge toggle (sample_domain.time_ack)
+sync     sample.rx_source1     sample_domain   rx source select, quasi-static
+sync     radio.two1            ad9361_io       2R2T port mode, quasi-static
+sync     alive1                b210            sclk_alive: the sample clock runs
+sync     txa                   b210            tx_active, for the TX/RX LED
+sync     ready1                b210            IDELAYCTRL RDY
+reset    bus_rs                b210            rst: MMCM LOCKED low sets it, released on bus_clk
+reset    ref_rst               b210            IDELAYCTRL reset, from LOCKED
+reset    x_rst                 b210            sample-path reset, set while LOCKED is low
+reset    s_rs                  b210            srst: x_rst sets it, released on dclk
+bundle   *time_set             regs            the time to set: a shadow regs loads only with the request toggle and holds while time_req != time_ack; sample_domain reads it only then
+bundle   rx_cross.mem*         cdc_fifo        LUT RAM entry -> q: read only after its write pointer crossed (>= 2 rclk after the write)
+bundle   tx_cross.mem*         cdc_fifo        LUT RAM entry -> q, as above

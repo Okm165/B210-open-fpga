@@ -83,12 +83,24 @@
 // bad_packets and seq_errors keep their counts (not cleared). The packet
 // FIFO must be reset with it: a packet half read is not resumed.
 //
+// Sample-path reset (path_rst, level, b210's x_rst): the sample side has
+// lost its clock or been reset, its burst state and the crossing's entries
+// are gone, and the time restarts at 0. That is a burst boundary here too,
+// so no part of a burst open at the reset can play afterwards on a
+// restarted timeline: while path_rst is high, s_valid is 0, the burst is
+// closed (in_burst 0) and the packet in progress is dropped (its remaining
+// words skipped, nothing counted: the reset, not the packet, ended it); no
+// new packet is started. After it falls, a packet that continued the lost
+// burst has no burst to continue: an orphan, counted in bad_packets like
+// any other (PROTOCOL.md 3.3). The tx ring keeps the packets not yet begun.
+//
 // Throughput: one word taken and one sample time given per cycle at most,
 // so 2 channels sc16 (2 words per sample time) run at 50 M sample times/s.
 `default_nettype none
 
 module tx_deframer (
   input  wire        clk, rst,
+  input  wire        path_rst,           // the sample path is in reset: end any burst
   // packets
   input  wire        r_avail,
   input  wire [31:0] r_data,
@@ -158,9 +170,9 @@ module tx_deframer (
 
   // decoding: take a word when the next sample time is not complete and the
   // buffer has words left; give a sample time when it is complete
-  wire give = state == BODY && n != 0 && nb >= tbits && (!s_valid || !s_full);
+  wire give = state == BODY && n != 0 && nb >= tbits && (!s_valid || !s_full) && !path_rst;
   wire [6:0] nb1 = give ? nb - tbits : nb;
-  wire take_body = state == BODY && !ended && r_avail && nb1 < tbits && n != 0;
+  wire take_body = state == BODY && !ended && r_avail && nb1 < tbits && n != 0 && !path_rst;
   wire take_head = state == HEAD && r_avail;
   wire take_skip = state == SKIP && r_avail;
   assign r_take = take_body || take_head || take_skip;
@@ -175,6 +187,15 @@ module tx_deframer (
     if (s_valid && !s_full) s_valid <= 0;
     if (rst) begin
       state <= IDLE; s_valid <= 0; in_burst <= 0;
+    end else if (path_rst) begin
+      // the burst ends here; the packet in progress (if any) is dropped
+      s_valid <= 0; in_burst <= 0;
+      case (state)
+        SKIP: if (r_avail && r_last) state <= IDLE;
+        HEAD: state <= r_avail && r_last ? IDLE : SKIP;
+        CHECK, BODY, EOB_ONLY: state <= ended ? IDLE : SKIP;   // (take_body is off)
+        default: state <= IDLE;
+      endcase
     end else case (state)
       IDLE: if (r_avail) begin hw <= 0; ended <= 0; state <= HEAD; end
       HEAD: if (r_avail) begin

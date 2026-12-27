@@ -15,8 +15,20 @@
 //
 // Every run plays, in this order:
 //   invalid  six starts with an invalid configuration (format 0, 3, 4, 15;
-//            channels 0). Each must do nothing: running stays low for 20
-//            cycles, no word is written, nothing is latched.
+//            channels 0), and sc16 with two channels in 1R1T (mode_2r2t
+//            low: over the framer's word rate). Each must do nothing:
+//            running stays low for 20 cycles, no word is written, nothing
+//            is latched, and `refused` is set; a reset clears it, and so
+//            does the next start that runs (sc12 with two channels in
+//            1R1T runs). An invalid start while a stream is armed is
+//            ignored and does not set it.
+//   lost     the sample path is lost (`lost`, b210's x_rst) in the middle
+//            of a packet, once in the stream's first packet and once in a
+//            later one: the packet in progress vanishes from the fifo (the
+//            reader never sees a word of it), its sample times count as
+//            dropped, and a header-only END_OF_BURST with OVERFLOW (and
+//            START_OF_BURST if nothing was sent) closes the stream with a
+//            time gap equal to that count.
 //   edge     one stream per end-of-stream corner: stop while waiting for a
 //            start time (no packet at all), stop at START before the first
 //            header (one header-only packet, START_OF_BURST and
@@ -52,6 +64,8 @@
 // FAULT 2: one packet's header length off by 4 bytes (must be caught).
 // FAULT 3: the configuration check is defeated, so an invalid start runs:
 //          the negative control for "an invalid start is ignored".
+// FAULT 4: the abandoned packet is not cancelled in the fifo (w_cancel held
+//          0): its words stay and run into the next packet.
 `timescale 1ns/1ps
 `default_nettype none
 
@@ -69,6 +83,7 @@ module tb_rx_framer;
   reg  [1:0]  channels = 1;
   reg  [12:0] spp = 100;
   reg         start = 0, stop = 0, timed = 0;
+  reg         mode_2r2t = 1, path_lost = 0;
   reg  [63:0] at = 0;
   // the stream's configuration, as it was at start; the inputs above are
   // scrambled while it runs
@@ -124,14 +139,14 @@ module tb_rx_framer;
   end
 
   // -- design ---------------------------------------------------------------------------
-  wire        w_room, w_valid, w_last, running, r_avail, r_last;
+  wire        w_room, w_valid, w_last, w_cancel, running, refused, r_avail, r_last;
   wire [31:0] w_data, overflows, r_data;
   reg         r_take = 0;
   rx_framer dut (.clk(clk), .rst(rst), .s_valid(s_valid), .s_time(st), .s_data(s_data), .s_take(s_take),
-    .format(format), .channels(channels), .spp(spp), .start(start), .stop(stop), .timed(timed),
-    .at(at), .count(count), .w_room(w_room), .w_valid(w_valid), .w_last(w_last),
-    .w_data(w_data), .running(running), .overflows(overflows));
-  packet_fifo #(.AW(14), .MAX(4096)) ring (.clk(clk), .rst(rst), .w_room(w_room), .w_valid(w_valid),
+    .format(format), .channels(channels), .spp(spp), .mode_2r2t(mode_2r2t), .start(start), .stop(stop), .lost(path_lost), .timed(timed),
+    .at(at), .count(count), .w_room(w_room), .w_valid(w_valid), .w_last(w_last), .w_cancel(w_cancel),
+    .w_data(w_data), .running(running), .refused(refused), .overflows(overflows));
+  packet_fifo #(.AW(14), .MAX(4096)) ring (.clk(clk), .rst(rst), .w_cancel(w_cancel), .w_room(w_room), .w_valid(w_valid),
     .w_last(w_last), .w_data(w_data), .r_avail(r_avail), .r_data(r_data),
     .r_last(r_last), .r_take(r_take));
 
@@ -169,7 +184,7 @@ module tb_rx_framer;
   integer cov_drop_last_data = 0, cov_drop_last_hdr = 0, cov_boundary = 0;
   integer cov_spp_full = 0, cov_spp_small = 0, cov_sc12 = 0, cov_sc16 = 0;
   integer cov_ch1 = 0, cov_ch2 = 0, cov_wait = 0, cov_start_busy = 0;
-  integer cov_bad_cfg = 0, cov_fill = 0;
+  integer cov_bad_cfg = 0, cov_fill = 0, cov_lost_first = 0, cov_lost_later = 0;
 
   reg [63:0] next_t = 0;          // time the next packet must start at (unless OVERFLOW)
   reg        expect_first = 0, ended = 1, timed_s = 0, t0_seen = 0;
@@ -178,6 +193,9 @@ module tb_rx_framer;
   // in a packet the checker saw or in `overflows`
   integer    tooks = 0;
   always @(posedge clk) if (s_take && (dut.state == 4 || dut.state == 5)) tooks = tooks + 1;
+  // an abandoned packet's sample times still to come will never come: they
+  // count as dropped, so for the accounting they are "taken" into the drop
+  always @(posedge clk) if (dut.abandon) tooks = tooks + dut.n;
   always @(posedge clk) if (w_valid && w_last) written = written + 1;
   // the stream's first sample: the head when the framer first reaches START
   always @(posedge clk) if (!rst && !t0_seen && dut.state == 2) begin
@@ -296,6 +314,7 @@ module tb_rx_framer;
         errors = errors + 1;
         $display("start ignored: format %0d channels %0d", f, c);
       end
+      if (refused) begin errors = errors + 1; $display("refused still set by a start that runs"); end
     end
   endtask
 
@@ -352,9 +371,9 @@ module tb_rx_framer;
         @(posedge clk);
         if (running || w_valid) bad = 1;
       end
-      if (bad) begin
+      if (bad || !refused) begin
         errors = errors + 1;
-        $display("start with format %0d channels %0d was taken (running %b)", f, c, running);
+        $display("start with format %0d channels %0d was taken (running %b, refused %b)", f, c, running, refused);
       end
       cov_bad_cfg = cov_bad_cfg + 1;
     end
@@ -439,6 +458,35 @@ module tb_rx_framer;
     end
   endtask
 
+  // the sample path lost in the middle of a packet: the stream's first
+  // (first = 1) or a later one
+  task lost_mid(input first, input integer id);
+    integer k, got;
+    begin
+      directed = 1; hold = 0;
+      begin_stream(1, 1, 13'd1000, 0, 0, 0);
+      k = 0; got = 0;
+      while (!got && k < 400000) begin
+        @(posedge clk); k = k + 1;
+        if (dut.state == 4 && (first ? npkts == 0 : npkts >= 2) && dut.n > 100 && dut.n < 900) got = 1;
+      end
+      if (!got) begin errors = errors + 1; $display("stream %0d: never in the middle of a packet", id); end
+      // the radio stops with the path; `lost` stays high for a while
+      src_hold <= 1; path_lost <= 1;
+      repeat (40) @(posedge clk);
+      path_lost <= 0; src_hold <= 0;
+      k = 0;
+      while (!ended && k < 100000) begin @(posedge clk); k = k + 1; end
+      if (!ended) begin errors = errors + 1; $display("stream %0d: no END_OF_BURST after the path was lost", id); end
+      else if (sent + (overflows - overflows0) == 0 || overflows == overflows0) begin
+        errors = errors + 1; $display("stream %0d: nothing counted for the abandoned packet", id);
+      end else if (first) cov_lost_first = cov_lost_first + 1;
+      else cov_lost_later = cov_lost_later + 1;
+      end_stream(id, 0);
+      directed = 0;
+    end
+  endtask
+
   // -- streams --------------------------------------------------------------------------
   integer s_i, life, k, by_count, overflows_fill;
   initial begin
@@ -448,11 +496,29 @@ module tb_rx_framer;
     // an invalid configuration must not start a stream
     bad_start(0, 1); bad_start(3, 3); bad_start(4, 2); bad_start(15, 1);
     bad_start(1, 0); bad_start(2, 0);
+    // sc16 with two channels in 1R1T is over the word rate; sc12 fits
+    mode_2r2t = 0;
+    bad_start(1, 3);
+    @(negedge clk) rst = 1; @(negedge clk) rst = 0;   // a (bus) reset clears `refused`
+    @(posedge clk); #1;
+    if (refused) begin errors = errors + 1; $display("refused not cleared by a reset"); end
+    bad_start(1, 3);
+    counted(2, 3, 13'd64, 32'd128, 8);        // runs, and clears `refused`
+    mode_2r2t = 1;
+
+    // the sample path lost in mid-packet: the first packet, a later one
+    lost_mid(1, 9);
+    lost_mid(0, 10);
 
     // stop while waiting for a start time: no packet at all
     begin_stream(1, 1, 64, 0, 1, st + 100000);
     repeat (30) @(posedge clk);
     if (!running) begin errors = errors + 1; $display("a timed start did not arm"); end
+    // an invalid start while armed: ignored, `refused` not set
+    format = 0; start <= 1; @(posedge clk); start <= 0; repeat (3) @(posedge clk); format = 1;
+    if (refused || !running) begin
+      errors = errors + 1; $display("an invalid start while armed: running %b, refused %b", running, refused);
+    end
     end_stream(0, 0);
     if (ended) begin errors = errors + 1; $display("a stream stopped before its start time sent a packet"); end
 
@@ -533,6 +599,8 @@ module tb_rx_framer;
     cover(cov_start_busy,     "a start while a stream runs");
     cover(cov_bad_cfg,        "an invalid configuration that must not start");
     cover(cov_fill,           "a stream that overflows the full fifo");
+    cover(cov_lost_first,     "the path lost in the stream's first packet");
+    cover(cov_lost_later,     "the path lost in a later packet");
     if (SLOW && overflows == overflows_fill) begin errors = errors + 1; $display("SLOW run without a dropped packet"); end
     if (!SLOW && overflows != overflows_fill) begin errors = errors + 1; $display("%0d samples dropped with a fast reader", overflows - overflows_fill); end
     if (npackets != written) begin errors = errors + 1; $display("%0d packets written, %0d read", written, npackets); end
@@ -557,6 +625,23 @@ module tb_rx_framer;
   // -- faults ---------------------------------------------------------------------------
   // an invalid start must not be taken; with this fault the check is off
   initial if (FAULT == 3) force dut.cfg_ok = 1'b1;
+  initial if (FAULT == 4) force dut.w_cancel = 1'b0;
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t", t_err);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
+  end
 endmodule
 
 `default_nettype wire

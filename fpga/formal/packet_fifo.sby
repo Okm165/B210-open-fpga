@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# packet_fifo: no word lost, never withdrawn, for any writer that keeps the
+# contract (scripts/formal.sh)
+# tasks: depth_eq_max AW=3 MAX=8 (room only when empty); two_max AW=3
+# MAX=4 (depth == 2 MAX); odd_max AW=3 MAX=5 and odd_max4 AW=4 MAX=11 (MAX
+# not a power of two, depth < 2 MAX); deep AW=4 MAX=4 (depth > 2 MAX)
+[tasks]
+depth_eq_max
+two_max
+odd_max
+odd_max4
+deep
+cover
+
+[options]
+depth_eq_max: mode prove
+two_max: mode prove
+odd_max: mode prove
+odd_max4: mode prove
+deep: mode prove
+cover: mode cover
+cover: depth 40
+
+[engines]
+depth_eq_max: abc pdr
+two_max: abc pdr
+odd_max: abc pdr
+odd_max4: abc pdr
+deep: abc pdr
+cover: smtbmc
+
+[script]
+depth_eq_max: read -formal -D AW_=3 -D MAX_=8 packet_fifo.v packet_fifo_props.sv
+two_max: read -formal -D AW_=3 -D MAX_=4 packet_fifo.v packet_fifo_props.sv
+odd_max: read -formal -D AW_=3 -D MAX_=5 packet_fifo.v packet_fifo_props.sv
+odd_max4: read -formal -D AW_=4 -D MAX_=11 packet_fifo.v packet_fifo_props.sv
+deep: read -formal -D AW_=4 -D MAX_=4 packet_fifo.v packet_fifo_props.sv
+cover: read -formal -D AW_=3 -D MAX_=4 packet_fifo.v packet_fifo_props.sv
+prep -top packet_fifo_props
+
+[files]
+fpga/rtl/packet_fifo.v
+fpga/formal/packet_fifo_props.sv

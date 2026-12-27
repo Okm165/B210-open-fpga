@@ -31,19 +31,27 @@
 //   5 counters: overflow, underflow, late, sequence, bad, rx_cdc_lost all 0
 //   7 rx source 0 in 1R1T, sc16: channel 0 the model's samples bit-exact
 //     and consecutive; channel 1 (alone) zero; 61440 kS/s (two channels
-//     at 61.44 MS/s would exceed the bus)
+//     at 61.44 MS/s would exceed the bus). A start of sc16 with two
+//     channels in 1R1T is refused: no stream, rx_ctrl bit 2 set, cleared by
+//     the next start that runs. The rate register across a time set in the
+//     middle of its 1 ms window still reads 61440 (it counts strobes, not
+//     differences of the time)
 //   8 DATA_CLK stops during a continuous radio stream: the packet in
-//     progress is completed with zero sample times, then the stream's
-//     END_OF_BURST; status bit 1 and bit 3 fall, the bus side answers
-//     throughout, the rate reads 0. DATA_CLK restarts: status follows; a
-//     new radio stream is exact with the time restarted from 0; a pattern
-//     stream is exact; the counters are as after step 5 (no loss, no
-//     spurious event from the restart)
+//     progress is abandoned (no zero or invented sample time reaches the
+//     host), then a header-only END_OF_BURST with OVERFLOW whose time gap
+//     is the number dropped, counted in event 1; status bit 1 and bit 3
+//     fall, the bus side answers throughout, the rate reads 0. DATA_CLK
+//     restarts: status follows; a new radio stream is exact with the time
+//     restarted from 0; a pattern stream is exact; the counters are as
+//     after step 5 plus that OVERFLOW (no spurious event from the restart)
 //   6 radio control: an AD9361 register written and read back over SPI
 //     (opcode 3) and POLLed over SPI; an ADF4001 word latched; both
 //     devices' timing checked (spi_model.v) at the design's SPI rates;
-//     RESETB low again when the radio register is cleared, and with it
-//     DATA_CLK stops and status bit 1 falls
+//     then RESETB written 0 (the radio register cleared) during a
+//     continuous pattern stream: DATA_CLK stops, status bits 1 and 3 fall,
+//     and the stream closes as in step 8 (the packet in progress abandoned,
+//     no zero sample time sent, a header-only END_OF_BURST, OVERFLOW and
+//     event 1 iff a packet was dropped)
 //   9 one of each trouble counter, register and event code: two bursts
 //     whose time has passed (LATE 2), a sequence jump inside a timed burst
 //     (SEQ_ERROR 1, and its BURST_ACK), a version-2 packet (BAD_PACKET 1),
@@ -53,6 +61,14 @@
 //     first OVERFLOW: rx_hwm >= 2^17 - 4096 words; 16 full tx packets of
 //     a burst timed 1.6 ms ahead: tx_hwm >= 2^16 - 4096; the burst plays
 //     (BURST_ACK)
+//  11 a tx burst of 4 full packets, timed and then untimed, cut by
+//     DATA_CLK stopping while it plays, then a timed one cut by RESETB
+//     written 0: after the path restarts nothing of it plays (the DAC 0,
+//     TX/RX dark), no BURST_ACK, no UNDERFLOW, and each of its packets the
+//     deframer had not begun is an orphan (BAD_PACKET)
+//  12 (after 6) a time set, then a bus reset (GPIF_CTL9): with the sample
+//     path down 0x014 reads 0 and a set is refused; when the radio runs
+//     again the time restarts from 0, not from a value written meanwhile
 // Every step's counters are compared with the counts the bench caused.
 // Every bus cycle: PA enables low, RF switches 1010_0101 (UHD's off
 // state), ref_sel low, SLCS# low, AD9361 CTRL_IN 0001 / EN_AGC 1 / TXNRX 1
@@ -79,7 +95,7 @@ module tb_b210;
   wire resetb, cat_ce, cat_mosi, cat_sclk, cat_miso, pll_ce, pll_mosi, pll_sclk;
   wire data_clk, rx_frame, fb_clk, tx_frame;
   wire [11:0] rx_d, tx_d;
-  reg  clk_on = 0, two_m = 0, check = 0;
+  reg  clk_on = 0, two_m = 0, check = 0, gpif_rst = 0;
   wire c_enable, c_txrx, c_en_agc, c_sync, ref_sel;
   wire [3:0] c_ctrl_in;
   wire [4:0] bsel;                               // {tx_bandsel_b, tx_bandsel_a, rx_bandsel_c, rx_bandsel_b, rx_bandsel_a}
@@ -92,7 +108,7 @@ module tb_b210;
     .data_clk(data_clk), .rx_frame(rx_frame), .rx_d(rx_d), .fb_clk(fb_clk), .tx_frame(tx_frame), .tx_d(tx_d));
   b210 dut (.codec_main_clk_p(ref), .codec_main_clk_n(!ref), .IFCLK(ifclk), .GPIF_D(d),
     .GPIF_CTL0(slcs), .GPIF_CTL1(slwr), .GPIF_CTL2(sloe), .GPIF_CTL3(slrd), .GPIF_CTL7(pktend),
-    .GPIF_CTL11(a1), .GPIF_CTL12(a0), .GPIF_CTL4(flaga), .GPIF_CTL5(flagb), .GPIF_CTL9(1'b0),
+    .GPIF_CTL11(a1), .GPIF_CTL12(a0), .GPIF_CTL4(flaga), .GPIF_CTL5(flagb), .GPIF_CTL9(gpif_rst),
     .codec_reset(resetb), .cat_ce(cat_ce), .cat_mosi(cat_mosi), .cat_sclk(cat_sclk), .cat_miso(cat_miso),
     .pll_ce(pll_ce), .pll_mosi(pll_mosi), .pll_sclk(pll_sclk),
     .codec_enable(c_enable), .codec_txrx(c_txrx), .codec_en_agc(c_en_agc), .codec_sync(c_sync), .codec_ctrl_in(c_ctrl_in),
@@ -110,6 +126,7 @@ module tb_b210;
     .fpga_drives(!dut.pads.bit_[0].pad_t), .flaga(flaga), .flagb(flagb));
 
   integer errors = 0;
+  integer step = -1;                // the step running (fail fast names it)
   task fail(input [8*80-1:0] what); begin errors = errors + 1; $display("%0t FAIL: %0s", $time, what); end endtask
 
   // -- every bus cycle: pins that must stay at their constants, LEDs ------------------------------
@@ -209,8 +226,8 @@ module tb_b210;
   reg [15:0] raw;
   reg [11:0] got, expv;
   reg [11:0] val [0:3];
-  reg        eob, two_exp, fill_ok, fill_seen, have_k;
-  integer    kr, k_prev, fills;
+  reg        eob, two_exp, fill_ok, fill_seen, have_k, lost_ok;
+  integer    kr, k_prev, fills, lost_n;
   reg [3:0]  want_fmt;
   reg [1:0]  want_ch;
   reg [47:0] burst [0:299];
@@ -223,11 +240,20 @@ module tb_b210;
       B = nv * vb / 8;
       nt = (fx3.recv[DATA][15:0] - 16) / B;
       t = {fx3.recv[DATA + 3], fx3.recv[DATA + 2]};
+      // (lost_ok: a stream that loses its sample path ends in a header-only
+      // END_OF_BURST whose time is after the samples dropped, with OVERFLOW
+      // if there were any)
       if (fx3.recv[DATA][31:28] != 1 || fx3.recv[DATA][19:16] != 0 || fx3.recv[DATA + 1][15:0] != seq[15:0] || !fl[0]
-          || fx3.recv[DATA][23:20] != want_fmt || fx3.recv[DATA][25:24] != want_ch || fl[3]) begin
+          || fx3.recv[DATA][23:20] != want_fmt || fx3.recv[DATA][25:24] != want_ch
+          || (fl[3] && !(lost_ok && fx3.recv[DATA][15:0] == 16 && fl[2]))) begin
         fail("rx header"); $display("  %h %h, format %0d channels %0d configured", fx3.recv[DATA], fx3.recv[DATA + 1], want_fmt, want_ch);
       end
-      if (seq > 0 && t != next_t) begin fail("rx time not contiguous"); $display("  %0d, expected %0d", t, next_t); end
+      if (lost_ok && fx3.recv[DATA][15:0] == 16 && fl[2] && seq > 0) begin
+        lost_n = t - next_t;
+        if (lost_n < 0 || lost_n > 4092 || fl[3] !== (lost_n != 0)) begin
+          fail("sample path lost: the closing packet's gap and OVERFLOW"); $display("  gap %0d, OVERFLOW %b", lost_n, fl[3]);
+        end
+      end else if (seq > 0 && t != next_t) begin fail("rx time not contiguous"); $display("  %0d, expected %0d", t, next_t); end
       for (kk = 0; kk < nt; kk = kk + 1) begin
         for (v = 0; v < nv; v = v + 1) begin
           bit0 = 128 + (kk * nv + v) * vb;
@@ -288,7 +314,7 @@ module tb_b210;
       mode = md; want_fmt = fmt; want_ch = ch;
       wr(16'h024, spp); wr(16'h021, count);
       wr(16'h020, {22'd0, ch, fmt, 4'b0001});
-      seq = 0; total = 0; eob = 0; played = 0; have_k = 0; fill_seen = 0; fills = 0; fill_ok = 0;
+      seq = 0; total = 0; eob = 0; played = 0; have_k = 0; fill_seen = 0; fills = 0; fill_ok = 0; lost_ok = 0; lost_n = 0;
     end
   endtask
 
@@ -318,6 +344,7 @@ module tb_b210;
   integer i, n0, nb, rate;
   initial begin
     wait (dut.locked); repeat (100) @(posedge dut.bus_clk);
+    step = 0;
     // 0
     if (resetb !== 1'b0) fail("AD9361 out of reset at power-up");
     rd(16'h030); if (res !== 0) fail("radio register after power-up");
@@ -340,15 +367,18 @@ module tb_b210;
     wait_status(4'b1000, 4'b1000, 200, "sample path out of reset");
     check = 1;
     $display("%0t 0 no sample clock: bus answers, start ends at once; DATA_CLK late: status follows", $time);
+    step = 1;
     // 1
     wr(16'h003, 32'hA5A5_0F0F); rd(16'h003); if (res !== 32'hA5A5_0F0F) fail("scratch");
     rd(16'h004); if (res[3:0] !== 4'b1111) fail("status: locked, sample clock, delays, sample path");
     $display("%0t 1 identity done", $time);
+    step = 2;
     // 2
     stream_start(PATTERN, 1, 1, 4092, 3 * 4092 + 100);
     while (!eob) rx_packet;
     if (total != 3 * 4092 + 100 || seq != 4) begin fail("rx count"); $display("  %0d in %0d packets", total, seq); end
     $display("%0t 2 rx sc16 x1, 1R1T: %0d samples in %0d packets", $time, total, seq);
+    step = 3;
     // 3
     check = 0; wr(16'h030, 3); two_m = 1;
     rd(16'h030); if (res !== 3) fail("radio register: 2R2T");
@@ -369,6 +399,7 @@ module tb_b210;
     full_window; rd(16'h005); rate = res;
     if (rate < 30719 || rate > 30721) begin fail("sample rate 2R2T"); $display("  %0d kS/s", rate); end
     $display("%0t 3 rx radio sc16 x2, 2R2T: %0d sample times exact, %0d kS/s", $time, total, rate);
+    step = 4;
     // 4
     check = 0; wr(16'h030, 1); two_m = 0; bus_wait(100); check = 1;
     wr(16'h0F0, 2);
@@ -406,9 +437,11 @@ module tb_b210;
     if (txled < 480 || txled > 496) begin fail("TX/RX LED"); $display("  lit %0d bus cycles", txled); end
     exp_c[5] = 1;
     $display("%0t 4 loopback: 300 samples back at exactly T and on P1 as sent, %0d rx samples in %0d packets", $time, total, seq);
+    step = 5;
     // 5: the BURST_ACK event, the trouble counters
     bus_wait(30000);
     counters("5");
+    step = 7;
     // 7
     // (two channels at 61.44 MS/s exceed the bus: channel 0, then channel 1 alone)
     wr(16'h0F0, 0); two_exp = 0;
@@ -421,20 +454,45 @@ module tb_b210;
     while (!eob) rx_packet;
     if (total != 2000) fail("channel 1 count");
     $display("%0t 7 rx radio sc16, 1R1T: %0d sample times exact, channel 1 zero, %0d kS/s", $time, 3 * 4092 + 50, rate);
+    // sc16 with two channels in 1R1T is over the framer's word rate: refused
+    wr(16'h020, {22'd0, 2'd3, 4'd1, 4'b0001});
+    rd(16'h020);
+    if (res[0] !== 1'b0 || res[2] !== 1'b1) begin
+      fail("sc16 x2 in 1R1T: start not refused"); $display("  rx_ctrl %h", res);
+      if (res[0]) begin wr(16'h020, 2); drain; end
+    end
+    two_exp = 0;
+    stream_start(RADIO, 1, 1, 1000, 1500);
+    while (!eob) rx_packet;
+    rd(16'h020); if (res[2] !== 1'b0) fail("refused bit not cleared by a start that runs");
+    // the rate register across a time set in the middle of its window
+    @(posedge dut.bus_clk); while (dut.ms != 30000) @(posedge dut.bus_clk);
+    wr(16'h012, 32'h2000_0000); wr(16'h013, 32'h0000_0003); wr(16'h014, 1);
+    rd(16'h014); while (res[0]) rd(16'h014);
+    if (dut.ms < 30000) fail("bench: the time set did not fit in one rate window");
+    @(posedge dut.bus_clk); while (dut.ms != 0) @(posedge dut.bus_clk);
+    bus_wait(5); rd(16'h005);
+    if (res < 61439 || res > 61441) begin fail("sample rate across a time set"); $display("  %0d kS/s", res); end
+    $display("%0t 7 sc16 x2 in 1R1T refused; %0d kS/s across a time set", $time, res);
+    step = 8;
     // 8
     stream_start(RADIO, 1, 1, 1000, 0);
     while (seq < 3) rx_packet;
-    check = 0; clk_on = 0; fill_ok = 1;
+    // (the clock stops in the middle of a packet: 1000 sample times take
+    // 16.3 us, so 5 us into the next packet)
+    bus_wait(500);
+    check = 0; clk_on = 0; lost_ok = 1;
     while (!eob) rx_packet;
-    // (no zeros at all if the clock stopped just as a packet was complete)
-    if (fx3.recv[DATA][15:0] != 16 || fills >= 1000) begin
-      fail("clock stop: packet completed with zeros, then END_OF_BURST"); $display("  %0d zero sample times", fills);
+    // no zero (fill) sample time reaches the host: radio_check fails on one
+    if (fx3.recv[DATA][15:0] != 16 || lost_n == 0) begin
+      fail("clock stop: the packet in progress dropped, then END_OF_BURST with OVERFLOW"); $display("  %0d dropped", lost_n);
     end
+    exp_c[1] = exp_c[1] + lost_n;
     wait_status(4'b1010, 4'b0000, 50, "clock stop: status");
     rd(16'h004); if (res[3:0] !== 4'b0101) begin fail("clock stopped: status"); $display("  %b", res[3:0]); end
     rd(16'h020); if (res[0]) fail("clock stopped: stream still running");
     full_window; rd(16'h005); if (res !== 0) begin fail("clock stopped: sample rate not 0"); $display("  %0d", res); end
-    $display("%0t 8 DATA_CLK stopped: stream closed after %0d zero sample times, status and rate 0", $time, fills);
+    $display("%0t 8 DATA_CLK stopped: the packet in progress dropped (%0d sample times, OVERFLOW), status and rate 0", $time, lost_n);
     clk_on = 1;
     wait_status(4'b1010, 4'b1010, 200, "clock restart: status");
     check = 1;
@@ -448,6 +506,7 @@ module tb_b210;
     if (total != 2500) fail("pattern count after restart");
     counters("8");
     $display("%0t 8 DATA_CLK restarted: radio and pattern streams exact", $time);
+    step = 9;
     // 9: one of each counter, register and event code
     rd(16'h031); if (res !== 0) fail("bands after power-up");
     wr(16'h031, 32'h0000_0016); rd(16'h031); if (res !== 32'h16) fail("bands readback");
@@ -468,6 +527,7 @@ module tb_b210;
     bus_wait(80000);                               // the burst ends 0.33 ms after its send, then its event
     counters("9");
     $display("%0t 9 LATE x2, SEQ_ERROR, BAD_PACKET, 5 sample times lost in the crossing: registers and events", $time);
+    step = 10;
     // 10: the rings' depth. rx: stop reading until the framer overflows
     wr(16'h0F0, 0); wr(16'h089, 0);
     stream_start(RADIO, 1, 1, 4092, 0);
@@ -487,6 +547,12 @@ module tb_b210;
     bus_wait(40000);
     counters("10");
     $display("%0t 10 rings: rx_hwm %0d at the first overflow, tx_hwm %0d with 16 packets queued", $time, nb, n0);
+    step = 11;
+    // 11
+    cut_burst(1, 0); cut_burst(0, 0); cut_burst(1, 1);
+    counters("11");
+    $display("%0t 11 tx bursts cut by DATA_CLK stopping and by RESETB written 0: nothing played after the restart, no BURST_ACK, orphans counted", $time);
+    step = 6;
     // 6
     op(8'd3, 16'h0000, {8'd0, 1'b1, 5'd0, 10'h123, 8'h5A});               // AD9361 0x123 := 0x5A
     if (ad.r[10'h123] !== 8'h5A) fail("AD9361 SPI write");
@@ -495,10 +561,38 @@ module tb_b210;
     op_arg(8'd3, 8'd1, 16'h0000, 32'h00AB_CDE3);                          // ADF4001
     if (pll.n !== 1 || pll.log[0] !== 24'hABCDE3) fail("ADF4001 word");
     if (ad.errors != 0 || pll.errors != 0) fail("SPI timing or framing");
-    check = 0;
+    $display("%0t 6 radio control: AD9361 write / read / POLL, ADF4001 word (%0d AD9361 frames)", $time, ad.frames);
+    // RESETB written 0 during a continuous stream: it ends as at a clock stop
+    wr(16'h0F0, 1);
+    stream_start(PATTERN, 1, 1, 1000, 0);
+    while (seq < 3) rx_packet;
+    check = 0; lost_ok = 1;
     wr(16'h030, 0); if (resetb !== 1'b0) fail("RESETB not asserted again");
+    while (!eob) rx_packet;
+    // no zero (fill) sample time reaches the host: the pattern check fails on one
+    if (fx3.recv[DATA][15:0] != 16) fail("RESETB written 0: a header-only END_OF_BURST");
+    exp_c[1] = exp_c[1] + lost_n;
     wait_status(4'b1010, 4'b0000, 50, "RESETB low: sample clock and path down");
-    $display("%0t 6 radio control: AD9361 write / read / POLL, ADF4001 word (%0d AD9361 frames); RESETB low stops the clock", $time, ad.frames);
+    rd(16'h020); if (res[0]) fail("RESETB low: stream still running");
+    counters("6");
+    $display("%0t 6 RESETB written 0 during a stream: clock and path down, %0d sample times dropped, header-only END_OF_BURST (OVERFLOW %b)", $time, lost_n, fl[3]);
+    step = 12;
+    // 12: a time set, then a bus reset
+    wr(16'h030, 1); wait_status(4'b1010, 4'b1010, 200, "radio running again");
+    wr(16'h012, 32'h0000_0000); wr(16'h013, 32'h0000_0009); wr(16'h014, 1);
+    rd(16'h014); while (res[0]) rd(16'h014);
+    now_time; if (t < 64'h0000_0009_0000_0000) begin fail("time set before the bus reset"); $display("  %h", t); end
+    gpif_rst = 1; #200 gpif_rst = 0;
+    wait (dut.locked); bus_wait(100);
+    if (resetb !== 1'b0) fail("bus reset: RESETB not back to 0");
+    rd(16'h014); if (res[0]) fail("bus reset: a time set reads pending with the sample path down");
+    wr(16'h012, 32'h0000_0000); wr(16'h013, 32'h0000_0005); wr(16'h014, 1);   // refused: path down
+    rd(16'h014); if (res[0]) fail("bus reset: a time set taken with the sample path down");
+    wr(16'h030, 1); wait_status(4'b1010, 4'b1010, 200, "radio running after the bus reset");
+    rd(16'h014); if (res[0]) fail("bus reset: a time set pending after the restart");
+    now_time; if (t > 64'd10_000_000) begin fail("bus reset: the time did not restart from 0"); $display("  %h", t); end
+    check = 0; wr(16'h030, 0);
+    $display("%0t 12 bus reset: no set pending or taken with the sample path down, the time restarted from 0", $time);
     if (pin_errs != 0) fail("pins or LEDs");
     if (m.tx_errors != 0) begin fail("tx pins: timing or frame"); $display("  %0d", m.tx_errors); end
     if (fx3.errors != 0) fail("FX3 contract");
@@ -506,6 +600,41 @@ module tb_b210;
     $display("RESULT: %0s", errors == 0 ? "PASS" : "FAIL");
     $finish;
   end
+  // packets the deframer has checked (CHECK lasts one cycle per packet)
+  integer checks = 0;
+  always @(posedge dut.bus_clk) if (dut.deframer.state == 3'd2) checks = checks + 1;
+  // the deframer's progress at the edge the sample path goes into reset
+  integer k_rst = 0;
+  reg     hd_rst = 0, armed = 0;
+  always @(posedge dut.x_rst) if (armed) begin k_rst = checks; hd_rst = dut.deframer.state == 3'd1; armed = 0; end
+  // a burst of 4 full packets cut while it plays: by DATA_CLK stopping, or
+  // (by_resetb) by RESETB written 0 (the radio register cleared)
+  task cut_burst(input timed, input by_resetb);
+    integer c0, k_in, hd, ntx0;
+    begin
+      now_time; c0 = checks;
+      for (i = 0; i < 4; i = i + 1) tx_packet(1, i == 3, i == 0, timed && i == 0, i, t + 20000, 4092);
+      while (dut.sample.tx_active !== 1'b1) @(posedge dut.bus_clk);
+      bus_wait(3000);                              // 30 us into the first packet (66.6 us)
+      check = 0; armed = 1;
+      if (by_resetb) begin wr(16'h030, 0); if (resetb !== 1'b0) fail("tx cut: RESETB not asserted"); end
+      else clk_on = 0;
+      wait (!armed);
+      k_in = k_rst - c0; hd = hd_rst;
+      wait_status(4'b1010, 4'b0000, 50, "tx cut: sample path down");
+      if (by_resetb) wr(16'h030, 1); else clk_on = 1;
+      wait_status(4'b1010, 4'b1010, 200, "tx cut: sample path back");
+      ntx0 = m.ntx; txled = 0; check = 1;
+      bus_wait(30000);                             // the rest of the burst is in the ring: 4 packets in 0.27 ms
+      for (i = ntx0; i < m.ntx; i = i + 1)
+        if (m.txs[i % 65536] !== 0) begin fail("tx cut: a sample played after the restart"); i = m.ntx; end
+      if (txled != 0) begin fail("tx cut: TX/RX lit after the restart"); $display("  %0d cycles", txled); end
+      // the packets not begun when the path reset are orphans
+      exp_c[6] = exp_c[6] + 4 - k_in - hd;
+      $display("%0t 11 burst (%0s) cut by %0s in packet %0d: %0d orphans", $time, timed ? "timed" : "untimed",
+               by_resetb ? "RESETB" : "DATA_CLK", k_in, 4 - k_in - hd);
+    end
+  endtask
   task counters(input [8*2-1:0] step);
     begin
       rd(16'h003);                                 // any result, collects events sent meanwhile
@@ -519,7 +648,23 @@ module tb_b210;
       $display("%0t %0s counters done", $time, step);
     end
   endtask
-  initial begin #30_000_000; $display("RESULT: FAIL (timeout)"); $finish; end
+  initial begin #40_000_000; $display("RESULT: FAIL (timeout)"); $finish; end
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors + fx3.errors + ad.errors + pll.errors + m.tx_errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t, in step %0d", t_err, step);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
+  end
 endmodule
 
 `default_nettype wire

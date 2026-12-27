@@ -49,8 +49,9 @@ way in.
   start it could not keep up with (sc16, two channels, 1R1T: 122.9 M
   words/s against one word per bus cycle). When the sample path is lost
   it abandons the packet in progress (the ring's write pointer goes back)
-  and closes the stream with an OVERFLOW END_OF_BURST: no sample time the
-  radio did not deliver reaches the host.
+  and closes the stream with a header-only END_OF_BURST (OVERFLOW if a
+  packet was abandoned; a timed start not yet reached sends nothing): no
+  sample time the radio did not deliver reaches the host.
 - **tx_deframer**: tx packets into sample times (the inverse of
   rx_framer); checks every header, the sequence within a burst. A
   sample-path reset ends its burst too, so nothing of a burst plays after
@@ -63,17 +64,26 @@ way in.
 - **regs**: the register map, all on the always-running bus clock.
 - **events**: counter increases into event packets.
 - **Benches**: one file per module in fpga/tests, each case stating the
-  result it must give (`fpga/tests/run.sh`, 99 cases). A bench that cannot
-  fail is not a test: gray_sync's case also sends the *binary* counter
-  through a 2 ns skew between its low bits, which the bench must catch
-  (874 errors) and the Gray code must survive. It starts the counter with
-  the low bit of every 16-bit chunk set, because from zero every
-  cross-chunk parity is zero and a broken parity stage is invisible
-  (found by the mutation campaign).
-- **The build's record** is build/fpga/usrp_NAME.txt: the image hash, the
-  commit (a dirty tree is marked), the tool and chipdb hashes, and the
-  timing sign-off: Fmax per clock against its constraint and the two
-  crossing bounds. A timing claim cites it, never a log in
+  result it must give (`fpga/tests/run.sh`, 102 cases). Cases run JOBS at
+  a time (default: the CPU count), longest first, so each has a CPU and
+  LIMIT, the wall-clock seconds per case (default 1500), bounds the
+  design's cost rather than the host's load: it is the longest case's CPU
+  time (tb_b210, 756 CPU-s measured) with 2x to spare. The suite is ~2200
+  CPU-s in all: 912 s wall on 4 jobs, bounded by tb_b210. On a slower CPU
+  or a busy host raise LIMIT. Every bench fails fast: its
+  first error prints `FAIL: first error ...` and `RESULT: FAIL` and ends the
+  run (`PLUSARGS=+FAIL_ALL fpga/tests/run.sh` runs to the end and counts
+  every error). A bench that cannot fail is not a test: gray_sync's case
+  also sends the *binary* counter through a 2 ns skew between its low bits,
+  which the bench must catch (874 errors when run to the end with
+  +FAIL_ALL) and the Gray code must survive. It starts the counter with the low bit of every 16-bit
+  chunk set, because from zero every cross-chunk parity is zero and a
+  broken parity stage is invisible (found by the mutation campaign).
+- **The build's record** is build/fpga/NAME.txt (`b210.txt` by default;
+  no record of the current tree exists until its next build): the image
+  hash, the commit (a dirty tree is marked), the tool and chipdb hashes,
+  the CDC lint's verdict, and the timing sign-off: Fmax per clock against
+  its constraint and the two crossing bounds. A timing claim cites it, never a log in
   build/fpga/logs/, which an earlier attempt may have left.
 
 Clocks (`b210.v`): one MMCM from the 40 MHz reference, VCO 1200 MHz:
@@ -95,14 +105,53 @@ synthesis) follows every flop whose clock differs from its source's and
 accepts it only as an entry of `fpga/crossings.txt`: a two-flop
 synchroniser fed by one register (nothing combinational, no SRL), a reset
 pin, or a bundle whose sources are all named (held stable by a
-handshake). An unlisted crossing or a stale entry fails the build.
+handshake). An unlisted crossing or a stale entry fails the build. It also
+fails a multi-bit register that loads from a reset asserted from another
+clock and is not reset by it: srst rises at any moment of DATA_CLK, and
+an event counter that loaded from it could take a half-done increment, so
+each counter adds a one-bit event register instead. Its own negative
+controls (`scripts/test_cdc_lint.py`, tiny hand-made netlists) run first.
+Every packet_fifo also checks its writer's promise in simulation (at most
+depth - MAX words in at a packet's first word, no packet over MAX) and
+ends the bench with a FAIL if it is broken, in every bench.
 
-Formal proofs (`scripts/formal.sh`, SymbiYosys; fpga/formal): gray_sync's
-latency for every input, cdc_fifo's order, bound and data under every
-clock ratio (multiclock), packet_fifo's "no word lost, none withdrawn" for
-any writer that keeps its contract, at four depth/MAX ratios. They need
-`sby` and a solver, which the synthesis image does not carry (the script's
-header says how to add them).
+Formal proofs (`scripts/formal.sh`, SymbiYosys, fpga/formal; run with
+Yosys 0.72+120, which the synthesis image does not carry: the script's
+header says how to add sby and a solver). A proof holds for the
+parameters it was run at, and only those:
+
+| Module | Proved | Parameters | Engine | Shipped instances |
+| --- | --- | --- | --- | --- |
+| gray_sync | b = gray2bin(input 4 clocks earlier), every input sequence | W = 16, W = 64 | k-induction (smtbmc, yices), depth 6 | W = 64 (now), W = 16 (counters): proved |
+| cdc_fifo | never over DEPTH entries; no read of nothing; the k-th entry written is the k-th read, unchanged; under every ratio and phase of two free clocks, reset as b210 gives it | W = 2, AW = 2 | PDR (abc pdr), unbounded | W = 112 / 116, AW = 4: not proved |
+| packet_fifo | no word lost (a slot for every word of a writer that keeps the contract: w_room at a packet's first word, at most MAX words, cancel anywhere); r_avail never withdrawn, steady inside a packet | (AW, MAX) = (3, 8), (3, 5), (4, 11), (3, 4), (4, 4) | PDR, unbounded | (16, 4096), (17, 4096), (9, 256) x 2, (7, 32): not proved |
+
+Each module also has a cover task (smtbmc: depth 6, 80 and 40), which
+reaches every cover statement, so no proof holds vacuously. After the
+proofs, `scripts/formal.sh` runs each one's negative control, one
+deliberate error in a copy of the sources under build/formal/neg, and
+requires it to FAIL: gray_sync claimed at latency 3 (k-induction fails
+in the base case), cdc_fifo's full test by the binary rule on Gray
+pointers (PDR: a counterexample at frame 19), packet_fifo with the ROOM
+rule it had before this change (BMC depth 12 at (3, 8): the no-loss
+assertion fails).
+
+- The shipped widths and depths are not among the proved ones, except
+  gray_sync's. What carries over is an argument, not a proof. The FIFOs'
+  data are stored and passed on, never inspected (data independence:
+  tracking one entry with 2 data bits stands for any width). Their logic
+  is the same at every AW: pointers modulo 2^(AW+1), Gray-coded in
+  cdc_fifo. packet_fifo's MAX enters only through ROOM, and the
+  parameter sets take each branch of its rule: depth = MAX, MAX < depth <
+  2 MAX, depth = 2 MAX, depth > 2 MAX. The shipped instances are all in
+  the last two classes.
+- PDR's run time depends heavily on the host's load: (4, 11) took 4:20
+  alone at load ~115 and 18:35 beside the other tasks; a first attempt at
+  load ~300 was stopped unproved after 60 minutes.
+- Not proved: packet_fifo's word order and data (the bench checks them);
+  a writer that checks w_room with one word of its previous packet still
+  in flight, as rx_framer and command do (safe while depth >= 2 MAX; the
+  simulation check in packet_fifo covers it in every bench).
 
 Sources:
 
@@ -126,9 +175,13 @@ fpga/
     events.v        event packets from counters
     ad9361_io.v     the AD9361 data port: DATA_CLK through one BUFG, the
                     sample strobe, rx/tx words, frames, FB_CLK (RX_IDELAY taps)
-    protocol.vh     packet constants (PROTOCOL.md 2)
+    protocol.vh     packet constants (PROTOCOL.md 2), the protocol version
   tests/            tb_<block>.v per block, tb_b210.v end to end, device
                     models (FX3, SPI, AD9361 port), run.sh
+  formal/           SymbiYosys proofs: NAME.sby + NAME_props.sv for
+                    gray_sync, cdc_fifo, packet_fifo (scripts/formal.sh)
+  crossings.txt     every clock-domain crossing the netlist may have
+                    (scripts/cdc_lint.py)
 ```
 
 ## Rust crate (`host/b210`)

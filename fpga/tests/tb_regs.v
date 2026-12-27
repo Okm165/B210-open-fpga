@@ -15,7 +15,12 @@
 // pending; reading time_lo then time_hi gives one coherent 64-bit time
 // while `now` runs across a 2^32 carry every few cycles; status 0x004
 // shows locked, sample_running, delay_ready and sample_ready in bits
-// 0 .. 3 as they change; the radio register's RESETB [0] and 2R2T [1] and the bands
+// 0 .. 3 as they change; the time-set handshake owns the value that
+// crosses: time_set changes only at an accepted set (it is 0x012/0x013 as
+// they were then), so writes to 0x012/0x013 while a set is pending reach it
+// only at the next set; a set is accepted only with none pending and the
+// sample path out of reset, and 0x014 reads "pending" only while the
+// sample path is out of reset (a sample-path reset cancels a set); the radio register's RESETB [0] and 2R2T [1] and the bands
 // register's five bits reach their outputs exactly and start at 0 after
 // a reset; 0x0F1 (step 1's strobe_div) is gone: reads 0, writes ignored.
 // Every address is read right after power-up, before any write, and again
@@ -39,7 +44,9 @@ module tb_regs;
   wire [31:0] rdata;
   // now: a carry from bit 31 to bit 32 every 64 cycles
   reg  [63:0] now = 64'h0000_0005_FFFF_FFC0;
-  always @(posedge clk) now <= now + 1;
+  // (the low half runs FFFFFFC0 .. FFFFFFFF and wraps there, so the carry
+  // into bit 32 really comes every 64 cycles, not once)
+  always @(posedge clk) now <= now[31:0] == 32'hFFFF_FFFF ? {now[63:32] + 32'd1, 32'hFFFF_FFC0} : now + 1;
   reg         ack = 0;
   wire [63:0] time_set, rx_at;
   wire        time_req, rx_start, rx_stop, rx_timed;
@@ -60,7 +67,7 @@ module tb_regs;
     .reg_we(we), .reg_re(re), .reg_addr(addr), .reg_wdata(wdata), .reg_rdata(rdata),
     .locked(1'b1), .sample_running(running), .delay_ready(delay_ready), .sample_ready(ready), .now(now), .time_set(time_set), .time_req(time_req), .time_ack(ack),
     .rx_start(rx_start), .rx_stop(rx_stop), .rx_timed(rx_timed), .rx_format(rx_format), .rx_channels(rx_channels),
-    .rx_count(rx_count), .rx_at(rx_at), .rx_spp(rx_spp), .rx_running(1'b1),
+    .rx_count(rx_count), .rx_at(rx_at), .rx_spp(rx_spp), .rx_running(1'b1), .rx_refused(1'b1),
     .counts(ev), .rx_cdc_lost(32'h77), .cmd_dropped(32'h88),
     .rx_used(rx_used), .tx_used(tx_used), .sample_ksps(sample_ksps),
     .resetb(resetb), .two(two), .bands(bands), .rx_source(rx_source));
@@ -68,7 +75,12 @@ module tb_regs;
   // the time set is acknowledged a random while later
   // (the acknowledging side follows a reset of the requester: a time set
   // pending across a reset is dropped)
-  always @(posedge clk) if (rst) ack <= 0; else if (time_req != ack && rnd(20) == 0) ack <= time_req;
+  // (hold_ack: a directed case keeps a set pending; while the sample path
+  // is in reset the sample side acknowledges without applying)
+  reg hold_ack = 0;
+  always @(posedge clk) if (rst) ack <= 0; else if (time_req != ack && !hold_ack && rnd(20) == 0) ack <= time_req;
+  // time_set as it must be: 0x012 / 0x013 as they were at the last accepted set
+  reg [63:0] ts_m = 0;
 
   // -- reference model ----------------------------------------------------------------
   reg [31:0] m [0:255];      // written values of the rw registers, by address
@@ -98,8 +110,8 @@ module tb_regs;
       16'h005: expect = sample_ksps;
       16'h010: expect = t[31:0];
       16'h011: expect = hi;
-      16'h014: expect = time_req != ack;
-      16'h020: expect = m[8'h20] | 1;            // [0] reads "running"
+      16'h014: expect = time_req != ack && st_p[2];
+      16'h020: expect = m[8'h20] | 5;            // [0] reads "running", [2] "refused" (both tied 1)
       16'h080, 16'h081, 16'h082, 16'h083, 16'h084, 16'h085: expect = ev[32 * (a - 16'h080) +: 32];
       16'h086: expect = 32'h77;
       16'h087: expect = 32'h88;
@@ -150,7 +162,7 @@ module tb_regs;
   reg [15:0] a;
   reg [31:0] d, e, hi;
   reg [63:0] t_lo;
-  reg        req0, ack0;
+  reg        req0, ack0, rdy0;
   integer n, kind;
   task wr(input [15:0] aa, input [31:0] dd);
     begin @(negedge clk); we = 1; addr = aa; wdata = dd; @(negedge clk); we = 0; end
@@ -224,6 +236,33 @@ module tb_regs;
     // the sample rate is reported as written by the top
     sample_ksps = 17'd30770; rd(16'h005, 30770);
     sample_ksps = 17'd61540;
+    // the time-set handshake owns time_set: set A, then while it is pending
+    // write B to 0x012/0x013 and try another set; time_set stays A until
+    // the next accepted set, which takes B
+    hold_ack = 1;
+    wr(16'h012, 32'hAAAA_0001); wr(16'h013, 32'hAAAA_0002); wr(16'h014, 1);
+    if (time_set !== 64'hAAAA_0002_AAAA_0001 || time_req === ack) begin errors = errors + 1; $display("time set A not taken"); end
+    rd(16'h014, 1);
+    wr(16'h012, 32'hBBBB_0001); wr(16'h013, 32'hBBBB_0002); wr(16'h014, 1);
+    if (time_set !== 64'hAAAA_0002_AAAA_0001) begin errors = errors + 1; $display("time_set changed while a set was pending: %h", time_set); end
+    rd(16'h012, 32'hBBBB_0001); rd(16'h013, 32'hBBBB_0002);
+    hold_ack = 0; while (time_req != ack) @(posedge clk);
+    @(negedge clk);
+    if (time_set !== 64'hAAAA_0002_AAAA_0001) begin errors = errors + 1; $display("time_set changed without a set: %h", time_set); end
+    rd(16'h014, 0);
+    // the sample path in reset: a set is refused, and a pending one reads 0
+    @(negedge clk); ready = 0; req0 = time_req;
+    wr(16'h014, 1);
+    if (time_req !== req0 || time_set !== 64'hAAAA_0002_AAAA_0001) begin errors = errors + 1; $display("time set taken with the sample path in reset"); end
+    @(negedge clk); ready = 1; hold_ack = 1;
+    wr(16'h014, 1);
+    if (time_set !== 64'hBBBB_0002_BBBB_0001) begin errors = errors + 1; $display("time set B not taken: %h", time_set); end
+    rd(16'h014, 1);
+    @(negedge clk); ready = 0; rd(16'h014, 0);                 // cancelled by the sample-path reset
+    hold_ack = 0; while (time_req != ack) @(posedge clk);
+    @(negedge clk); ready = 1; rd(16'h014, 0);
+    ts_m = 64'hBBBB_0002_BBBB_0001; m[8'h12] = 32'hBBBB_0001; m[8'h13] = 32'hBBBB_0002;
+    $display("%0t time set: time_set held while pending, refused with the sample path in reset", $time);
     wander = 1;
     for (n = 0; n < N; n = n + 1) begin
       kind = rnd(4);
@@ -237,17 +276,19 @@ module tb_regs;
         else if (a < 256 && mask[a] != 0) m[a] = d & mask[a];
       end else if (kind == 1) begin                                   // rx_ctrl or time_ctrl
         d = $random(seed);
-        @(negedge clk); we = 1; addr = rnd(2) ? 16'h020 : 16'h014; wdata = d; req0 = time_req; ack0 = ack;
+        @(negedge clk); we = 1; addr = rnd(2) ? 16'h020 : 16'h014; wdata = d; req0 = time_req; ack0 = ack; rdy0 = ready;
         if (addr == 16'h020) begin
           want_start = d[0]; want_stop = d[1];
           m[8'h20] = {22'd0, d[9:8], d[7:4], d[3], 3'd0};
         end
         @(negedge clk); we = 0;
         // time_req toggles exactly when bit 0 is written with no set pending
-        // (ack0: ack before the write's edge; ack only moves at edges)
-        if (addr == 16'h014 && time_req !== ((d[0] && req0 == ack0) ? !req0 : req0)) begin
-          errors = errors + 1; $display("%0t time_req %b after writing %b, was %b, ack %b", $time, time_req, d[0], req0, ack0);
+        // and the sample path ready (ack0, rdy0: before the write's edge;
+        // both only move at edges); time_set takes 0x012/0x013 with it
+        if (addr == 16'h014 && time_req !== ((d[0] && req0 == ack0 && rdy0) ? !req0 : req0)) begin
+          errors = errors + 1; $display("%0t time_req %b after writing %b, was %b, ack %b, ready %b", $time, time_req, d[0], req0, ack0, rdy0);
         end
+        if (addr == 16'h014 && d[0] && req0 == ack0 && rdy0) ts_m = {m[8'h13], m[8'h12]};
       end else begin                                                  // read
         @(negedge clk); re = 1; addr = a; t_lo = now;
         @(negedge clk); re = 0;
@@ -257,6 +298,9 @@ module tb_regs;
           errors = errors + 1; if (errors < 10) $display("%0t read %h: %h, expected %h", $time, a, rdata, e);
         end
         if (FAULT == 1 && a == 16'h011) hi = now[63:32];
+      end
+      if (time_set !== ts_m) begin
+        errors = errors + 1; if (errors < 10) $display("%0t time_set %h, expected %h", $time, time_set, ts_m);
       end
     end
     $display("%0d accesses", N);
@@ -268,7 +312,7 @@ module tb_regs;
     end
     wr(16'h020, 32'h0000_0328); m[8'h20] = {22'd0, 2'd3, 4'd2, 1'b1, 3'd0};      // timed, sc12, 2 channels
     rx_used = 0; tx_used = 0; repeat (3) @(posedge clk);
-    @(negedge clk); rst = 1; reset_model;
+    @(negedge clk); rst = 1; reset_model; ts_m = 0;
     repeat (3) @(posedge clk);
     @(negedge clk); rst = 0;
     if (resetb !== 0 || two !== 0 || bands !== 0 || rx_source !== 0 || rx_format !== 1 || rx_channels !== 1 ||
@@ -278,6 +322,22 @@ module tb_regs;
     sweep("after a reset in the run");
     $display("RESULT: %0s", errors == 0 ? "PASS" : "FAIL");
     $finish;
+  end
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t", t_err);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
   end
 endmodule
 

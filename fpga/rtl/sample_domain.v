@@ -10,7 +10,12 @@
 //
 // Time: now += 1 per strobe. To set it, the bus side puts the new value on
 // time_set, keeps it there and toggles time_req; at the next strobe now
-// becomes time_set and time_ack takes time_req's value.
+// becomes time_set and time_ack takes time_req's value. The handshake has
+// one reset, the sample path's: srst acknowledges a pending request without
+// applying it (time_ack <= time_req), so a set the bus side asked for
+// before or during a sample-path reset never lands on the restarted time
+// (srst is held for many running sclk cycles, so time_ack has caught up
+// with time_req when it falls; regs takes no set while it is high).
 //
 // rx: at every strobe {now, sample} goes into the rx cdc_fifo; the sample
 // is the radio's (rx_source 0), the pattern f(now) (rx_source 1: I0 = t,
@@ -49,13 +54,19 @@
 // Discard: entries are taken until END_OF_BURST, or until a START_OF_BURST
 // of the next burst, which is left at the head and starts it.
 // Event counts leave Gray-coded (gray_sync on the bus side), so do now.
+// ticks: the radio's strobes (`tick`, before the reset gate), counted by a
+// register that nothing resets or sets, Gray-coded the same way: the bus
+// side's sample-rate register differences it, so a time set or a reset
+// (which make `now` jump) cannot disturb the rate.
 // Reset (srst): from the edge it is seen at, idle (no burst, no gap), now
-// 0, tx_active 0 and dac 0; the event counts keep counting (not cleared).
+// 0, time_ack = time_req (a pending set cancelled), tx_active 0 and dac 0;
+// the event counts keep counting (not cleared).
 `default_nettype none
 
 module sample_domain (
   input  wire         sclk, srst,
   input  wire         stb,
+  input  wire         tick,          // the radio's strobe, also in reset (sample-rate count)
   input  wire [47:0]  adc,           // radio sample, {Q1, I1, Q0, I0}
   output reg  [47:0]  dac = 0,       // valid at the strobe after a tx strobe
   input  wire [1:0]   rx_source_async, // 0 radio, 1 pattern, 2 loopback (static)
@@ -74,6 +85,7 @@ module sample_domain (
   output wire         tx_take,
   // events, Gray-coded counts
   output wire [15:0]  cdc_lost_gray, underflow_gray, late_gray, burst_ack_gray,
+  output wire [15:0]  ticks_gray,     // strobes, never reset, Gray-coded
   output reg          tx_active = 0, // in a burst (for antenna switches and LEDs)
   output wire         sclk_alive      // toggles every 2 sclk cycles: the bus side checks the clock, not the strobes
 );
@@ -91,7 +103,7 @@ module sample_domain (
   assign now_gray = now_g;
   wire [63:0] now_n = time_req2 != time_ack ? time_set : now + 1;
   always @(posedge sclk)
-    if (srst) begin now <= 0; now_g <= 0; end
+    if (srst) begin now <= 0; now_g <= 0; time_ack <= time_req2; end
     else if (stb) begin
       now <= now_n; now_g <= now_n ^ (now_n >> 1);
       if (time_req2 != time_ack) time_ack <= time_req2;
@@ -132,7 +144,7 @@ module sample_domain (
     end else begin
       if (live) begin
         gap <= 0;
-        if (late) begin lates <= lates + 1; state <= e_eob ? IDLE : DISCARD; gapped <= 0; end
+        if (late) begin state <= e_eob ? IDLE : DISCARD; gapped <= 0; end
         else if (!e_present || e_eob) begin
           // one ack per burst that played through without a gap. A burst
           // starting at this entry (fresh) had no gap: acked if the entry
@@ -140,7 +152,6 @@ module sample_domain (
           // (its samples after the underflow played shifted). So an entry
           // without a sample acks nothing in idle, and the abort entry
           // (sob = 1, no sample) ends the open burst with no ack.
-          if (fresh ? e_present : !gapped) burst_acks <= burst_acks + 1;
           state <= IDLE; gapped <= 0;
         end else begin
           if (fresh) gapped <= 0;               // a new burst starts here
@@ -148,10 +159,7 @@ module sample_domain (
         end
       end
       if (stb && state == BURST && early) begin state <= IDLE; gap <= 0; gapped <= 0; end
-      if (stb && state == BURST && !tx_valid) begin
-        if (!gap) underflows <= underflows + 1;
-        gap <= 1; gapped <= 1;
-      end
+      if (stb && state == BURST && !tx_valid) begin gap <= 1; gapped <= 1; end
       if (state == DISCARD && tx_valid && (e_eob || e_sob)) state <= IDLE;
     end
     // a gap means the DAC is silent: antenna switches and the PA follow
@@ -168,7 +176,30 @@ module sample_domain (
   wire [47:0] rx_sample = rx_source == 2'd1 ? pattern : rx_source == 2'd2 ? dac_now : adc;
   assign rx_valid = stb;
   assign rx_entry = {now, rx_sample};
-  always @(posedge sclk) if (stb && rx_full) cdc_lost <= cdc_lost + 1;
+
+  // The event counters. srst rises at any moment of sclk (b210's reset
+  // bridge asserts it asynchronously, so that it acts with the clock
+  // stopped), and nothing resets these counters: a multi-bit register that
+  // loaded from srst could take an edge in the middle of srst's change and
+  // update some bits and not others - a half-done increment, a value the
+  // count never had, which its Gray code would carry as a many-bit jump.
+  // So each event is first a one-bit register (ev_*: it may resolve late,
+  // as a synchroniser's first stage does) and the counters add those bits
+  // one clock later: a counter's D and enable come from flip-flops only,
+  // it moves by exactly 0 or 1 per edge, and its registered Gray code by
+  // at most one bit. scripts/cdc_lint.py checks this on the netlist (no
+  // multi-bit register loads from an asynchronously asserted reset).
+  reg ev_late = 0, ev_ack = 0, ev_under = 0, ev_lost = 0;
+  always @(posedge sclk) begin
+    ev_late  <= !srst && live && late;
+    ev_ack   <= !srst && live && !late && (!e_present || e_eob) && (fresh ? e_present : !gapped);
+    ev_under <= !srst && stb && state == BURST && !tx_valid && !gap;
+    ev_lost  <= stb && rx_full;
+    lates      <= lates      + {15'd0, ev_late};
+    burst_acks <= burst_acks + {15'd0, ev_ack};
+    underflows <= underflows + {15'd0, ev_under};
+    cdc_lost   <= cdc_lost   + {15'd0, ev_lost};
+  end
 
   // the clock itself, not the strobe: a slow strobe divider must not look
   // like a stopped clock
@@ -182,10 +213,13 @@ module sample_domain (
   // glitch holds a value the counter never had. Each counter moves by at most
   // 1 per sclk, so its registered Gray code changes one bit at a time.
   reg [15:0] cdc_lost_g = 0, underflow_g = 0, late_g = 0, burst_ack_g = 0;
+  reg [15:0] ticks = 0, ticks_g = 0;
   always @(posedge sclk) begin
     cdc_lost_g <= gray16(cdc_lost); underflow_g <= gray16(underflows);
     late_g <= gray16(lates); burst_ack_g <= gray16(burst_acks);
+    ticks <= ticks + {15'd0, tick}; ticks_g <= gray16(ticks);
   end
+  assign ticks_gray     = ticks_g;
   assign cdc_lost_gray  = cdc_lost_g;
   assign underflow_gray = underflow_g;
   assign late_gray      = late_g;

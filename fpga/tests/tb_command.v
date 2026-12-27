@@ -15,7 +15,10 @@
 // short (missing operations answered with status 3), extra words after the
 // length (up to 256 words in all, the FX3 control buffer), and malformed packets (wrong version, wrong type, bad length,
 // shorter than a header) that must be dropped and counted. The result
-// reader stalls at random.
+// reader stalls at random, now and then for 20 000 cycles, so the result
+// fifo's room runs out and command must wait for it before a result's
+// first word (coverage: it did wait; packet_fifo's simulation check fails
+// the run if a result is begun without room).
 //
 // Register file of the bench: addresses 0..63 read back what was written;
 // 0xF0 is a free-running counter (cycle / 10) to POLL on. AD9361: SPI
@@ -88,7 +91,7 @@ module tb_command;
   wire        cat_ce, cat_sclk, cat_mosi, pll_ce, pll_sclk, pll_mosi;
   wire        cat_miso;
 
-  packet_fifo #(.AW(9), .MAX(256)) cmd (.clk(clk), .rst(rst), .w_room(cmd_room), .w_valid(w_valid),
+  packet_fifo #(.AW(9), .MAX(256)) cmd (.clk(clk), .rst(rst), .w_cancel(1'b0), .w_room(cmd_room), .w_valid(w_valid),
     .w_last(w_last), .w_data(w_data), .w_used(),  .r_avail(cmd_avail), .r_data(cmd_data),
     .r_last(cmd_last), .r_take(cmd_take), .r_used());
   command #(.CLK_MHZ(FAULT == 2 ? 99 : 100)) dut (.clk(clk), .rst(rst),
@@ -97,7 +100,7 @@ module tb_command;
     .reg_we(reg_we), .reg_re(reg_re), .reg_addr(reg_addr), .reg_wdata(reg_wdata), .reg_rdata(reg_rdata),
     .spi_start(spi_start), .spi_dev(spi_dev), .spi_word(spi_word), .spi_done(spi_done), .spi_rdata(spi_rdata),
     .cmd_dropped(cmd_dropped));
-  packet_fifo #(.AW(9), .MAX(256)) rsp (.clk(clk), .rst(rst), .w_room(res_room), .w_valid(res_valid),
+  packet_fifo #(.AW(9), .MAX(256)) rsp (.clk(clk), .rst(rst), .w_cancel(1'b0), .w_room(res_room), .w_valid(res_valid),
     .w_last(res_last), .w_data(res_data), .w_used(),  .r_avail(q_avail), .r_data(q_data),
     .r_last(q_last), .r_take(q_take), .r_used());
 
@@ -364,7 +367,8 @@ module tb_command;
   end
 
   // -- receive and check ------------------------------------------------------------
-  integer got = 0, j = 0, x;
+  integer got = 0, j = 0, x, qhold = 0, waited_room = 0;
+  always @(posedge clk) if (dut.state == 2 && dut.hw == 0 && !res_room) waited_room = waited_room + 1;
   reg [31:0] rx [0:4 + 2*MAXOPS];
   always @(posedge clk) begin
     if (q_take) begin
@@ -372,7 +376,9 @@ module tb_command;
       j = j + 1;
       if (q_last) begin check(got, j); got = got + 1; j = 0; end
     end
-    q_take <= q_avail && !(q_take && q_last) && rnd(4) != 0;
+    if (qhold > 0) qhold = qhold - 1;
+    else if (rnd(20000) == 0) qhold = 20000;
+    q_take <= q_avail && !(q_take && q_last) && rnd(4) != 0 && qhold == 0;
   end
 
   task check(input integer p, input integer words);
@@ -529,11 +535,28 @@ module tb_command;
         n_bad_dev == 0) begin
       errors = errors + 1; $display("coverage: an SPI case never ran");
     end
+    if (waited_room == 0) begin errors = errors + 1; $display("coverage: command never waited for result room"); end
     $display("%0d packets: %0d answered, %0d dropped; %0d register writes", pseq, got, cmd_dropped, wr_count);
     $display("SPI: AD9361 %0d writes, %0d reads, %0d frames; ADF4001 %0d words; POLL over SPI %0d exact, %0d counter, %0d repeats; %0d bad devices",
              n_spi_wr, n_spi_rd, ad.frames, pll.n, n_poll_exact, n_poll_cnt, n_poll_rep, n_bad_dev);
     $display("RESULT: %0s", errors == 0 ? "PASS" : "FAIL");
     $finish;
+  end
+  // -- fail fast ----------------------------------------------------------------------------
+  // The first error ends the run, once the messages of its time step are
+  // out: a broken design (a killed mutant) costs only the time to its first
+  // error, not a whole run, and always ends with a RESULT line. With the
+  // plusarg +FAIL_ALL the run goes on to the end and counts every error.
+  initial begin : fail_fast
+    time t_err;
+    wait ((errors + ad.errors + pll.errors) != 0);
+    t_err = $time;
+    #1;
+    $display("FAIL: first error at %0t", t_err);
+    if (!$test$plusargs("FAIL_ALL")) begin
+      $display("RESULT: FAIL (first error)");
+      $finish;
+    end
   end
 endmodule
 
