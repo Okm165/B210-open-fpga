@@ -40,6 +40,8 @@
 /// The earlier bits XORed into the next one, as distances back from it: the
 /// polynomial's exponents {2, 3, 5, ..., 16} (the FAQ's register taps
 /// 0..11, 13, 14 are its stages; each is one further back once shifted out).
+use crate::sample::StreamChannels;
+
 pub const TAPS: [u32; 14] = [2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
 /// Bits of history the recurrence needs.
@@ -90,12 +92,13 @@ fn count_lines(words: &[u16], into: &mut [u64; LINES]) {
 }
 
 impl Checker {
-    /// Feed one sample time's words (I0 Q0 I1 Q1, the first `2 x channels`
-    /// used): bit 0 of each word is the next bit of its channel's sequence.
-    /// Each channel has its own register (I and Q are separate sequences),
-    /// so the checker keeps one per word position.
-    pub fn feed(&mut self, words: &[i16], channels: usize) {
-        let nv = 2 * channels;              // words per sample time
+    /// Feed a stream's words, I0 Q0 (I1 Q1) per sample time of `channels`:
+    /// bit 0 of each word is the next bit of its channel's sequence. Each
+    /// channel has its own register (I and Q are separate sequences), so the
+    /// checker keeps one per word position. A stream has one channel or
+    /// two, so a sample time has words (HDR-1).
+    pub fn feed(&mut self, words: &[i16], channels: StreamChannels) {
+        let nv = 2 * channels.count();      // words per sample time
         for pos in 0..nv.min(words.len()) {
             self.position(pos, words[pos..].iter().step_by(nv).map(|w| *w as u16 & 0x0FFF));
         }
@@ -170,6 +173,7 @@ impl Checker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sample::StreamChannels::{Both, Ch0};
 
     /// ADI's generator, as the FAQ writes it.
     fn sequence(n: usize) -> Vec<i16> {
@@ -241,11 +245,11 @@ mod tests {
         let mut x: u32 = 1;
         let noise: Vec<i16> = (0..50_000).map(|_| { x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); ((x >> 16) & 0xFFF) as i16 - 2048 }).collect();
         for data in [&words, &noise] {
-            for channels in [1, 2] {
+            for (channels, count) in [(Ch0, 1), (Both, 2)] {
                 let (mut c, mut r) = (Checker::default(), Reference::default());
                 for chunk in data.chunks(4 * 331) {
                     c.feed(chunk, channels);
-                    r.feed(chunk, channels);
+                    r.feed(chunk, count);
                 }
                 assert_eq!((c.bits(), c.mismatches(), c.ones[0]), (r.bits, r.mismatches[0], r.ones[0]));
                 for k in 1..12 {
@@ -272,7 +276,7 @@ mod tests {
         let t = std::time::Instant::now();
         let mut n = 0u64;
         while t.elapsed().as_secs_f64() < 1.0 {
-            c.feed(&packet, 1);
+            c.feed(&packet, Ch0);
             n += packet.len() as u64;
         }
         let rate = n as f64 / t.elapsed().as_secs_f64();
@@ -322,7 +326,7 @@ mod tests {
         // gets the full sequence and every sample time is consumed
         let words: Vec<i16> = bits.iter().flat_map(|&b| [b, b, b, b]).collect();
         let mut c = Checker::default();
-        c.feed(&words, 2);
+        c.feed(&words, Both);
         assert_eq!(c.bits(), 4 * 1000);
         assert!(c.ok(), "mismatches {} ones {:.3}", c.mismatches(), c.ones());
     }
@@ -338,20 +342,20 @@ mod tests {
         // line k carries the sequence k samples ahead: a register stage
         let mut words: Vec<i16> = (0..s.len() - 12).map(|n| (0..12).fold(0i16, |w, k| w | s[n + k] << k)).collect();
         let mut c = Checker::default();
-        for w in &words { c.feed(&[*w, *w], 1); }
+        for w in &words { c.feed(&[*w, *w], Ch0); }
         assert!(c.ok());
         for (k, (m, ones)) in c.upper_lines().iter().enumerate().skip(1) {
             assert!(*m == 0 && (0.4..0.6).contains(ones), "line {k}: {m} mismatches, {ones:.2} ones");
         }
         words[2000] ^= 1 << 3;
         let mut c = Checker::default();
-        for w in &words { c.feed(&[*w, *w], 1); }
+        for w in &words { c.feed(&[*w, *w], Ch0); }
         assert!(c.ok() && c.mismatches() == 0);
         let lines = c.upper_lines();
         assert!(lines[3].0 > 0 && lines.iter().enumerate().skip(1).all(|(k, l)| k == 3 || l.0 == 0), "{lines:?}");
         // a line held at 0 obeys the recurrence: its ones say so
         let mut c = Checker::default();
-        for w in &words { c.feed(&[*w & 1, *w & 1], 1); }
+        for w in &words { c.feed(&[*w & 1, *w & 1], Ch0); }
         assert!(c.upper_lines()[5].1 == 0.0, "{:?}", c.upper_lines());
     }
 }

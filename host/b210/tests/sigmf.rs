@@ -19,7 +19,7 @@ fn radio() -> Meta {
     Meta { rate_hz: Some(30.72e6), lo_hz: Some(2_449_999_998.807_907), start_unix_s: Some(1_766_745_600.123_456),
            hw: Some("Ettus Research USRP B210 (AD9361), open FPGA image".into()),
            b210: Some(B210 { channel: 1, source: "radio".into(), chip_test: None, format: "sc16".into(),
-                             adc_bits: capture::ADC_BITS, lost: 0, gain_db: Some(60.0), bandwidth_hz: Some(19_984_375.0) }) }
+                             adc_bits: b210::sample::ADC_BITS, lost: 0, gain_db: Some(60.0), bandwidth_hz: Some(19_984_375.0) }) }
 }
 
 fn schema_errors(meta: &Path) -> String {
@@ -51,7 +51,7 @@ fn a_capture_writes_sigmf_valid_against_the_schema() {
     let back = capture::read_meta(&data).unwrap();
     assert_eq!(back, Some(radio()));
     // the reader returns the codes written, exactly
-    assert_eq!(capture::read_range(&data, 0, 4096, capture::shift_of(back.as_ref())).unwrap(), codes);
+    assert_eq!(capture::read_range(&data, 0, 4096, capture::shift_of(back.as_ref())).unwrap().into_vec(), codes);
     // B210_SIGMF_KEEP=DIR keeps the recording, for sigmf-python (evidence)
     if let Ok(keep) = std::env::var("B210_SIGMF_KEEP") {
         for f in ["x_ch1.raw", "x_ch1.sigmf-meta"] { std::fs::copy(d.join(f), Path::new(&keep).join(f)).unwrap(); }

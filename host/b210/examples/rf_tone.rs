@@ -24,7 +24,8 @@ use anyhow::{bail, Context, Result};
 use b210::board::{self, Board};
 use b210::config::Config;
 use b210::dsp::TestTone;
-use b210::proto::{Channels, Format};
+use b210::proto::Format;
+use b210::sample::StreamChannels;
 use b210::quality;
 use b210::regs::RxSource;
 use b210::stream::{self, Check, Shape};
@@ -115,7 +116,7 @@ fn main() -> Result<()> {
         eprintln!("b210: warning: {w}");
     }
     let mut radio = board.bring_up().map_err(|(e, _)| e)?;
-    let s = Shape::new(Format::Sc12, Channels::CH0).expect("one channel");
+    let s = Shape::new(Format::Sc12, StreamChannels::Ch0);
     // peak: the strongest component outside DC, a TONE (30 dB over the
     // floor bin) or not; "over" is how far its bin stands over the floor
     println!("{:>6}  {:>10}  {:>9}  {:>7}   {:>9}  {:>9}  {:>7}", "rx dB", "+1MHz dBFS", "rms dBFS",
@@ -172,7 +173,7 @@ fn main() -> Result<()> {
             let bytes: Vec<u8> = iq.iter().flat_map(|v| b210::capture::to_file(*v).to_le_bytes()).collect();
             std::fs::write(&path, bytes)?;
             let b210 = b210::capture::B210 { channel: 0, source: "radio".to_string(), chip_test: None,
-                format: Format::Sc12.to_string(), adc_bits: b210::capture::ADC_BITS, lost: check.lost, gain_db: None,
+                format: Format::Sc12.to_string(), adc_bits: b210::sample::ADC_BITS, lost: check.lost, gain_db: None,
                 bandwidth_hz: None };
             b210::capture::write_meta(&path, &b210::capture::Meta { rate_hz: Some(rate), lo_hz: None, start_unix_s: None,
                 hw: None, b210: Some(b210) })?;

@@ -15,14 +15,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-/// Full scale of the codes: 12-bit two's complement, -2048 ..= 2047. Both
-/// wire formats carry 12-bit codes (sc16 has them in its top 12 bits); every
-/// analysis here works in them.
-pub const FULL_SCALE: f64 = 2048.0;
-
-/// Significant bits of the converter's values: a file holds each code
-/// left-justified in its i16 (code << 4), SigMF's ci16 at full scale.
-pub const ADC_BITS: u32 = 12;
+use crate::sample::{Codes, ADC_BITS};
 
 /// A code as the file holds it: left-justified (U56), full scale +-32768.
 pub fn to_file(code: i16) -> i16 {
@@ -273,8 +266,10 @@ pub fn channel_path(prefix: &Path, c: usize) -> PathBuf {
 
 /// `count` sample times of the channel starting at `first`, read in place
 /// and shifted right by `shift` (`shift_of`) into 12-bit codes: `b210-plot`
-/// needs only its selected interval, not the whole channel.
-pub fn read_range(path: &Path, first: usize, count: usize, shift: u32) -> io::Result<Vec<i16>> {
+/// needs only its selected interval, not the whole channel. The range and
+/// the codes are checked here, once (TYP-B5): a bare file (shift 0) of
+/// values that are no codes is an error, not a panic in a histogram.
+pub fn read_range(path: &Path, first: usize, count: usize, shift: u32) -> io::Result<Codes> {
     use std::io::{Seek, SeekFrom};
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
@@ -290,7 +285,9 @@ pub fn read_range(path: &Path, first: usize, count: usize, shift: u32) -> io::Re
     let mut bytes = vec![0u8; 4 * count];
     f.seek(SeekFrom::Start(4 * first as u64))?;
     f.read_exact(&mut bytes)?;
-    Ok(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) >> shift).collect())
+    let values = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) >> shift).collect();
+    Codes::new(values).map_err(|e| io::Error::new(io::ErrorKind::InvalidData,
+        format!("{}: sample time {}: {e}", path.display(), first + e.index / 2)))
 }
 
 #[cfg(test)]
@@ -305,13 +302,13 @@ mod tests {
         for v in &vals { bytes.extend_from_slice(&v.to_le_bytes()); }
         std::fs::write(&path, &bytes).unwrap();
         // vals are (i, q) pairs: 1000 sample times
-        assert_eq!(read_range(&path, 0, 1000, 0).unwrap(), vals);
-        assert_eq!(read_range(&path, 400, 100, 0).unwrap(), vals[800..1000]);
+        assert_eq!(*read_range(&path, 0, 1000, 0).unwrap(), vals);
+        assert_eq!(*read_range(&path, 400, 100, 0).unwrap(), vals[800..1000]);
         assert!(read_range(&path, 999, 2, 0).is_err());
         // left-justified codes come back exactly
         let bytes: Vec<u8> = vals.iter().flat_map(|v| to_file(*v).to_le_bytes()).collect();
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(read_range(&path, 0, 1000, 4).unwrap(), vals);
+        assert_eq!(*read_range(&path, 0, 1000, 4).unwrap(), vals);
         std::fs::remove_file(&path).ok();
     }
 
@@ -329,7 +326,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("x_ch0.raw");
         std::fs::write(&p, [1i16, -2, 300, -4000].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-        assert_eq!(read_range(&p, 0, 2, 0).unwrap(), vec![1, -2, 300, -4000]);
+        assert_eq!(*read_range(&p, 0, 1, 0).unwrap(), [1, -2]);
+        // TYP-B5: a bare file's value that is no code is refused where it is read
+        let e = read_range(&p, 0, 2, 0).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().ends_with("sample time 1: value -4000 at index 3 is no 12-bit code, expected -2048 to 2047"), "{e}");
+        // the same file left-justified is codes: -4000 >> 4 = -250
+        assert_eq!(*read_range(&p, 1, 1, 4).unwrap(), [300 >> 4, -250]);
         std::fs::write(&p, [0u8; 6]).unwrap();
         assert!(read_range(&p, 0, 1, 0).is_err(), "6 bytes is not whole I/Q pairs");
         let b210 = B210 { channel: 1, source: "pattern".into(), chip_test: Some("prbs".into()), format: "sc16".into(),

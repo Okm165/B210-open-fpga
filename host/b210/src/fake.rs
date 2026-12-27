@@ -468,7 +468,9 @@ impl Model {
                     let rate = format == Some(Format::Sc16) && channels == Some(Channels::BOTH) && self.radio & map::TWO_R2T == 0;
                     self.rx_refused = format.is_none() || channels.is_none() || rate || self.faults.refuse_start;
                     if let (Some(format), Some(channels), false) = (format, channels, self.rx_refused) {
-                        let full = format.full_spp(channels.count());
+                        // rx_framer.v: whole sample times of the channels in a payload (it takes
+                        // channel 1 alone too, which no host stream asks for)
+                        let full = proto::PAYLOAD / format.bytes_per_time(channels.count());
                         let spp = (self.rx_spp as usize).clamp(16, full);
                         self.stream = Some(Stream { format, channels, spp, sequence: 0, first: true, closing: false });
                     }

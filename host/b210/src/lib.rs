@@ -15,6 +15,7 @@ pub mod quality;
 pub mod prbs;
 pub mod proto;
 pub mod regs;
+pub mod sample;
 pub mod stream;
 pub mod units;
 pub mod usb;

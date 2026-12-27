@@ -27,8 +27,9 @@
 use crate::ad9361::{self, Test};
 use crate::config::{Change, Config};
 use crate::device::{self, Device, PollRecord, Probe, Stats};
-use crate::proto::{Channels, Event, Header, Op};
+use crate::proto::{Event, Header, Op};
 use crate::regs::{self, PortMode, RadioReg, RxSource};
+use crate::sample::StreamChannels;
 use crate::units::MeasuredKsps;
 use crate::stream::{self, RxStream, Shape};
 use crate::usb::{self, Ctrl, Link, Nusb, Transport, Warning};
@@ -534,7 +535,7 @@ impl<T: Transport> Rx<'_, T> {
     /// The channels the data port carries now, a stream's default: both
     /// in 2R2T, channel 0 in 1R1T (`regs::RadioReg`'s port mode, which the
     /// last apply set from its configuration's channels).
-    pub fn port_channels(&mut self) -> usb::Result<Channels> {
+    pub fn port_channels(&mut self) -> usb::Result<StreamChannels> {
         Ok(self.port_mode()?.channels())
     }
 
@@ -577,7 +578,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::fake::{self, Fake, Faults, Handle, Model};
-    use crate::proto::{self, Channels, Flags, Format, Kind, Op};
+    use crate::proto::{self, Flags, Format, Kind, Op};
     use crate::usb::Pipe;
     use crate::regs::{self, rx_source};
     use crate::stream::{burst, Check, Error as StreamError};
@@ -586,8 +587,8 @@ mod tests {
     use std::sync::MutexGuard;
 
     const DEPTH: usize = 4;
-    const TWO: Shape = Shape::new(Format::Sc12, Channels::BOTH).unwrap();
-    const ONE: Shape = Shape::new(Format::Sc16, Channels::CH0).unwrap();
+    const TWO: Shape = Shape::new(Format::Sc12, StreamChannels::Both);
+    const ONE: Shape = Shape::new(Format::Sc16, StreamChannels::Ch0);
     const RX_ONLY: &str = "rate_hz = 30.72e6\n[rx]\nlo_hz = 915e6\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\nch1 = { gain_db = 40 }\n";
 
     fn board(faults: Faults) -> (Board<Fake>, Handle) {
@@ -666,7 +667,7 @@ mod tests {
         assert_eq!(check.stale, 0);
         // source, packet size, count, counters and START in one command
         let m = m(&h);
-        let start = m.commands.iter().find(|c| c.contains(&Op::Write { addr: regs::RX_CTRL, data: regs::rx::START | regs::rx::config(TWO.format(), TWO.channels()) })).unwrap();
+        let start = m.commands.iter().find(|c| c.contains(&Op::Write { addr: regs::RX_CTRL, data: regs::rx::START | regs::RxCtrl { format: TWO.format(), channels: TWO.channels() }.config() })).unwrap();
         assert_eq!(&start[..3], &[Op::Write { addr: regs::RX_SOURCE, data: RxSource::Pattern.encode() },
                                  Op::Write { addr: regs::RX_SPP, data: TWO.spp() as u32 },
                                  Op::Write { addr: regs::RX_COUNT, data: 0 }]);
@@ -1110,13 +1111,13 @@ mod tests {
     #[test]
     fn the_default_channels_are_the_data_ports() {
         let (mut b, _h) = board(Faults::default());
-        assert_eq!(b.rx().port_channels().unwrap(), Channels::BOTH, "2R2T");
+        assert_eq!(b.rx().port_channels().unwrap(), StreamChannels::Both, "2R2T");
         b.ctrl().write(regs::RADIO, RadioReg { resetb: true, port: PortMode::OneROneT }.encode()).unwrap();
-        assert_eq!(b.rx().port_channels().unwrap(), Channels::CH0, "1R1T");
+        assert_eq!(b.rx().port_channels().unwrap(), StreamChannels::Ch0, "1R1T");
         // as an apply of one channel a direction leaves it
         let (mut r, _h) = radio(Faults::default());
         r.apply(&Config::parse("rate_hz = 61.44e6\n[rx]\nlo_hz = 915e6\nbandwidth_hz = 20e6\nch0 = { gain_db = 40 }\n").unwrap()).unwrap();
-        assert_eq!(r.rx().port_channels().unwrap(), Channels::CH0);
+        assert_eq!(r.rx().port_channels().unwrap(), StreamChannels::Ch0);
     }
 
     /// D3: the rate a capture records is the rate the AD9361 is configured
@@ -1276,7 +1277,7 @@ mod tests {
         const BURST_ACK: usize = 4;
         let cfg = Config::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 2.45e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n\
                                  [tx]\nlo_hz = 2.45e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 60 }\n").unwrap();
-        let s = Shape::new(Format::Sc12, Channels::CH0).unwrap();
+        let s = Shape::new(Format::Sc12, StreamChannels::Ch0);
         let (mut r, h) = radio(Faults::default());
         let start = m(&h).counters_now();
         let mut acks = Vec::new();
@@ -1377,7 +1378,7 @@ mod tests {
         assert!(matches!(r, Err(StreamError::Transfer(_))), "{r:?}");
         let end = *m(&h).tx.last().unwrap();
         assert_eq!((end.length, end.kind, end.flags), (proto::Length::MIN, Kind::Tx, Flags::END_OF_BURST), "a header-only END_OF_BURST");
-        assert_eq!((end.format, end.channels), (Some(s.format()), s.channels()));
+        assert_eq!((end.format, end.channels), (Some(s.format()), s.channels().wire()));
         assert_eq!(b.tx.pending(), 0);
         // a panic in the packets' source
         let (mut b, h) = board(Faults::default());

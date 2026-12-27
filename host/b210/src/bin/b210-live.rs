@@ -41,6 +41,7 @@ use b210::dsp;
 use b210::proto::Format;
 use b210::quality;
 use b210::regs::{self, RxSource};
+use b210::sample::StreamChannels;
 use b210::stream::{self, Check, Shape};
 use b210::usb;
 use clap::Parser;
@@ -417,7 +418,8 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
         let mut rx = radio.rx();
         board::settled_rate(&mut rx, cfg.rate_hz)?;
         // a valid config's rx channels (checked above: there is an [rx])
-        let shape = Shape::new(Format::Sc12, cfg.chains().rx).expect("checked above: there is an [rx]");
+        let rx_channels = StreamChannels::of(cfg.chains().rx).expect("checked above: there is an [rx], ch0 or both");
+        let shape = Shape::new(Format::Sc12, rx_channels);
         let channels = shape.count();
         shape.check_bus(cfg.rate_hz)?;
         // the counters around each stream (read as it starts), never across
@@ -512,7 +514,7 @@ fn transform(plan: &dsp::Plan, b: &Block) -> (dsp::Spectrum, usize, usize) {
         for (iq, f) in segment.as_chunks_mut::<2>().0.iter_mut().zip(b.values[start * step..].chunks_exact(step)) {
             iq.copy_from_slice(&f[2 * b.channel..2 * b.channel + 2]);
         }
-        clipped += segment.iter().filter(|v| **v == -2048 || **v == 2047).count();
+        clipped += segment.iter().filter(|v| b210::sample::at_rail(**v)).count();
     });
     (s, clipped, 2 * frames)
 }

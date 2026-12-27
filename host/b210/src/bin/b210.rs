@@ -21,8 +21,9 @@ use anyhow::{bail, Context, Result};
 use b210::ad9361::Test;
 use b210::board::{self, Board, Rx};
 use b210::dsp::TestTone;
-use b210::proto::{self, Channels, Format};
+use b210::proto::{self, Format};
 use b210::regs::{self, rx_source, Counters, RxSource};
+use b210::sample::{self, StreamChannels};
 use b210::stream::{self, Check, Shape};
 use b210::usb::{self, Nusb, OnBus, DEPTH_MS_DEFAULT};
 use clap::{Args, Parser, Subcommand};
@@ -146,10 +147,11 @@ mod tests {
     #[test]
     fn the_channels_follow_the_port_and_two_of_a_one_channel_port_are_refused() {
         let args = |channels| StreamArgs { seconds: 1.0, format: Format::Sc12, channels, depth_ms: DEPTH_MS_DEFAULT };
-        assert_eq!(shape(&args(None), Channels::CH0).unwrap().count(), 1);
-        assert_eq!(shape(&args(None), Channels::BOTH).unwrap().count(), 2);
-        assert_eq!(shape(&args(Some(Channels::CH0)), Channels::BOTH).unwrap().count(), 1);
-        let e = shape(&args(Some(Channels::BOTH)), Channels::CH0).unwrap_err();
+        use StreamChannels::{Both, Ch0};
+        assert_eq!(shape(&args(None), Ch0).unwrap().count(), 1);
+        assert_eq!(shape(&args(None), Both).unwrap().count(), 2);
+        assert_eq!(shape(&args(Some(Ch0)), Both).unwrap().count(), 1);
+        let e = shape(&args(Some(Both)), Ch0).unwrap_err();
         assert!(e.to_string().contains("the data port carries one channel"), "{e}");
     }
 
@@ -305,7 +307,7 @@ struct StreamArgs {
     /// carries, as the last configuration applied set it: 2 in 2R2T, 1 in
     /// 1R1T]
     #[arg(long, value_parser = channel_count)]
-    channels: Option<Channels>,
+    channels: Option<StreamChannels>,
     /// host buffering per direction, ms of the 400 MB/s bus limit (1..100)
     #[arg(long, default_value_t = DEPTH_MS_DEFAULT)]
     depth_ms: f64,
@@ -319,20 +321,24 @@ const LEAD: f64 = 0.3;
 const TAIL: f64 = 0.02;
 
 /// `--channels`: a count, 1 or 2.
-fn channel_count(s: &str) -> std::result::Result<Channels, String> {
-    s.parse().ok().and_then(Channels::first).filter(|c| !c.is_empty()).ok_or_else(|| "1 or 2".into())
+fn channel_count(s: &str) -> std::result::Result<StreamChannels, String> {
+    match s {
+        "1" => Ok(StreamChannels::Ch0),
+        "2" => Ok(StreamChannels::Both),
+        _ => Err("1 or 2".into()),
+    }
 }
 
 /// A stream's shape: the channels asked for, else the data port's
 /// (`port`, `Rx::port_channels`); two from a port that carries one are
 /// refused before anything runs.
-fn shape(a: &StreamArgs, port: Channels) -> Result<Shape> {
+fn shape(a: &StreamArgs, port: StreamChannels) -> Result<Shape> {
     let channels = a.channels.unwrap_or(port);
     if channels.count() > port.count() {
         bail!("--channels {}: the data port carries one channel (1R1T: the configuration applied last has one \
                channel a direction); --channels 1, or apply a two-channel configuration", channels.count());
     }
-    Ok(Shape::new(a.format, channels).expect("--channels is 1 or 2 (channel_count)"))
+    Ok(Shape::new(a.format, channels))
 }
 
 fn mbytes(s: Shape, rate: f64) -> f64 {
@@ -933,7 +939,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     for (ch, path) in paths.iter().enumerate() {
         let b210 = capture::B210 {
             channel: ch, source: c.source.to_string(), chip_test: chip_test.name().map(str::to_string),
-            format: a.format.to_string(), adc_bits: capture::ADC_BITS, lost: check.lost,
+            format: a.format.to_string(), adc_bits: sample::ADC_BITS, lost: check.lost,
             gain_db: rx_back.map(|r| r.gain_db[ch]), bandwidth_hz: rx_back.map(|r| r.bandwidth_hz),
         };
         capture::write_meta(path, &capture::Meta { rate_hz: Some(rate), lo_hz: rx_back.map(|r| r.lo_hz), start_unix_s,
@@ -946,7 +952,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     let mut reports: Vec<(usize, quality::Report)> = Vec::new();
     println!("analysis: {SUMMARY_FFT}-point spectrum per channel (b210-plot defaults to 4096)");
     for (ch, path) in paths.iter().enumerate() {
-        let Some(r) = quality::analyze_file(path, rate, SUMMARY_FFT, 16 - capture::ADC_BITS)? else { continue };
+        let Some(r) = quality::analyze_file(path, rate, SUMMARY_FFT, 16 - sample::ADC_BITS)? else { continue };
         reports.push((ch, r));
         let r = &reports.last().unwrap().1;
         let l = &r.level;

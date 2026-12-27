@@ -51,7 +51,7 @@ fn main() -> Result<()> {
 
     // the stream's shape: sc12, the channels the applied direction enables
     // (one channel is channel 0); none is no stream
-    let Some(s) = Shape::new(Format::Sc12, cfg.chains().rx) else {
+    let Some(s) = b210::sample::StreamChannels::of(cfg.chains().rx).map(|c| Shape::new(Format::Sc12, c)) else {
         bail!("the configuration has no [rx] section");
     };
     let board = Board::open(DEPTH_MS_DEFAULT)?;
@@ -98,7 +98,7 @@ fn main() -> Result<()> {
         let (di, dq) = (si[ch] / frames, sq[ch] / frames);
         let rms = ((sum[ch] / frames - di * di - dq * dq).max(0.0)).sqrt().max(1e-12);
         println!("ch{ch}: rms {:.1} dBFS (DC removed), DC {di:+.2}/{dq:+.2} codes",
-                 20.0 * (rms / 2048.0).log10());
+                 20.0 * (rms / b210::sample::FULL_SCALE).log10());
     }
     println!("{} sample times in {streamed:.2} s; lost {}, bad values {}, bad headers {}, bad transfers {}, overflow flags {}",
              check.sample_times, check.lost, check.bad_values, check.bad_headers, check.bad_transfers, check.overflow_flags);

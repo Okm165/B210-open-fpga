@@ -32,8 +32,9 @@
 //!    `RX_STALL`), every queued transfer cancelled and collected. The next
 //!    stream starts from an idle framer and an empty endpoint.
 
-use crate::proto::{self, Channels, Flags, Format, Header, Kind, Length, BUS_BYTES_PER_SEC};
-use crate::regs::{self, rx, Counters, PortMode, RadioReg, RxSource};
+use crate::proto::{self, Flags, Format, Header, Kind, Length, BUS_BYTES_PER_SEC};
+use crate::regs::{self, rx, Counters, PortMode, RadioReg, RxCtrl, RxSource};
+use crate::sample::StreamChannels;
 use crate::usb::{self, Ctrl, Pipe, Transport};
 use nusb::transfer::TransferError;
 use std::ops::Range;
@@ -114,26 +115,25 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// One stream's shape: its wire format and channels, at least one: a
-/// stream of no channel has no sample time and no packet size, so it is no
-/// value of this type.
+/// One stream's shape: its wire format and channels, channel 0 or both
+/// (`StreamChannels`): every value is a stream, with a sample time and a
+/// packet size (HDR-1, K8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     format: Format,
-    channels: Channels,
+    channels: StreamChannels,
 }
 
 impl Shape {
-    /// The shape, or None for no channel.
-    pub const fn new(format: Format, channels: Channels) -> Option<Shape> {
-        if channels.is_empty() { None } else { Some(Shape { format, channels }) }
+    pub const fn new(format: Format, channels: StreamChannels) -> Shape {
+        Shape { format, channels }
     }
 
     pub fn format(self) -> Format {
         self.format
     }
 
-    pub fn channels(self) -> Channels {
+    pub fn channels(self) -> StreamChannels {
         self.channels
     }
 
@@ -144,7 +144,7 @@ impl Shape {
 
     /// Sample times in a full packet.
     pub fn spp(self) -> usize {
-        self.format.full_spp(self.count())
+        self.format.full_spp(self.channels)
     }
 
     pub fn bytes_per_time(self) -> usize {
@@ -155,7 +155,7 @@ impl Shape {
     /// one. The port is a property of the applied configuration (radio
     /// register 0x030 bit 1, `regs::RadioReg`), the channels of the stream.
     pub fn port_matches(self, port: PortMode) -> bool {
-        self.count() == port.channels().count()
+        self.channels == port.channels()
     }
 
     /// The bus cannot carry this stream alone (32 bits x 100 MHz,
@@ -379,7 +379,7 @@ impl Check {
     /// unless OVERFLOW says sample_times were dropped (then the gap is counted
     /// lost), sequence +1. False for a header that must not be used.
     pub fn header(&mut self, h: &Header, s: Shape, n: usize) -> bool {
-        if h.format != Some(s.format) || h.channels != s.channels || !h.flags.contains(Flags::HAS_TIME) {
+        if h.format != Some(s.format) || h.channels != s.channels.wire() || !h.flags.contains(Flags::HAS_TIME) {
             self.bad_headers += 1;
             return false;
         }
@@ -409,7 +409,7 @@ impl Check {
     /// Q0 I1 Q1 tick t must carry (the first `2 x count` of them compared).
     pub fn values(&mut self, h: &Header, v: &[i16], s: Shape, expect: &impl Fn(u64) -> [i16; 4]) {
         if let Some(p) = &mut self.prbs {
-            p.feed(v, s.count());
+            p.feed(v, s.channels());
             return;
         }
         if !self.check_values {
@@ -603,7 +603,7 @@ impl<'a, T: Transport> RxStream<'a, T> {
         ops.extend(Counters::REGS.map(|addr| proto::Op::Read { addr }));
         // time_lo latches time_hi
         ops.extend([proto::Op::Read { addr: regs::TIME_LO }, proto::Op::Read { addr: regs::TIME_HI }]);
-        let config = rx::config(shape.format, shape.channels);
+        let config = RxCtrl { format: shape.format, channels: shape.channels }.config();
         ops.push(proto::Op::Write { addr: regs::RX_CTRL, data: rx::START | config });
         // in the same command: whether the start was taken (rx_framer runs
         // on the bus clock and sets `refused` the cycle after the strobe,
@@ -621,7 +621,7 @@ impl<'a, T: Transport> RxStream<'a, T> {
         if rx_ctrl & rx::REFUSED != 0 && rx_ctrl & rx::RUNNING == 0 {
             (s.stopped, s.ended) = (true, true);
             let cause = rx::refusal(config, mode == PortMode::TwoRTwoT);
-            return Err(Error::Refused { rx_ctrl, cause, format: shape.format, channels: shape.channels.bits(), port });
+            return Err(Error::Refused { rx_ctrl, cause, format: shape.format, channels: shape.channels.wire().bits(), port });
         }
         Ok(s)
     }
@@ -810,7 +810,7 @@ pub fn burst(s: Shape, at: u64, n: u64, value: impl Fn(u64, usize) -> i16) -> im
             flags |= Flags::END_OF_BURST;
         }
         // the length is tx_packet's to set
-        let h = Header { length: Length::MIN, kind: Kind::Tx, format: Some(s.format), channels: s.channels, sequence: p as u16, flags, time: at + i0 };
+        let h = Header { length: Length::MIN, kind: Kind::Tx, format: Some(s.format), channels: s.channels.wire(), sequence: p as u16, flags, time: at + i0 };
         (h, values)
     })
 }
@@ -912,23 +912,24 @@ pub fn within(time: u64, n: usize, from: u64, to: u64) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Channels;
 
-    const S: Shape = Shape::new(Format::Sc12, Channels::BOTH).unwrap();
+    const S: Shape = Shape::new(Format::Sc12, StreamChannels::Both);
 
-    fn shape(format: Format, channels: Channels) -> Shape {
-        Shape::new(format, channels).unwrap()
+    fn shape(format: Format, channels: StreamChannels) -> Shape {
+        Shape::new(format, channels)
     }
 
     #[test]
     fn the_bus_limit_is_checked_where_a_stream_starts() {
-        let two_sc16 = shape(Format::Sc16, Channels::BOTH);
+        let two_sc16 = shape(Format::Sc16, StreamChannels::Both);
         assert!(two_sc16.check_bus(30.72e6).is_ok()); // 245.76 MB/s
         let e = two_sc16.check_bus(61.44e6).unwrap_err();
         assert!(matches!(e, Error::Bus { .. }) && e.to_string().contains("491520000"), "{e}");
         // exactly 400 MB/s is not below the limit
         let e = two_sc16.check_bus(50e6).unwrap_err();
         assert!(e.to_string().contains("400"), "{e}");
-        assert!(shape(Format::Sc16, Channels::CH0).check_bus(61.44e6).is_ok());
+        assert!(shape(Format::Sc16, StreamChannels::Ch0).check_bus(61.44e6).is_ok());
         assert!(S.check_bus(61.44e6).is_ok()); // sc12, 2 channels: 368.64
         // full duplex: 2 x 2 sc16 at 30.72 is 491.52 MB/s, over the bus
         assert!(two_sc16.check_bus(30.72e6).is_ok());
@@ -940,14 +941,14 @@ mod tests {
     #[test]
     fn a_stream_must_match_the_data_port() {
         use crate::regs::PortMode::{OneROneT, TwoRTwoT};
-        assert!(shape(Format::Sc12, Channels::CH0).port_matches(OneROneT));
-        assert!(!shape(Format::Sc12, Channels::BOTH).port_matches(OneROneT));
+        assert!(shape(Format::Sc12, StreamChannels::Ch0).port_matches(OneROneT));
+        assert!(!shape(Format::Sc12, StreamChannels::Both).port_matches(OneROneT));
         assert!(S.port_matches(TwoRTwoT));
-        assert!(!shape(Format::Sc12, Channels::CH0).port_matches(TwoRTwoT));
+        assert!(!shape(Format::Sc12, StreamChannels::Ch0).port_matches(TwoRTwoT));
     }
 
     fn rx_header(time: u64, sequence: u16, flags: Flags) -> Header {
-        Header { length: Length::MIN, kind: Kind::Rx, format: Some(S.format), channels: S.channels, sequence, flags: Flags::HAS_TIME | flags, time }
+        Header { length: Length::MIN, kind: Kind::Rx, format: Some(S.format), channels: S.channels.wire(), sequence, flags: Flags::HAS_TIME | flags, time }
     }
 
     #[test]
@@ -1014,7 +1015,7 @@ mod tests {
         assert_eq!(c.mismatches.len(), REPORTED);
         assert_eq!(c.mismatches[1], Mismatch { time: 101, value: 2, got: 9, want: 2 });
         // one channel compares I0 Q0 only
-        let one = shape(S.format, Channels::CH0);
+        let one = shape(S.format, StreamChannels::Ch0);
         let mut c = Check::default();
         c.values(&h, &[100, 1, 101, 1], one, &expect);
         assert_eq!(c.bad_values, 0);
@@ -1065,7 +1066,7 @@ mod tests {
     /// a payload that reads as a header could not be told from one.
     #[test]
     fn a_stream_survives_any_corruption_short_of_the_threshold() {
-        let s16 = shape(Format::Sc16, Channels::BOTH);
+        let s16 = shape(Format::Sc16, StreamChannels::Both);
         let value = |t: u64| [(t % 256) as i16, (3 * t % 256) as i16, 5, 7];
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
@@ -1162,7 +1163,7 @@ mod tests {
         p[..proto::HEADER].copy_from_slice(&Header { kind: Kind::Result, ..h }.encode());
         assert_eq!(c.packet(&p, S, &expect, &mut values), Seen::default());
         // 4 sample times of 2 channels read as 1 channel: 24 bytes are 8 of 3
-        let one = shape(S.format, Channels::CH0);
+        let one = shape(S.format, StreamChannels::Ch0);
         let p = wire(rx_header(0, 0, Flags::empty()), 4);
         assert!(c.packet(&p, one, &expect, &mut values).sample_times, "whole sample times of the other shape");
         // a payload of 5 bytes is no whole sample time of either
@@ -1174,7 +1175,7 @@ mod tests {
 
     #[test]
     fn burst_packetises_with_flags_sequences_and_times() {
-        let s = shape(Format::Sc16, Channels::CH0); // 4092 per packet
+        let s = shape(Format::Sc16, StreamChannels::Ch0); // 4092 per packet
         let value = |i: u64, v: usize| (i as i16).wrapping_mul(3).wrapping_add(v as i16) & 0x7FF;
         let n = 2 * 4092 + 100;
         let p: Vec<(Header, Vec<i16>)> = burst(s, 1_000, n, value).collect();
@@ -1187,7 +1188,7 @@ mod tests {
         ]);
         assert_eq!(p.iter().map(|(h, _)| (h.sequence, h.time)).collect::<Vec<_>>(), [(0, 1_000), (1, 5_092), (2, 9_184)]);
         assert_eq!(p.iter().map(|(_, v)| v.len()).collect::<Vec<_>>(), [2 * 4092, 2 * 4092, 2 * 100]);
-        assert!(p.iter().all(|(h, _)| h.format == Some(s.format) && h.channels == s.channels && h.kind == Kind::Tx));
+        assert!(p.iter().all(|(h, _)| h.format == Some(s.format) && h.channels == s.channels.wire() && h.kind == Kind::Tx));
         // the values are value(i, v), i counted from the burst's start
         assert_eq!(&p[1].1[..4], &[value(4092, 0), value(4092, 1), value(4093, 0), value(4093, 1)]);
         assert_eq!(*p[2].1.last().unwrap(), value(n - 1, 1));
@@ -1230,15 +1231,16 @@ mod tests {
         assert!(c.clean(), "{c:?}");
     }
 
-    /// A stream of no channel has no sample time: no `Shape` holds one.
+    /// A stream of no channel has no sample time, and channel 1 alone is
+    /// no data port's: no `Shape` holds either (`StreamChannels`), so every
+    /// shape has a packet size (HDR-1, K8).
     #[test]
-    fn zero_channel_shapes_do_not_construct() {
+    fn every_shape_is_a_stream() {
         for format in [Format::Sc12, Format::Sc16] {
-            assert_eq!(Shape::new(format, Channels::NONE), None);
-            // negative control: one or two channels do
-            for channels in [Channels::CH0, Channels::CH1, Channels::BOTH] {
-                let s = Shape::new(format, channels).unwrap();
+            for channels in [StreamChannels::Ch0, StreamChannels::Both] {
+                let s = Shape::new(format, channels);
                 assert!(s.spp() > 0 && s.bytes_per_time() > 0);
+                assert_eq!(s.channels().wire().count(), s.count());
             }
         }
     }

@@ -43,12 +43,13 @@
 // axes; --width/--height are in cells.
 
 use anyhow::{bail, Context, Result};
+use b210::sample::{self, Code12, Codes};
 use b210::{capture, dsp, quality};
 use clap::{Args, Parser, ValueEnum};
 use serde::Deserialize;
 use std::path::PathBuf;
 
-const FS: f64 = capture::FULL_SCALE;
+const FS: f64 = sample::FULL_SCALE;
 
 /// The line b210-plot prints for a file whose capture lost sample times: the
 /// record is two or more stretches laid end to end, so every spectrum and
@@ -518,7 +519,7 @@ fn time_axis(start: f64, span: f64) -> (String, String) {
 fn time(x: &[i16], start: f64, rate: f64, g: &Geometry, note: Option<&str>) {
     let frames = x.len() / 2;
     let full = code_scale(x);
-    println!("TIME  {:.3} us = {frames} sample times, scale +-{full:.0} codes (full scale +-2048)", frames as f64 / rate * 1e6);
+    println!("TIME  {:.3} us = {frames} sample times, scale +-{full:.0} codes (full scale +-{FS:.0})", frames as f64 / rate * 1e6);
     if let Some(note) = note {
         println!("  {note}");
     }
@@ -534,29 +535,41 @@ fn time(x: &[i16], start: f64, rate: f64, g: &Geometry, note: Option<&str>) {
         cv.print(&format!("{name} +{full:.0}"), "0", &format!("-{full:.0}"), &xl, &xr, "time");
     }
     println!("  read: each column is the min..max of the samples under it, so nothing is lost to decimation.");
-    println!("  A tone is a sine in both, Q a quarter period behind I for +f; flat tops at +-2048 are clipping.");
+    println!("  A tone is a sine in both, Q a quarter period behind I for +f; flat tops at +-{FS:.0} are clipping.");
 }
 
-fn hist(x: &[i16], g: &Geometry) {
-    println!("HISTOGRAM  codes -2048 .. 2047, height log10(count)");
-    for (name, q) in [("I", 0usize), ("Q", 1)] {
-        let mut count = vec![0u64; 4096];
-        for p in x.as_chunks::<2>().0 { count[(p[q] as i32 + 2048) as usize] += 1; }
+/// The codes' histograms, I and Q: one bin per code (`Code12::index`), so
+/// no value can fall outside (TYP-B5: `capture::read_range` checked them).
+fn code_counts(x: &Codes) -> [Vec<u64>; 2] {
+    let mut count = [vec![0u64; Code12::LEVELS], vec![0u64; Code12::LEVELS]];
+    for p in x.iq() {
+        count[0][p.i.index()] += 1;
+        count[1][p.q.index()] += 1;
+    }
+    count
+}
+
+fn hist(x: &Codes, g: &Geometry) {
+    let (min, max) = (Code12::MIN.get(), Code12::MAX.get());
+    println!("HISTOGRAM  codes {min} .. {max}, height log10(count)");
+    let counts = code_counts(x);
+    for (name, count) in [("I", &counts[0]), ("Q", &counts[1])] {
+        let levels = Code12::LEVELS;
         let mut cv = Canvas::new(g.width, g.height / 2 + 1);
         let cols = cv.dot_cols();
         let top = (count.iter().copied().max().unwrap_or(1) as f64 + 1.0).log10();
         for c in 0..cols {
-            let n: u64 = count[4096 * c / cols..4096 * (c + 1) / cols].iter().sum();
+            let n: u64 = count[levels * c / cols..levels * (c + 1) / cols].iter().sum();
             if n > 0 {
                 cv.vline(c, cv.row((n as f64 + 1.0).log10(), 0.0, top), cv.dot_rows() - 1);
             }
         }
-        cv.print(&format!("{name} 10^{top:.1}"), "", "1", "-2048", "2047", "code");
+        cv.print(&format!("{name} 10^{top:.1}"), "", "1", &min.to_string(), &max.to_string(), "code");
         let (first, last) = (count.iter().position(|c| *c > 0).unwrap_or(0), count.iter().rposition(|c| *c > 0).unwrap_or(0));
         let missing = count[first..=last].iter().filter(|c| **c == 0).count();
         let per_code = (x.len() / 2) as f64 / (last - first + 1) as f64;
-        println!("  {name}: codes {} .. {}, {} at -2048, {} at 2047{}", first as i32 - 2048, last as i32 - 2048,
-                 count[0], count[4095],
+        println!("  {name}: codes {} .. {}, {} at {min}, {} at {max}{}", first as i32 + min as i32, last as i32 + min as i32,
+                 count[0], count[levels - 1],
                  if per_code >= 16.0 { format!(", {missing} codes never hit inside that range") } else { String::new() });
     }
     println!("  read: a tone gives a bowl (most time near its peaks), noise a bell; a shifted centre is DC; spikes");
@@ -606,7 +619,7 @@ fn bin_range(sp: &dsp::Spectrum, lo: f64, hi: f64, c: u32, w: u32) -> (usize, us
 /// brighter is more power (spectrum, waterfall) or more density (hist, iq);
 /// the time view draws I bright over Q dimmer.
 #[allow(clippy::too_many_arguments)]
-fn png_views(x: &[i16], shown: &[i16], rate: f64, n: usize, g: &Geometry, views: &[View], prefix: &std::path::Path,
+fn png_views(x: &Codes, shown: &[i16], rate: f64, n: usize, g: &Geometry, views: &[View], prefix: &std::path::Path,
              sheet: bool) -> Result<()> {
     let (w, h) = (g.width as u32 * 2 * PNG_SCALE, g.height as u32 * 4 * PNG_SCALE);
     let frames = x.len() / 2;
@@ -671,12 +684,7 @@ fn png_views(x: &[i16], shown: &[i16], rate: f64, n: usize, g: &Geometry, views:
                 ("time", im)
             }
             View::Hist => {
-                let mut count = [vec![0u64; 4096], vec![0u64; 4096]];
-                for p in x.as_chunks::<2>().0 {
-                    count[0][(p[0] as i32 + 2048) as usize] += 1;
-                    count[1][(p[1] as i32 + 2048) as usize] += 1;
-                }
-                ("hist", hist_image(&count, w, h))
+                ("hist", hist_image(&code_counts(x), w, h))
             }
             View::Iq => {
                 let full = code_scale(x);
@@ -733,14 +741,14 @@ fn compose_sheet(views: &[png::Gray]) -> png::Gray {
 fn hist_image(count: &[Vec<u64>], w: u32, h: u32) -> png::Gray {
     let top = count.iter().flatten().copied().max().unwrap_or(1) as f64;
     let first = count.iter().flat_map(|c| c.iter().position(|v| *v > 0)).min().unwrap_or(0);
-    let last = count.iter().flat_map(|c| c.iter().rposition(|v| *v > 0)).max().unwrap_or(4095);
+    let last = count.iter().flat_map(|c| c.iter().rposition(|v| *v > 0)).max().unwrap_or(Code12::LEVELS - 1);
     let span = (last - first + 1).max(1);
     let mut im = png::Gray::new(w, h);
     for (q, val) in [(1usize, 110u8), (0, 255)] {
         let mut prev: Option<u32> = None;
         for c in 0..w {
             let a = first + span * c as usize / w as usize;
-            let b = (first + span * (c as usize + 1) / w as usize).max(a + 1).min(4096);
+            let b = (first + span * (c as usize + 1) / w as usize).max(a + 1).min(Code12::LEVELS);
             let k: u64 = count[q][a..b].iter().sum();
             let frac = ((k as f64 + 1.0).log10() / (top + 1.0).log10()).clamp(0.0, 1.0);
             let y = ((1.0 - frac) * (h - 1) as f64).round() as u32;
@@ -934,7 +942,7 @@ mod tests {
     fn a_spliced_file_says_so_and_a_continuous_one_says_nothing() {
         let meta = |lost| capture::Meta { rate_hz: Some(30.72e6), lo_hz: None, start_unix_s: None, hw: None,
             b210: Some(capture::B210 { channel: 0, source: "radio".into(), chip_test: None, format: "sc16".into(),
-                                       adc_bits: capture::ADC_BITS, lost, gain_db: None, bandwidth_hz: None }) };
+                                       adc_bits: sample::ADC_BITS, lost, gain_db: None, bandwidth_hz: None }) };
         assert!(splice_note(None).is_none(), "a bare file has no metadata");
         assert!(splice_note(Some(&meta(0))).is_none(), "a continuous record");
         let note = splice_note(Some(&meta(602_888))).expect("a splice is marked");

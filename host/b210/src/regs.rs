@@ -118,6 +118,7 @@ pub fn register(addr: u16) -> Option<(FpgaReg, &'static str, Access)> {
 }
 
 /// `id`: "B210".
+use crate::sample::StreamChannels;
 use crate::units::MeasuredKsps;
 
 pub const ID_VALUE: u32 = 0x4232_3130;
@@ -156,10 +157,22 @@ pub mod rx {
             None
         }
     }
-    /// The configuration word: format [7:4] (its wire code, 1 sc16, 2
-    /// sc12) and channels [9:8].
-    pub fn config(format: crate::proto::Format, channels: crate::proto::Channels) -> u32 {
-        (format as u32) << 4 | (channels.bits() as u32) << 8
+}
+
+/// What a stream start writes to rx_ctrl besides `rx::START`: the
+/// configuration word, format [7:4] (its wire code, 1 sc16, 2 sc12) and
+/// channels [9:8], built only from a format and a stream's channels, so
+/// "no format" and "no channel" cannot be written (`rx::refusal` judges
+/// every word; these are the ones the host writes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RxCtrl {
+    pub format: crate::proto::Format,
+    pub channels: StreamChannels,
+}
+
+impl RxCtrl {
+    pub fn config(self) -> u32 {
+        (self.format as u32) << 4 | (self.channels.wire().bits() as u32) << 8
     }
 }
 
@@ -184,6 +197,25 @@ mod refusal_tests {
                         let want = if format != 1 && format != 2 { "format" } else if channels == 0 { "channels" } else { "rate" };
                         assert!(cause.starts_with(want), "{cause}");
                     }
+                }
+            }
+        }
+    }
+
+    /// The words the host writes (`RxCtrl`): every format and stream's
+    /// channels, at their bits; the only one refused is the one
+    /// PROTOCOL.md refuses, sc16 with both channels in 1R1T.
+    #[test]
+    fn the_host_writes_only_formats_and_streams_channels() {
+        use super::RxCtrl;
+        use crate::proto::Format::{Sc12, Sc16};
+        use crate::sample::StreamChannels::{Both, Ch0};
+        let w = |format, channels| RxCtrl { format, channels }.config();
+        assert_eq!([w(Sc16, Ch0), w(Sc16, Both), w(Sc12, Ch0), w(Sc12, Both)], [0x110, 0x310, 0x120, 0x320]);
+        for f in [Sc16, Sc12] {
+            for c in [Ch0, Both] {
+                for two in [false, true] {
+                    assert_eq!(rx::refusal(w(f, c), two).is_some(), f == Sc16 && c == Both && !two, "{f:?} {c:?} 2R2T {two}");
                 }
             }
         }
@@ -261,10 +293,10 @@ impl PortMode {
 
     /// The channels a stream of this mode carries: both in 2R2T, channel 0
     /// in 1R1T.
-    pub fn channels(self) -> crate::proto::Channels {
+    pub fn channels(self) -> StreamChannels {
         match self {
-            PortMode::OneROneT => crate::proto::Channels::CH0,
-            PortMode::TwoRTwoT => crate::proto::Channels::BOTH,
+            PortMode::OneROneT => StreamChannels::Ch0,
+            PortMode::TwoRTwoT => StreamChannels::Both,
         }
     }
 
@@ -532,7 +564,7 @@ mod tests {
     #[test]
     fn the_radio_register_is_resetb_and_the_port_mode() {
         use super::{PortMode, RadioReg};
-        use crate::proto::Channels;
+        use crate::sample::StreamChannels;
         assert_eq!((RadioReg::HELD.encode(), RadioReg::RUN.encode()), (0, 3));
         assert_eq!(RadioReg { resetb: true, port: PortMode::OneROneT }.encode(), 1);
         assert_eq!(RadioReg { resetb: false, port: PortMode::TwoRTwoT }.encode(), 2);
@@ -540,7 +572,7 @@ mod tests {
             assert_eq!(RadioReg::decode(w).encode(), w);
         }
         assert_eq!(RadioReg::decode(0xFFFF_FFFC), RadioReg::HELD, "bits above 1 are not the radio's");
-        assert_eq!((PortMode::OneROneT.channels(), PortMode::TwoRTwoT.channels()), (Channels::CH0, Channels::BOTH));
+        assert_eq!((PortMode::OneROneT.channels(), PortMode::TwoRTwoT.channels()), (StreamChannels::Ch0, StreamChannels::Both));
         let v = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fpga/rtl/regs.v")).unwrap();
         assert!(v.contains("16'h030: begin resetb <= reg_wdata[0]; two <= reg_wdata[1]; end"));
     }

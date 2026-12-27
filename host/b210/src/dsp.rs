@@ -2,7 +2,7 @@
 
 //! The spectral arithmetic every view and every quality metric shares.
 //!
-//! Units. Samples are 12-bit codes (`capture::FULL_SCALE` = 2048), I and Q of one
+//! Units. Samples are 12-bit codes (`sample::FULL_SCALE` = 2048), I and Q of one
 //! complex value x = I + jQ. Power is |x|^2 in codes^2; a complex tone of
 //! amplitude A (|x| = A at every instant) has power A^2, so a full-scale
 //! complex tone (A = 2048) is 0 dBFS: `dbfs(p) = 10 log10(p / 2048^2)`.
@@ -31,6 +31,8 @@
 //! Averaging. Segments are spread evenly over the interval and their bin
 //! powers averaged (Welch). Averaging K segments reduces the floor's
 //! scatter by about sqrt(K) without moving its mean.
+
+use crate::sample::Code12;
 
 /// In-place iterative radix-2 FFT, unnormalised (a DC input of A gives N A
 /// in bin 0), negative frequencies in the upper half.
@@ -245,9 +247,9 @@ impl Plan {
 }
 
 /// Codes^2 -> dB relative to a full-scale complex tone (|x| = 2048,
-/// `capture::FULL_SCALE`), floored so an empty bin is a finite number.
+/// `sample::FULL_SCALE`), floored so an empty bin is a finite number.
 pub fn dbfs(power: f64) -> f64 {
-    let fs = crate::capture::FULL_SCALE;
+    let fs = crate::sample::FULL_SCALE;
     (10.0 * (power / (fs * fs)).log10()).max(-200.0)
 }
 
@@ -261,7 +263,7 @@ pub fn dbfs(power: f64) -> f64 {
 /// swapped I/Q or a swapped channel shows in the spectrum. Amplitude
 /// A = 2048 x 10^(dbfs/20) codes, rounded and held to the 12-bit range.
 pub struct TestTone {
-    table: Vec<[i16; 2]>,
+    table: Vec<[Code12; 2]>,
     /// The tone's frequency, in rate / L.
     pub m: u64,
 }
@@ -273,8 +275,8 @@ impl TestTone {
         // the nearest odd m: 2 round((x - 1) / 2) + 1, at most one step away
         let x = f / rate * Self::L as f64;
         let m = (2 * ((x - 1.0) / 2.0).round() as i64 + 1).rem_euclid(Self::L as i64) as u64;
-        let a = crate::capture::FULL_SCALE * 10f64.powf(dbfs / 20.0);
-        let code = |x: f64| (a * x).round().clamp(-2048.0, 2047.0) as i16;
+        let a = crate::sample::FULL_SCALE * 10f64.powf(dbfs / 20.0);
+        let code = |x: f64| Code12::saturating(a * x);
         let table = (0..Self::L)
             .map(|k| {
                 let p = 2.0 * std::f64::consts::PI * k as f64 / Self::L as f64;
@@ -297,9 +299,9 @@ impl TestTone {
     pub fn value(&self, i: u64, v: usize) -> i16 {
         let [c, s] = self.table[(i.wrapping_mul(self.m) % Self::L) as usize];
         match v {
-            0 | 2 => c,
-            1 => s,
-            _ => (-(s as i32)).clamp(-2048, 2047) as i16,
+            0 | 2 => c.get(),
+            1 => s.get(),
+            _ => s.conj().get(),
         }
     }
 }

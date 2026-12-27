@@ -10,6 +10,7 @@ use b210::board::{Board, Radio};
 use b210::config::Config;
 use b210::device::{self, PollRecord, Spi};
 use b210::usb::DEPTH_MS_DEFAULT;
+use b210::sample::StreamChannels;
 use b210::stream::{self, Check, Shape};
 use b210::prbs::Checker;
 use b210::proto::Format;
@@ -100,7 +101,7 @@ fn prepare(cmd: Cmd) -> Result<Job> {
             let cfg = load(&config)?;
             // the port's mode follows the configuration's rx channels; a
             // valid config has one channel (ch0) or two
-            let Some(shape) = Shape::new(Format::Sc16, cfg.chains().rx) else {
+            let Some(shape) = StreamChannels::of(cfg.chains().rx).map(|c| Shape::new(Format::Sc16, c)) else {
                 bail!("{}: scan needs a [rx] section with channels", config.display());
             };
             Job::Scan { cfg, shape, seconds }

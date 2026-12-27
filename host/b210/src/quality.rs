@@ -5,7 +5,7 @@
 //! findings with what to do about them.
 //!
 //! Everything is relative to a full-scale complex tone (0 dBFS: |x| = 2048
-//! codes, `capture::FULL_SCALE`), see `dsp`.
+//! codes, `sample::FULL_SCALE`), see `dsp`.
 //!
 //! Level (time domain, all samples):
 //!   DC        mean of I and of Q; `dc_dbfs` = power of the mean.
@@ -453,7 +453,7 @@ struct Moments {
 
 impl Moments {
     fn add(&mut self, i: i16, q: i16) {
-        let rail = |v: i16| v <= -2048 || v >= 2047;
+        let rail = crate::sample::at_rail;
         if rail(i) || rail(q) {
             self.clip_values += rail(i) as usize + rail(q) as usize;
             self.clip_run += 1;
@@ -550,22 +550,44 @@ pub fn analyze_file(path: &Path, rate: f64, fft: usize, shift: u32) -> io::Resul
 /// `analyze_file` of `frames` sample times starting at `first`, which is
 /// what `b210-plot` selects with t0/t1: the same bounded memory and the same
 /// numbers as analysing that slice in memory.
+/// The range is checked against the file once, here; a read that fails
+/// later (the file shrank, the disk failed) is an error, never a panic
+/// (TYP-C2).
 pub fn analyze_file_range(path: &Path, rate: f64, fft: usize, first: usize, frames: usize, shift: u32)
     -> io::Result<Option<Report>> {
+    let len = std::fs::metadata(path)?.len() / 4;
+    if first.saturating_add(frames) as u64 > len {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            format!("{}: sample times {first} .. {} of {len}", path.display(), first.saturating_add(frames))));
+    }
     if frames < 16 { return Ok(None); }
     let mut m = Moments::default();
     for p in pairs(File::open(path)?, shift).skip(first).take(frames) { let (i, q) = p?; m.add(i, q); }
+    // the second pass stops at the first error, which is returned
+    let mut failed = None;
     let level = finish(&m, pairs(File::open(path)?, shift).skip(first).take(frames)
-        .map(|p| p.expect("the length was checked")));
+        .map_while(|p| p.map_err(|e| failed = Some(e)).ok()));
+    if let Some(e) = failed { return Err(e); }
     let mut f = File::open(path)?;
-    let Some(sp) = dsp::welch_read(frames, fft, rate, 64, |start, seg| {
-        use std::io::{Seek, SeekFrom};
-        f.seek(SeekFrom::Start(4 * (first + start) as u64)).expect("the range was checked");
-        let mut bytes = vec![0u8; 2 * seg.len()];
-        f.read_exact(&mut bytes).expect("the segment lies within the range");
-        for (v, b) in seg.iter_mut().zip(bytes.as_chunks::<2>().0) { *v = i16::from_le_bytes(*b) >> shift; }
-    }) else { return Ok(None) };
+    let sp = dsp::welch_read(frames, fft, rate, 64, |start, seg| {
+        if failed.is_none() {
+            failed = read_at(&mut f, first + start, seg, shift).err();
+        }
+    });
+    if let Some(e) = failed { return Err(e); }
+    let Some(sp) = sp else { return Ok(None) };
     Ok(report(sp, frames, rate, level, m.balance()))
+}
+
+/// `seg.len() / 2` sample times from sample time `at` of a raw file,
+/// shifted into codes.
+fn read_at(f: &mut File, at: usize, seg: &mut [i16], shift: u32) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(4 * at as u64))?;
+    let mut bytes = vec![0u8; 2 * seg.len()];
+    f.read_exact(&mut bytes)?;
+    for (v, b) in seg.iter_mut().zip(bytes.as_chunks::<2>().0) { *v = i16::from_le_bytes(*b) >> shift; }
+    Ok(())
 }
 
 /// The report both paths share: everything after the spectrum and the level.
@@ -602,24 +624,36 @@ fn report(sp: Spectrum, frames: usize, rate: f64, level: Level, balance: Balance
     })
 }
 
-/// The (I, Q) pairs of a raw capture file, one 64 KiB read at a time, so the
-/// whole file is never held. A file whose last read leaves a half pair is an
-/// error, since `capture` wrote 4 bytes per sample time.
-fn pairs<R: std::io::Read>(mut r: R, shift: u32) -> impl Iterator<Item = io::Result<(i16, i16)>> {
-    let mut buf = vec![0u8; 1 << 16];
-    let (mut filled, mut pos) = (0usize, 0usize);
+/// The (I, Q) pairs of a raw capture file, read 64 KiB at a time, so the
+/// whole file is never held. A read may return any number of bytes (a pair
+/// split across two reads is one pair, TYP-C2); a file that ends in a half
+/// pair is an error, since `capture` wrote 4 bytes per sample time. After
+/// an error, nothing more.
+fn pairs<R: std::io::Read>(r: R, shift: u32) -> impl Iterator<Item = io::Result<(i16, i16)>> {
+    let mut r = io::BufReader::with_capacity(1 << 16, r);
+    let mut done = false;
     std::iter::from_fn(move || {
-        if pos + 4 > filled {
-            filled = match r.read(&mut buf) { Ok(0) => return None, Ok(k) => k, Err(e) => return Some(Err(e)) };
-            pos = 0;
-            if filled % 4 != 0 {
-                return Some(Err(io::Error::new(io::ErrorKind::InvalidData, "a partial I/Q pair at the end")));
+        if done {
+            return None;
+        }
+        let mut b = [0u8; 4];
+        let mut got = 0;
+        while got < 4 {
+            match r.read(&mut b[got..]) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => { done = true; return Some(Err(e)); }
             }
         }
-        let i = i16::from_le_bytes([buf[pos], buf[pos + 1]]) >> shift;
-        let q = i16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) >> shift;
-        pos += 4;
-        Some(Ok((i, q)))
+        match got {
+            4 => Some(Ok((i16::from_le_bytes([b[0], b[1]]) >> shift, i16::from_le_bytes([b[2], b[3]]) >> shift))),
+            0 => { done = true; None }
+            _ => {
+                done = true;
+                Some(Err(io::Error::new(io::ErrorKind::InvalidData, "a partial I/Q pair at the end")))
+            }
+        }
     })
 }
 
@@ -875,6 +909,43 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TYP-C2: a read returns what it has; a pair split across two reads
+    /// is one pair, and only a file that ends in a half pair is an error.
+    #[test]
+    fn pairs_take_reads_of_any_length() {
+        /// A reader that hands out at most 3 bytes per read.
+        struct Trickle<'a>(&'a [u8]);
+        impl std::io::Read for Trickle<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let k = buf.len().min(3).min(self.0.len());
+                buf[..k].copy_from_slice(&self.0[..k]);
+                self.0 = &self.0[k..];
+                Ok(k)
+            }
+        }
+        let vals: Vec<i16> = (-500..500).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let got: Vec<(i16, i16)> = pairs(Trickle(&bytes), 0).map(Result::unwrap).collect();
+        assert_eq!(got, vals.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect::<Vec<_>>());
+        // negative control: a half pair at the end, once, then nothing
+        let mut it = pairs(Trickle(&bytes[..bytes.len() - 2]), 0).skip(499);
+        assert_eq!(it.next().unwrap().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(it.next().is_none());
+    }
+
+    /// TYP-C2, STR-S8H: a range past the file's end is an error, not a
+    /// panic in the spectrum's reads.
+    #[test]
+    fn a_range_past_the_file_is_an_error() {
+        let path = std::env::temp_dir().join(format!("b210-quality-range-{}.raw", std::process::id()));
+        let bytes: Vec<u8> = signal(4096, 0.1, 1000.0, 1.0, 0.0, (0.0, 0.0), 1.0).iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(analyze_file_range(&path, 1e6, 1024, 0, 4096, 0).unwrap().is_some());
+        let e = analyze_file_range(&path, 1e6, 1024, 2048, 4096, 0).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+        std::fs::remove_file(&path).ok();
+    }
 
     /// Complex tone at `f` cycles/sample, amplitude `a`, with I scaled by
     /// `g` and Q given a phase error `phi` (radians), a DC offset, and
@@ -1146,7 +1217,7 @@ mod tests {
         // offsets, must read the same within one bin and 0.05 dB
         let (rate, f, a) = (1e6, 123_456.7, 1000.0);
         let s = signal(1 << 18, f / rate, a, 1.0, 0.0, (0.0, 0.0), 0.0);
-        let want_db = 20.0 * (a / crate::capture::FULL_SCALE).log10();
+        let want_db = 20.0 * (a / crate::sample::FULL_SCALE).log10();
         for n in [1024usize, 2048, 8192, 16384] {
             for off in [0usize, 123, 4096] {
                 let r = analyze(&s[2 * off..], rate, n).unwrap();
