@@ -361,3 +361,119 @@ fn protocol_md_section_6_is_regs_map() {
     let map: Vec<(u16, String, b210::regs::Access)> = b210::regs::MAP.iter().map(|(a, n, x)| (a.addr(), n.to_string(), *x)).collect();
     assert_eq!(map, doc);
 }
+
+// -- H6 C3: the crate's tables against regs.v and PROTOCOL.md 4 and 5, both ways --
+
+/// The addresses of one `case (reg_addr)` block of regs.v: the one after
+/// `start`, to its `endcase` (every `16'hXXX` in it).
+fn case_block(v: &str, start: &str) -> std::collections::BTreeSet<u16> {
+    let from = v.find(start).unwrap_or_else(|| panic!("{start} in regs.v"));
+    let block = &v[from..from + v[from..].find("endcase").expect("endcase")];
+    block.match_indices("16'h").map(|(i, _)| u16::from_str_radix(&block[i + 4..i + 7], 16).expect("16'hXXX")).collect()
+}
+
+/// STR-S6 / I20 (host part): `regs::MAP` is regs.v's decoder, both ways:
+/// every readable row is in its read case and nothing else is; every
+/// writable row in its write case and nothing else is. (U21 binds MAP to
+/// PROTOCOL.md 6; this binds it to the RTL itself.)
+#[test]
+fn regs_map_is_regs_v_both_ways() {
+    use b210::regs::{Access, MAP};
+    let v = read("../../fpga/rtl/regs.v");
+    let written = case_block(&v, "if (reg_we) case (reg_addr)");
+    let readable = case_block(&v, "if (reg_re) case (reg_addr)");
+    let map_read: std::collections::BTreeSet<u16> = MAP.iter().map(|(r, _, _)| r.addr()).collect();
+    let map_write: std::collections::BTreeSet<u16> =
+        MAP.iter().filter(|(_, _, a)| *a == Access::ReadWrite).map(|(r, _, _)| r.addr()).collect();
+    assert_eq!(map_read, readable, "readable: MAP vs regs.v");
+    assert_eq!(map_write, written, "writable: MAP vs regs.v");
+    assert_eq!(map_read.len(), MAP.len(), "one row per address");
+}
+
+/// PROTOCOL.md 4's opcode table: (code, name) of each row.
+fn opcode_rows() -> Vec<(u8, String)> {
+    let md = read("../../docs/PROTOCOL.md");
+    let from = md.find("| Opcode | Name |").expect("the opcode table");
+    md[from..].lines().skip(2).take_while(|l| l.starts_with('|'))
+        .map(|l| {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            (cells[1].parse().unwrap_or_else(|_| panic!("opcode: {l}")), cells[2].to_string())
+        })
+        .collect()
+}
+
+/// TYP-B4c / I20: PROTOCOL.md 4 is `proto::Op`, both ways: every operation
+/// encodes to its row's opcode and every row is an operation, except the
+/// one marked reserved, which nothing encodes and nothing decodes; the SPI
+/// devices are `SpiDevice`'s; the result statuses are `replies`' decoding.
+#[test]
+fn protocol_md_section_4_is_proto_op() {
+    use b210::proto::{Op, Spi24, SpiDevice, Status};
+    use b210::units::{Micros, PollMs};
+    let md = read("../../docs/PROTOCOL.md");
+    let ops = [
+        ("WRITE", Op::Write { addr: b210::regs::SCRATCH, data: 0 }),
+        ("READ", Op::Read { addr: b210::regs::ID }),
+        ("SPI", Op::Spi { device: SpiDevice::Ad9361, word: Spi24::MAX }),
+        ("WAIT", Op::Wait { us: Micros(1) }),
+        ("POLL", Op::Poll { mask: 1, value: 1, ms: PollMs(1) }),
+    ];
+    let encoded: Vec<(u8, String)> = ops.iter().map(|(n, op)| (op.encode()[3], n.to_string())).collect();
+    let rows = opcode_rows();
+    let (reserved, built): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, n)| {
+        md.contains(&format!("| {n} | reserved, not implemented"))
+    });
+    assert_eq!(built, encoded, "PROTOCOL.md 4's operations vs proto::Op");
+    assert_eq!(reserved.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["AT"]);
+    for (code, _) in &reserved {
+        assert_eq!(Op::decode(&[0, 0, 0, *code, 0, 0, 0, 0]), None, "reserved opcode {code}");
+    }
+    // devices: "to device `arg`: 0 AD9361, 1 ADF4001"
+    assert!(md.contains("to device `arg`: 0 AD9361, 1 ADF4001 (another `arg`: status 3)"));
+    assert_eq!([SpiDevice::Ad9361 as u8, SpiDevice::Adf4001 as u8], [0, 1]);
+    assert!((0..=u8::MAX).filter(|c| SpiDevice::from_code(*c).is_some()).eq([0, 1]));
+    // statuses: "Status: 0 ok, 1 timeout (POLL), 2 reserved, not implemented, 3 unknown opcode"
+    let from = md.find("Status: 0 ok").expect("the status list");
+    let list: String = md[from..from + md[from..].find(" (and every").expect("end of list")].split_whitespace()
+        .collect::<Vec<_>>().join(" ");
+    assert_eq!(list, "Status: 0 ok, 1 timeout (POLL), 2 reserved, not implemented, 3 unknown opcode");
+    let status = |s: u8| proto::replies(&[0, 0, s, 1, 0, 0, 0, 0])[0].status;
+    assert_eq!([0, 1, 3].map(status), [Status::Ok, Status::Timeout, Status::UnknownOp]);
+    assert_eq!(status(2), Status::Other(2), "2 is reserved: no name of its own");
+    assert!((4..=u8::MAX).all(|s| status(s) == Status::Other(s)));
+}
+
+/// PROTOCOL.md 5's event code table: (code, name).
+fn event_rows() -> Vec<(u8, String)> {
+    let md = read("../../docs/PROTOCOL.md");
+    let from = md.find("| Code | Name | Counts |").expect("the event code table");
+    md[from..].lines().skip(2).take_while(|l| l.starts_with('|'))
+        .map(|l| {
+            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
+            (cells[1].parse().unwrap_or_else(|_| panic!("code: {l}")), cells[2].to_string())
+        })
+        .collect()
+}
+
+/// I20: PROTOCOL.md 5's event codes are `proto::EventCode`'s, both ways
+/// (each code of the table decodes to its name, and no other code has a
+/// name), and their counters are `regs::EVENTS`, "readable at 0x080 ..
+/// 0x085" in code order.
+#[test]
+fn protocol_md_section_5_is_proto_events() {
+    use b210::proto::EventCode;
+    let decode = |code: u8| {
+        let mut rec = vec![code, 0, 0, 0];
+        rec.extend_from_slice(&[0; 12]);
+        proto::events(&rec).unwrap()[0].code
+    };
+    let named: Vec<(u8, String)> = (0..=u8::MAX)
+        .filter(|c| !matches!(decode(*c), EventCode::Other(_)))
+        .map(|c| (c, decode(c).to_string()))
+        .collect();
+    assert_eq!(named, event_rows());
+    let md = read("../../docs/PROTOCOL.md");
+    assert!(md.contains("readable at\n0x080 .. 0x085") || md.contains("readable at 0x080 .. 0x085"));
+    assert_eq!(b210::regs::EVENTS.map(|r| r.addr()), [0x080, 0x081, 0x082, 0x083, 0x084, 0x085]);
+    assert_eq!(b210::regs::EVENTS.len(), event_rows().len());
+}
