@@ -139,9 +139,8 @@ fn main() -> Result<()> {
             println!("AD9361 product id {PRODUCT:#05x} = {id:#04x} (product {:#04x}, revision {})", id & 0xF8, id & 7,
                      PRODUCT = device::PRODUCT_ID);
             println!("radio register {:#05x} = {:#x}", regs::RADIO, board.ctrl().read(regs::RADIO)?);
-            if id != device::PRODUCT_ID_VALUE {
-                bail!("expected {:#04x}", device::PRODUCT_ID_VALUE);
-            }
+            // the driver's one check: product 0x08, any revision
+            ad9361::ProductId::parse(id)?;
         }
         Job::Peek(regs) => {
             let mut spi = Spi::new(board.ctrl());

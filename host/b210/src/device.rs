@@ -50,20 +50,16 @@
 //! the packet goes out, the values and the kept POLL timeout are dropped
 //! with it, and the error ([`Lost`]) names the operations lost.
 
-use crate::ad9361::{self, Ad9361, AdReg, Bus, Dir, Test};
-use crate::config::{self, Change, RadioConfig};
+use crate::ad9361::{self, Ad9361, AdReg, Bus, Test};
+use crate::config::{self, Change, Gain, RadioConfig};
 use crate::proto::{self, Op, Reply, Spi24, SpiDevice, Status};
-use crate::units::{Micros, PollMs};
+use crate::units::{Ch, Micros, PollMs, TxAtten};
 use crate::regs::{self, Bands, PortMode, RadioReg};
 use crate::usb;
 use std::time::{Duration, Instant};
 
 
-/// The AD9361 product id register and the value this board reads and the
-/// driver's `mock::settled` rule answers: product 0x08 (bits 7:3),
-/// revision 2 (bits 2:0).
-pub const PRODUCT_ID: AdReg = AdReg::new(0x037);
-pub const PRODUCT_ID_VALUE: u8 = 0x0A;
+pub use crate::ad9361::PRODUCT_ID;
 
 /// RESETB low time and the wait after its release, us: ADI's, low 1 ms,
 /// then 1 ms before the first SPI access (no-OS ad9361.c `ad9361_reset`,
@@ -395,7 +391,7 @@ pub enum Error {
     Ad9361(#[from] ad9361::Error),
     #[error("{0}")]
     Config(#[from] config::Error),
-    #[error("AD9361 product id register {PRODUCT_ID:#05x} = {0:#04x} after reset, expected {PRODUCT_ID_VALUE:#04x}")]
+    #[error("AD9361 product id register {PRODUCT_ID:#05x} = {0:#04x} after reset, expected product 0x08 in bits 7:3 (any revision)")]
     ProductId(u8),
     #[error("the AD9361 is not configured after an earlier error or a reset; `apply` a configuration (it brings the chip up again) first")]
     Down,
@@ -505,7 +501,7 @@ impl<E: Exec> Device<E> {
             }
         };
         self.radio = Some(RadioReg::RUN);
-        if id != PRODUCT_ID_VALUE {
+        if ad9361::ProductId::parse(id).is_err() {
             self.chip = Chip::Down(spi);
             return Err(Error::ProductId(id));
         }
@@ -657,16 +653,16 @@ impl<E: Exec> Device<E> {
             // reprogrammed, both filters set to the rate, every calibration
             // run, the enabled chains restored (what `changes` assumes)
             //
-            // The driver keeps UHD's f64 arithmetic (pinned by the golden
-            // traces): the typed values reach it here, each exact in f64.
-            Change::Rate(rate) => ad.set_rate(rate.as_f64()).map(drop),
+            // The driver's typed calls: each runs UHD's f64 arithmetic
+            // (pinned by the golden traces) on its exact value (law L3c).
+            Change::Rate(rate) => ad.set_rate(rate).map(drop),
             Change::Bandwidth(b) => ad.set_bandwidth(b.direction(), b.hz().as_f64()).map(drop),
             // the front end's band-select switches follow the chip's port,
             // which the LO reached decided (UHD update_bandsel): one
             // decision for both. The other direction's band is the driver's
             // too, unchanged by this tune: both are written.
             Change::Lo { direction, hz } => {
-                ad.set_lo(direction, hz.as_f64())?;
+                ad.set_lo(direction, hz)?;
                 let bands = Bands { rx: ad.rx_band(), tx: ad.tx_band() };
                 return self.set_bands(bands);
             }
@@ -685,8 +681,8 @@ impl<E: Exec> Device<E> {
                 }
                 return self.set_data_port(ch);
             }
-            // rx: gain index (dB); tx: 89.75 dB - attenuation, the driver's gain
-            Change::Gain(g) => ad.set_gain(g.direction(), g.channel().index(), g.gain_db()).map(drop),
+            Change::Gain(Gain::Rx(c, g)) => ad.set_rx_gain(c, g),
+            Change::Gain(Gain::Tx(c, a)) => ad.set_tx_atten(c, a),
         }?)
     }
 
@@ -744,8 +740,8 @@ impl<E: Exec> Device<E> {
     /// Both tx attenuations to the maximum, the configuration remembered
     /// updated; on an error the chip is down (`on_chip`).
     fn mute(&mut self) -> Result<(), Error> {
-        for channel in 0..2 {
-            self.on_chip(|ad| ad.set_gain(Dir::Tx, channel, 0.0))?;
+        for ch in Ch::ALL {
+            self.on_chip(|ad| ad.set_tx_atten(ch, TxAtten::MUTE))?;
         }
         self.config = self.config.as_ref().map(RadioConfig::muted);
         Ok(())
@@ -996,7 +992,7 @@ mod tests {
         assert_eq!(f.packets[1], uhd.map(|word| Op::Spi { device: SpiDevice::Adf4001, word: Spi24::new(word).unwrap() }));
         assert_eq!(f.packets[0][0], Op::Write { addr: regs::RADIO, data: 0 });
         // a wrong id stops the bring-up before it
-        let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID.get() { 0x0B } else { mock::settled(reg, regs) });
+        let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID.get() { 0x10 } else { mock::settled(reg, regs) });
         assert!(Device::bring_up(&mut f).is_err());
         assert!(adf(&f.ops()).is_empty());
     }
@@ -1018,9 +1014,19 @@ mod tests {
         ]);
         assert_eq!(f.radio, 0);
         assert_eq!(f.packets.last().unwrap(), &[Op::Write { addr: regs::RADIO, data: 0 }]);
-        let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID.get() { 0x0B } else { mock::settled(reg, regs) });
-        assert!(matches!(Device::bring_up(&mut f), Err((Error::ProductId(0x0B), _))));
+        // another product is refused before anything else is sent; another
+        // revision of the AD9361 is brought up (I25)
+        let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID.get() { 0x12 } else { mock::settled(reg, regs) });
+        assert!(matches!(Device::bring_up(&mut f), Err((Error::ProductId(0x12), _))));
         assert_eq!(f.packets.len(), 1);
+        let revisions: [fn(u16, &[u8; 1024]) -> u8; 3] = [
+            |reg, regs| if reg == PRODUCT_ID.get() { 0x08 } else { mock::settled(reg, regs) },
+            |reg, regs| if reg == PRODUCT_ID.get() { 0x0B } else { mock::settled(reg, regs) },
+            |reg, regs| if reg == PRODUCT_ID.get() { 0x0F } else { mock::settled(reg, regs) },
+        ];
+        for (r, rule) in revisions.into_iter().enumerate() {
+            Device::bring_up(Fpga::new(rule)).unwrap_or_else(|(e, _)| panic!("revision rule {r}: {e}"));
+        }
         // a calibration that never ends fails the bring-up as a poll error,
         // and the transport comes back with it, every packet recorded
         let Err((e, f)) = Device::bring_up(Fpga::new(cal_stuck)) else { panic!("bring-up passed") };

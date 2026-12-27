@@ -199,12 +199,28 @@
 //! bits) so that the port stays exact even where a value leaves [0, 256).
 
 mod tables;
+/// A register-file AD9361 for tests: this crate's, and the golden test's
+/// through the `testing` feature; not part of the driver (TYP-G2).
+#[cfg(any(test, feature = "testing"))]
 pub mod mock;
 
 use std::f64::consts::{LN_2, PI};
 use tables::GainTable;
 
 use crate::proto::{Channels, Spi24};
+use crate::units::{Ch, LoHz, RateHz, Reached, RxGainIndex, TxAtten};
+
+/// A method of the UHD-parity layer (f64 in, f64 out, pinned by the golden
+/// traces): `pub` with the `testing` feature, through which the golden test
+/// drives it, and `pub(crate)` without. Outside the crate the typed methods
+/// are the driver (`set_lo`, `set_rate`, `set_rx_gain`), each the same
+/// sequence on its exact f64 (law L3c, the test `typed_calls_are_the_uhd_calls`).
+macro_rules! parity {
+    ($(#[$a:meta])* fn $name:ident $($rest:tt)*) => {
+        $(#[$a])* #[cfg(feature = "testing")] pub fn $name $($rest)*
+        $(#[$a])* #[cfg(not(feature = "testing"))] pub(crate) fn $name $($rest)*
+    };
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -224,6 +240,35 @@ pub enum Error {
     CalTone { tone: f64, bandwidth: f64 },
     #[error("tx quadrature calibration of TX port {port} did not converge at any of the 32 RX NCO phases: status 0x0A7 = {:#04x}, 0x0A8 = {:#04x} (bits 1:0 LO leakage, sideband converged)", status[0], status[1])]
     TxQuadCal { port: char, status: [u8; 2] },
+}
+
+/// The AD9361's product id register.
+pub const PRODUCT_ID: AdReg = AdReg::new(0x037);
+
+/// The product id register as read: product 0x08 in bits 7:3, the silicon
+/// revision in bits 2:0. Any revision is an AD9361 (I25: this board reads
+/// 0x0A, revision 2; another board's chip may be another revision). The one
+/// check of the id: the driver's init and `device::reset`'s caller parse it
+/// here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductId {
+    revision: u8,
+}
+
+impl ProductId {
+    /// The register's value; `Error::ProductId` (the product bits) for
+    /// another chip.
+    pub fn parse(value: u8) -> Result<ProductId> {
+        match value & 0xF8 {
+            0x08 => Ok(ProductId { revision: value & 0x07 }),
+            product => Err(Error::ProductId(product)),
+        }
+    }
+
+    /// The silicon revision, bits 2:0.
+    pub fn revision(self) -> u8 {
+        self.revision
+    }
 }
 
 /// The AD9361's register bus, as the FPGA's control operations reach it
@@ -404,6 +449,65 @@ pub enum TxBand {
     B,
 }
 
+/// The rx gain table of an rx LO: ADI's three, by band (UHD
+/// _program_gain_table). The gain index means a different gain in each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GainBand {
+    /// Below 1.3 GHz.
+    Below1300M,
+    /// 1.3 .. 4 GHz.
+    To4G,
+    /// 4 .. 6 GHz.
+    Above4G,
+}
+
+impl GainBand {
+    /// The table for the rx LO reached (Hz).
+    pub fn of(rx_lo: f64) -> GainBand {
+        if rx_lo < 1300e6 {
+            GainBand::Below1300M
+        } else if rx_lo < 4e9 {
+            GainBand::To4G
+        } else {
+            GainBand::Above4G
+        }
+    }
+
+    fn table(self) -> &'static GainTable {
+        match self {
+            GainBand::Below1300M => &tables::GAIN_SUB_1300MHZ,
+            GainBand::To4G => &tables::GAIN_1300MHZ_TO_4000MHZ,
+            GainBand::Above4G => &tables::GAIN_4000MHZ_TO_6000MHZ,
+        }
+    }
+}
+
+/// The FIR's rate change of a rate band (0x002/0x003 bits 1:0): 2, a
+/// half-band, or 4, a low-pass at fs / 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fir {
+    X2,
+    X4,
+}
+
+impl Fir {
+    fn factor(self) -> u32 {
+        match self {
+            Fir::X2 => 2,
+            Fir::X4 => 4,
+        }
+    }
+}
+
+/// The BBPLL words: BBPLL = BB_REF (nint + nfrac / BB_MOD), ADC clock =
+/// BBPLL / 2^k.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BbWords {
+    nint: i32,
+    nfrac: i32,
+    k: u8,
+}
+
 /// The RF synthesizer words: VCO = RF_REF (nint + nfrac / RF_MOD), LO = VCO
 /// / 2^(k + 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,6 +518,13 @@ struct RfWords {
 }
 
 impl RfWords {
+    /// The LO these words reach, exactly: RF_REF (nint + nfrac / RF_MOD) /
+    /// 2^(k + 1).
+    fn reached(self) -> Reached {
+        let n = self.nint as u128 * RF_MOD as u128 + self.nfrac as u128;
+        Reached::new(RF_REF as u128 * n, RF_MOD as u64 * (2u64 << self.k))
+    }
+
     /// The LO these words reach is at or above `edge` Hz, decided exactly
     /// (integers: no f64 rounding at the edge). Below 2^75: fits u128.
     fn reaches(self, edge: u64) -> bool {
@@ -700,8 +811,10 @@ pub struct Ad9361<B: Bus> {
     bbpll: u8,
     bbftune_config: u8,
     bbftune_mode: u8,
-    /// Per `Dir`: the LO reached and the LO at the last calibration (Hz).
+    /// Per `Dir`: the LO reached and the LO at the last calibration (Hz),
+    /// and the words that reached it (None before the first tune).
     lo: [f64; 2],
+    rf_words: [Option<RfWords>; 2],
     cal_lo: [f64; 2],
     /// Per `Dir`, per channel: the gain last set (dB).
     gain: [[f64; 2]; 2],
@@ -711,21 +824,23 @@ pub struct Ad9361<B: Bus> {
     rate: f64,
     bbpll_freq: f64,
     adc_freq: f64,
+    /// The BBPLL words of the current ADC clock (None before the first).
+    bb_words: Option<BbWords>,
     /// The requests the chip confirmed, and those of the public call in
     /// progress (`op`), which become confirmed when it succeeds.
     req: Requests,
     staged: Requests,
-    /// FIR rate change (2 or 4) of the current rate.
-    fir_factor: u32,
+    /// The FIR rate change of the current rate (None before the first).
+    fir: Option<Fir>,
     /// rx baseband filter: its bandwidth (one-sided, Hz) and tune divider.
     rx_bb_bw: f64,
     rx_tune_div: u16,
-    /// The gain table loaded: 0 none, 1 below 1.3 GHz, 2 below 4 GHz, 3 above.
-    gain_table: u8,
+    /// The gain table loaded (None: none yet).
+    gain_table: Option<GainBand>,
     /// What the last RF DC offset calibration ran for: the rx port (0x004
     /// bits 5:0) and the gain table (its results are per port group and per
     /// gain table row, UG-570 p. 12).
-    rf_dc_at: Option<(u8, u8)>,
+    rf_dc_at: Option<(u8, GainBand)>,
     /// `tx_quadrature_miss`.
     tx_quad_miss: Option<TxQuadMiss>,
     /// The output port (0x004 bit 6) the last judged TX quadrature
@@ -761,19 +876,21 @@ impl<B: Bus> Ad9361<B> {
             bbftune_config: 0x1E,
             bbftune_mode: 0x1E,
             lo: INIT_LO,
+            rf_words: [None; 2],
             cal_lo: [0.0; 2],
             gain: [[0.0; 2]; 2],
             channels: [Channels::NONE; 2],
             rate: 0.0,
             bbpll_freq: 0.0,
             adc_freq: 0.0,
+            bb_words: None,
             req: Requests::UNKNOWN,
             // the test registers' reset value, which init leaves
             staged: Requests { bist: Some(0), loopback: Some(0), ..Requests::UNKNOWN },
-            fir_factor: 0,
+            fir: None,
             rx_bb_bw: 0.0,
             rx_tune_div: 0,
-            gain_table: 0,
+            gain_table: None,
             rf_dc_at: None,
             tx_quad_miss: None,
             tx_quad_port: None,
@@ -797,9 +914,13 @@ impl<B: Bus> Ad9361<B> {
         r
     }
 
-    /// The bus (for its owner: statistics, events, the mock's log).
-    pub fn bus(&mut self) -> &mut B {
-        &mut self.bus
+    parity! {
+        /// The bus (for its owner: statistics, events, the mock's log). Not
+        /// public: a write through it would change the chip behind the
+        /// driver's shadows and the configuration cache (TYP-D1).
+        fn bus(&mut self) -> &mut B {
+            &mut self.bus
+        }
     }
 
     /// The LO of `dir` as reached (Hz).
@@ -838,24 +959,40 @@ impl<B: Bus> Ad9361<B> {
         self.bus
     }
 
-    /// Set the rate (samples per second per channel); the rate reached.
-    /// All calibrations run again (UHD set_clock_rate).
-    pub fn set_rate(&mut self, rate: f64) -> Result<f64> {
-        let n = self.channels.iter().map(|c| c.count()).max().unwrap_or(1).max(1);
-        check("rate", rate, MIN_RATE, MAX_RATE / n as f64)?;
-        self.op(|d| d.clock_rate(rate))
+    /// Set the rate (samples per second per channel); the rate the BBPLL's
+    /// words and the decimation reach, exactly. All calibrations run again
+    /// (UHD set_clock_rate). The sequence of `uhd_set_rate` on the same
+    /// value (law L3c).
+    pub fn set_rate(&mut self, rate: RateHz) -> Result<Reached> {
+        self.uhd_set_rate(rate.as_f64())?;
+        let w = self.bb_words.expect("a rate set has BBPLL words");
+        let n = w.nint as u128 * BB_MOD as u128 + w.nfrac as u128;
+        Ok(Reached::new(BB_REF as u128 * n, BB_MOD as u64 * (1u64 << w.k) * rate_change(self.rxfilt) as u64))
     }
 
-    /// Enable the channels `rx` and `tx`, and run the TX quadrature
-    /// calibration if a tx channel is on (UHD set_active_chains). Two
-    /// channels on a side need rate <= 30.72 MS/s.
-    pub fn set_channels(&mut self, rx: Channels, tx: Channels) -> Result<()> {
-        if rx == Channels::BOTH || tx == Channels::BOTH {
-            // the rate as requested: the one reached is off by a fraction of a
-            // BBPLL step (30.72 MS/s comes out 0.02 Hz high)
-            check("rate for 2 channels", self.req.rate, MIN_RATE, MAX_RATE_2CH)?;
+    parity! {
+        /// Set the rate (samples per second per channel); the rate reached.
+        /// All calibrations run again (UHD set_clock_rate).
+        fn uhd_set_rate(&mut self, rate: f64) -> Result<f64> {
+            let n = self.channels.iter().map(|c| c.count()).max().unwrap_or(1).max(1);
+            check("rate", rate, MIN_RATE, MAX_RATE / n as f64)?;
+            self.op(|d| d.clock_rate(rate))
         }
-        self.op(|d| d.chains(rx, tx))
+    }
+
+    parity! {
+        /// Enable the channels `rx` and `tx`, and run the TX quadrature
+        /// calibration if a tx channel is on (UHD set_active_chains). Two
+        /// channels on a side need rate <= 30.72 MS/s. Crate-visible: tx
+        /// chains change only through `Device::change` running a plan (h6-design 5).
+        fn set_channels(&mut self, rx: Channels, tx: Channels) -> Result<()> {
+            if rx == Channels::BOTH || tx == Channels::BOTH {
+                // the rate as requested: the one reached is off by a fraction of a
+                // BBPLL step (30.72 MS/s comes out 0.02 Hz high)
+                check("rate for 2 channels", self.req.rate, MIN_RATE, MAX_RATE_2CH)?;
+            }
+            self.op(|d| d.chains(rx, tx))
+        }
     }
 
     /// Re-enable the RX IQ tracking that a TX quadrature calibration turns
@@ -868,35 +1005,62 @@ impl<B: Bus> Ad9361<B> {
         self.op(|d| d.w(0x169, 0xCF))
     }
 
-    /// Tune the rx or tx LO; the frequency reached (UHD tune()).
-    pub fn set_lo(&mut self, dir: Dir, lo: f64) -> Result<f64> {
-        check(["rx LO", "tx LO"][dir as usize], lo, MIN_LO, MAX_LO)?;
-        self.op(|d| d.tune(dir, lo))
+    /// Tune the rx or tx LO; the LO the synthesizer's words reach, exactly
+    /// (within half a step of the request: 80 MHz / 8 388 593 / 2^(k + 1)).
+    /// The sequence of `uhd_set_lo` on the same value (law L3c).
+    pub fn set_lo(&mut self, dir: Dir, lo: LoHz) -> Result<Reached> {
+        self.uhd_set_lo(dir, lo.as_f64())?;
+        Ok(self.rf_words[dir as usize].expect("a tuned LO has words").reached())
     }
 
-    /// Set the gain of a channel: rx the gain index (dB, 0 .. 76, fractions
-    /// truncated), tx in dB (0 .. 89.75, 0 = maximum attenuation); the gain
-    /// set (UHD set_gain).
-    pub fn set_gain(&mut self, dir: Dir, channel: usize, gain: f64) -> Result<f64> {
-        check("channel", channel as f64, 0.0, 1.0)?;
-        let max = [MAX_RX_GAIN, MAX_TX_GAIN][dir as usize];
-        check(["rx gain", "tx gain"][dir as usize], gain, 0.0, max)?;
-        self.op(|d| d.gain(dir, channel, gain))
+    parity! {
+        /// Tune the rx or tx LO; the frequency reached (UHD tune()).
+        fn uhd_set_lo(&mut self, dir: Dir, lo: f64) -> Result<f64> {
+            check(["rx LO", "tx LO"][dir as usize], lo, MIN_LO, MAX_LO)?;
+            self.op(|d| d.tune(dir, lo))
+        }
     }
 
-    /// Set the analog filters for an RF bandwidth (UHD set_bw_filter); the
-    /// bandwidth taken. Each filter is limited to the rate and its range.
-    /// After an rx filter the ADC is set up for it (ADI; module header,
-    /// changes from UHD).
-    pub fn set_bandwidth(&mut self, dir: Dir, bandwidth: f64) -> Result<f64> {
-        check(["rx bandwidth", "tx bandwidth"][dir as usize], bandwidth, MIN_BANDWIDTH, MAX_BANDWIDTH)?;
-        self.op(|d| {
-            let bw = d.bw_filter(dir, bandwidth)?;
-            if dir == Dir::Rx {
-                d.setup_adc()?;
-            }
-            Ok(bw)
-        })
+    /// Set an rx channel's gain index (its gain in dB in the table of the
+    /// rx LO's band, `GainBand`). The sequence of `uhd_set_gain` (law L3c).
+    pub fn set_rx_gain(&mut self, ch: Ch, gain: RxGainIndex) -> Result<()> {
+        self.uhd_set_gain(Dir::Rx, ch.index(), gain.gain_db()).map(drop)
+    }
+
+    /// Set a tx channel's attenuation. Crate-visible: the tx side changes
+    /// only through `Device::change` running a plan (h6-design 5). The
+    /// sequence of `uhd_set_gain` with 89.75 dB - the attenuation (law L3c).
+    pub(crate) fn set_tx_atten(&mut self, ch: Ch, atten: TxAtten) -> Result<()> {
+        self.uhd_set_gain(Dir::Tx, ch.index(), atten.gain_db()).map(drop)
+    }
+
+    parity! {
+        /// Set the gain of a channel: rx the gain index (dB, 0 .. 76, fractions
+        /// truncated), tx in dB (0 .. 89.75, 0 = maximum attenuation); the gain
+        /// set (UHD set_gain).
+        fn uhd_set_gain(&mut self, dir: Dir, channel: usize, gain: f64) -> Result<f64> {
+            check("channel", channel as f64, 0.0, 1.0)?;
+            let max = [MAX_RX_GAIN, MAX_TX_GAIN][dir as usize];
+            check(["rx gain", "tx gain"][dir as usize], gain, 0.0, max)?;
+            self.op(|d| d.gain(dir, channel, gain))
+        }
+    }
+
+    parity! {
+        /// Set the analog filters for an RF bandwidth (UHD set_bw_filter); the
+        /// bandwidth taken. Each filter is limited to the rate and its range.
+        /// After an rx filter the ADC is set up for it (ADI; module header,
+        /// changes from UHD).
+        fn set_bandwidth(&mut self, dir: Dir, bandwidth: f64) -> Result<f64> {
+            check(["rx bandwidth", "tx bandwidth"][dir as usize], bandwidth, MIN_BANDWIDTH, MAX_BANDWIDTH)?;
+            self.op(|d| {
+                let bw = d.bw_filter(dir, bandwidth)?;
+                if dir == Dir::Rx {
+                    d.setup_adc()?;
+                }
+                Ok(bw)
+            })
+        }
     }
 
     /// Select a digital test mode; only registers that change are written.
@@ -974,10 +1138,7 @@ impl<B: Bus> Ad9361<B> {
         // over the FPGA's SPI master)
         self.writes(&[(0x000, 0x01), (0x000, 0x00)])?;
         self.wait_ms(20)?;
-        let id = self.read_regs([0x037])?[0] & 0xF8;
-        if id != 0x08 {
-            return Err(Error::ProductId(id));
-        }
+        ProductId::parse(self.read_regs([PRODUCT_ID.get()])?[0])?;
         self.writes(&[
             (0x3DF, 0x01), // undocumented; UHD: "There is not a WAT big enough for this."
             (0x2A6, 0x0E), // enable master bias
@@ -1154,7 +1315,7 @@ impl<B: Bus> Ad9361<B> {
         self.reprogram_gains()?;
         // also on a port or gain table change, however small the move
         // (module header, changes from UHD)
-        let rf_dc_stale = dir == Dir::Rx && self.rf_dc_at != Some((self.inputsel & 0x3F, self.gain_table));
+        let rf_dc_stale = dir == Dir::Rx && self.rf_dc_at != self.gain_table.map(|band| (self.inputsel & 0x3F, band));
         // likewise a tx output port change with a tx channel on: the port
         // now in use was not the one judged
         let tx_port_stale = dir == Dir::Tx && !self.channels[1].is_empty()
@@ -1244,7 +1405,7 @@ impl<B: Bus> Ad9361<B> {
         self.staged.rate = rate;
         let all = CHAIN1 | CHAIN2; // every chain on for the calibrations
         let (rx, tx, fir) = filters(rate);
-        (self.rxfilt, self.txfilt, self.fir_factor) = (all | rx, all | tx, fir);
+        (self.rxfilt, self.txfilt, self.fir) = (all | rx, all | tx, Some(fir));
         let d_rx = rate_change(rx) as f64;
         let adc = self.adc_clock(rate * d_rx)?;
         let dac = if adc > DAC_MAX {
@@ -1260,8 +1421,8 @@ impl<B: Bus> Ad9361<B> {
         // 128 (UG-671); the tx FIR's 64-tap limit applies at x1, never used
         let tx_taps = num_taps(16 * (dac / rate + 0.5) as usize);
         let rx_taps = num_taps(16 * (adc / rate + 0.5) as usize);
-        self.program_fir(Dir::Tx, tx_taps)?;
-        self.program_fir(Dir::Rx, rx_taps)
+        self.program_fir(Dir::Tx, fir, tx_taps)?;
+        self.program_fir(Dir::Rx, fir, rx_taps)
     }
 
     /// UHD _tune_bbvco(): the BBPLL for ADC clock `f`; the ADC clock reached.
@@ -1296,16 +1457,18 @@ impl<B: Bus> Ad9361<B> {
         self.writes(&[(0x03F, 0x05), (0x03F, 0x01), (0x04C, 0x86), (0x04D, 0x01), (0x04D, 0x05)])?;
         self.poll_reg(0x05E, 0x80, 0x80, uhd_limit(1001, 2))?;
         self.bbpll = self.bbpll & 0xF8 | k as u8;
+        self.bb_words = Some(BbWords { nint, nfrac, k: k as u8 });
         self.bbpll_freq = actual;
         self.adc_freq = actual / (1 << k) as f64;
         Ok(self.adc_freq)
     }
 
     /// UHD _program_fir_filter() for both chains of `dir`, with the
-    /// coefficients for `taps` and the current FIR factor (UG-671 "FIR",
-    /// the indirect programming ADI recommends).
-    fn program_fir(&mut self, dir: Dir, taps: usize) -> Result<()> {
-        let coeffs = tables::fir(taps, self.fir_factor).expect("setup_rates reaches 64, 96 or 128 taps (test rates_reach_valid_firs)");
+    /// coefficients of `fir` for at most `max_taps` (UG-671 "FIR", the
+    /// indirect programming ADI recommends).
+    fn program_fir(&mut self, dir: Dir, fir: Fir, max_taps: usize) -> Result<()> {
+        let coeffs = tables::fir(fir, max_taps);
+        let taps = coeffs.len();
         let base = [0x0F0, 0x060][dir as usize];
         // base + 5: bits 7:5 taps / 16 - 1, bits 4:3 chains (3: both), bit 2
         // write, bit 1 clock on; base + 0 address, base + 1/2 coefficient low
@@ -1392,6 +1555,7 @@ impl<B: Bus> Ad9361<B> {
         self.wait_ms(2)?;
         self.poll_reg(0x247 + o, 0x02, 0x02, PLL_LOCK_MS)?;
         self.lo[dir as usize] = lo;
+        self.rf_words[dir as usize] = Some(words);
         Ok(lo)
     }
 
@@ -1443,18 +1607,12 @@ impl<B: Bus> Ad9361<B> {
     /// UHD _program_gain_table(): the rx LO's band's table, if not loaded;
     /// rows 77 .. 90 zero.
     fn program_gain_table(&mut self) -> Result<()> {
-        let rx = self.lo[0];
-        let (n, table): (u8, &GainTable) = if rx < 1300e6 {
-            (1, &tables::GAIN_SUB_1300MHZ)
-        } else if rx < 4e9 {
-            (2, &tables::GAIN_1300MHZ_TO_4000MHZ)
-        } else {
-            (3, &tables::GAIN_4000MHZ_TO_6000MHZ)
-        };
-        if self.gain_table == n {
+        let band = GainBand::of(self.lo[0]);
+        if self.gain_table == Some(band) {
             return Ok(());
         }
-        self.gain_table = n;
+        self.gain_table = Some(band);
+        let table = band.table();
         self.w(0x137, 0x1A)?; // table clock on
         for index in 0..91u8 {
             let [a, b, c] = table.get(index as usize).copied().unwrap_or([0; 3]);
@@ -1677,7 +1835,7 @@ impl<B: Bus> Ad9361<B> {
         self.writes(&[(0x186, counts[0]), (0x187, counts[1]), (0x188, counts[2])])?;
         self.writes(&[(0x185, 0x20), (0x18B, 0x83), (0x189, 0x30)])?;
         self.calibrate(CAL_RF_DC, uhd_limit(201, 50))?;
-        self.rf_dc_at = Some((self.inputsel & 0x3F, self.gain_table));
+        self.rf_dc_at = self.gain_table.map(|band| (self.inputsel & 0x3F, band));
         self.w(0x18B, 0x8D)
     }
 
@@ -1777,7 +1935,8 @@ impl<B: Bus> Ad9361<B> {
         self.w(0x0A3, reg0a3 & 0x3F | nco)?;
         // tone = rate x FIR factor x (NCO + 1) / 32 x 2; the rx filter
         // passes rate / 2, within [200 kHz, 28 MHz]
-        let tone = self.rate * self.fir_factor as f64 * ((nco >> 6) + 1) as f64 / 32.0 * 2.0;
+        let fir = self.fir.expect("init sets a rate before any TX quadrature calibration");
+        let tone = self.rate * fir.factor() as f64 * ((nco >> 6) + 1) as f64 / 32.0 * 2.0;
         let bandwidth = (self.rate / 2.0).clamp(0.20e6, 28e6);
         if tone > bandwidth {
             return Err(Error::CalTone { tone, bandwidth });
@@ -1895,22 +2054,22 @@ fn middle_of_longest_run(ok: &[bool; 32]) -> Option<u8> {
 /// FIR factor for `rate`: UHD's _setup_rates bands, with their edges where
 /// ADI's clock limits put them (module header, changes from UHD). Each
 /// edge is the rate at which the band's ADC (or DAC) clock reaches a limit.
-fn filters(rate: f64) -> (u8, u8, u32) {
+fn filters(rate: f64) -> (u8, u8, Fir) {
     match rate {
         // D 48: ADC 25 .. 37.5 MHz
-        r if r < MIN_ADC_CLK / 32.0 => (X3 | HB2 | HB1 | FIR_X4, X3 | HB2 | HB1 | FIR_X4, 4),
+        r if r < MIN_ADC_CLK / 32.0 => (X3 | HB2 | HB1 | FIR_X4, X3 | HB2 | HB1 | FIR_X4,Fir::X4),
         // D 32: ADC 25 .. 50 MHz
-        r if r < MIN_ADC_CLK / 16.0 => (HB3 | HB2 | HB1 | FIR_X4, HB3 | HB2 | HB1 | FIR_X4, 4),
+        r if r < MIN_ADC_CLK / 16.0 => (HB3 | HB2 | HB1 | FIR_X4, HB3 | HB2 | HB1 | FIR_X4,Fir::X4),
         // D 16, the DAC at the ADC clock: up to 320 MHz
-        r if r <= MAX_DAC_CLK / 16.0 => (HB3 | HB2 | HB1 | FIR_X2, HB3 | HB2 | HB1 | FIR_X2, 2),
+        r if r <= MAX_DAC_CLK / 16.0 => (HB3 | HB2 | HB1 | FIR_X2, HB3 | HB2 | HB1 | FIR_X2, Fir::X2),
         // D 24, the DAC at half: UHD's band
-        r if r < 23e6 => (X3 | HB2 | HB1 | FIR_X2, X3 | HB1 | FIR_X2, 2),
+        r if r < 23e6 => (X3 | HB2 | HB1 | FIR_X2, X3 | HB1 | FIR_X2, Fir::X2),
         // D 16: ADC up to 640 MHz
-        r if r <= MAX_ADC_CLK / 16.0 => (HB3 | HB2 | HB1 | FIR_X2, HB2 | HB1 | FIR_X2, 2),
+        r if r <= MAX_ADC_CLK / 16.0 => (HB3 | HB2 | HB1 | FIR_X2, HB2 | HB1 | FIR_X2, Fir::X2),
         // D 12: ADC up to 640 MHz
-        r if r <= MAX_ADC_CLK / 12.0 => (X3 | HB1 | FIR_X2, X3 | FIR_X2, 2),
+        r if r <= MAX_ADC_CLK / 12.0 => (X3 | HB1 | FIR_X2, X3 | FIR_X2, Fir::X2),
         // D 8: ADC up to 491.52 MHz
-        _ => (HB2 | HB1 | FIR_X2, HB3 | FIR_X2, 2),
+        _ => (HB2 | HB1 | FIR_X2, HB3 | FIR_X2, Fir::X2),
     }
 }
 
@@ -1954,7 +2113,7 @@ fn check(what: &'static str, value: f64, min: f64, max: f64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::mock::{Access, Mock};
+    use super::mock::{settled, Access, Mock};
     use super::*;
 
     #[test]
@@ -2106,7 +2265,7 @@ mod tests {
         let mut m = Mock::settled();
         let mut d = Ad9361::init(&mut m).unwrap();
         d.bus().log.clear();
-        d.set_lo(Dir::Tx, 2.4e9).unwrap();
+        d.uhd_set_lo(Dir::Tx, 2.4e9).unwrap();
         let log = &d.bus().log;
         let at = log.iter().position(|a| *a == Access::Read { reg: 0x287, value: 0x02 }).unwrap();
         assert_eq!(log[at - 1], Access::Wait { us: 2000 });
@@ -2117,7 +2276,7 @@ mod tests {
     fn realisable_bandwidths_reach_every_filter_exactly() {
         assert_eq!((MIN_RX_BANDWIDTH, MAX_RX_BANDWIDTH, MIN_TX_BANDWIDTH, MAX_TX_BANDWIDTH), (0.8e6, 56e6, 1.08e6, 40e6));
         let mut d = Ad9361::init(Mock::settled()).unwrap();
-        d.set_rate(MAX_RATE).unwrap();
+        d.uhd_set_rate(MAX_RATE).unwrap();
         let filters = [[RX_BB_BBBW, RX_TIA_BBBW], [TX_BB_BBBW, TX_SECONDARY_BBBW]];
         let limits = [(MIN_RX_BANDWIDTH, MAX_RX_BANDWIDTH), (MIN_TX_BANDWIDTH, MAX_TX_BANDWIDTH)];
         for (filters, (min, max)) in filters.into_iter().zip(limits) {
@@ -2130,17 +2289,130 @@ mod tests {
             }
         }
         // and the rate clips: a bandwidth above it is not set as asked
-        d.set_rate(10e6).unwrap();
+        d.uhd_set_rate(10e6).unwrap();
         assert_eq!(d.bbbw(10e6, RX_TIA_BBBW), 5e6);
         assert_ne!(d.bbbw(10e6 + 2.0, RX_TIA_BBBW), (10e6 + 2.0) / 2.0);
     }
 
+    /// Law L3c (h6-design 4): a typed call is the UHD-parity call on its
+    /// exact f64, so the golden traces hold for typed callers. Two chips
+    /// take the same requests, one by the typed method and one by the f64
+    /// one: after every request the accesses are the same. And what the
+    /// typed call returns is exact: the LO is the words nearest the request
+    /// (worked out here in integers, ties up), the rate what the BBPLL words
+    /// and the decimation written to the registers make. Requests: every LO
+    /// of the shipped configurations, every port, gain-table and VCO
+    /// divider edge +-3 Hz, a spread over the range; every rate band edge;
+    /// every gain index and every attenuation on both channels.
+    #[test]
+    fn typed_calls_are_the_uhd_calls() {
+        let (mut typed, mut uhd) = (Ad9361::init(Mock::settled()).unwrap(), Ad9361::init(Mock::settled()).unwrap());
+        let same = |what: String, typed: &mut Ad9361<Mock>, uhd: &mut Ad9361<Mock>| {
+            let (t, u) = (std::mem::take(&mut typed.bus().log), std::mem::take(&mut uhd.bus().log));
+            assert!(!t.is_empty() || what.contains("again"), "{what}: no access");
+            assert_eq!(t, u, "{what}");
+        };
+        same("init".into(), &mut typed, &mut uhd);
+
+        // the LOs
+        let mut los: Vec<u64> = Vec::new();
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let mut files = vec![examples.join("config.toml")];
+        for dir in ["amateur", "cellular"] {
+            files.extend(std::fs::read_dir(examples.join(dir)).unwrap().map(|e| e.unwrap().path()));
+        }
+        for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == "toml")) {
+            let c = crate::config::RadioConfig::parse(&std::fs::read_to_string(f).unwrap()).unwrap();
+            los.extend(c.rx().map(|r| r.lo().get()).into_iter().chain(c.tx().map(|t| t.lo().get())));
+        }
+        assert!(los.len() >= 14, "{} shipped LOs (13 files, one with a tx LO)", los.len());
+        let divider_edges = (0..7).map(|k| 6_000_000_000u64 >> (k + 1));
+        let edges = [RX_PORT_B_FROM, RX_PORT_A_FROM, TX_PORT_A_FROM, 1_300_000_000, 4_000_000_000].into_iter().chain(divider_edges);
+        for e in edges {
+            los.extend((e - 3..=e + 3).filter(|f| (MIN_LO as u64..=MAX_LO as u64).contains(f)));
+        }
+        los.extend([MIN_LO as u64, MAX_LO as u64]);
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..200 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            los.push(MIN_LO as u64 + x % (MAX_LO as u64 - MIN_LO as u64 + 1));
+        }
+        let mut last = [0u64; 2];
+        for &f in &los {
+            for dir in [Dir::Rx, Dir::Tx] {
+                let r = typed.set_lo(dir, LoHz::new(f).unwrap()).unwrap();
+                let lo = uhd.uhd_set_lo(dir, f as f64).unwrap();
+                let again = if f.abs_diff(last[dir as usize]) < 1 { " again" } else { "" };
+                same(format!("{dir:?} LO {f}{again}"), &mut typed, &mut uhd);
+                if again.is_empty() {
+                    // the words nearest f: VCO = f 2^(k + 1) in [6, 12] GHz
+                    let k = (0..=6u32).find(|k| (6_000_000_000..=12_000_000_000).contains(&(f << (k + 1)))).unwrap();
+                    let (num, den) = (f as u128 * (2u128 << k) * RF_MOD as u128, RF_REF as u128);
+                    let n = (2 * num + den) / (2 * den);
+                    assert_eq!(r, Reached::new(RF_REF as u128 * n, RF_MOD as u64 * (2u64 << k)), "{dir:?} LO {f}");
+                    assert!((r.to_f64() - lo).abs() < 1e-5, "{dir:?} LO {f}: {} against {lo}", r.to_f64());
+                }
+                last[dir as usize] = f;
+            }
+        }
+
+        // the rates (the edges are whole hertz)
+        for rate in RATE_EDGES {
+            let r = typed.set_rate(RateHz::new(rate as u64).unwrap()).unwrap();
+            let reached = uhd.uhd_set_rate(rate).unwrap();
+            same(format!("rate {rate}"), &mut typed, &mut uhd);
+            let regs = typed.bus().regs;
+            let [rxfilt, bbpll, f2, f1, f0, nint] = [0x003, 0x00A, 0x041, 0x042, 0x043, 0x044].map(|a| regs[a]);
+            let n = nint as u128 * BB_MOD as u128 + ((f2 as u128) << 16 | (f1 as u128) << 8 | f0 as u128);
+            let den = BB_MOD as u64 * (1 << (bbpll & 7)) * rate_change(rxfilt) as u64;
+            assert_eq!(r, Reached::new(BB_REF as u128 * n, den), "rate {rate}: the registers' rate");
+            assert!((r.to_f64() - reached).abs() <= reached * 1e-15, "rate {rate}: {} against {reached}", r.to_f64());
+        }
+
+        // the gains
+        for ch in Ch::ALL {
+            for i in 0..=76 {
+                typed.set_rx_gain(ch, RxGainIndex::new(i).unwrap()).unwrap();
+                uhd.uhd_set_gain(Dir::Rx, ch.index(), i as f64).unwrap();
+                same(format!("rx {ch:?} gain index {i}"), &mut typed, &mut uhd);
+            }
+            for w in (0..=359).rev() {
+                typed.set_tx_atten(ch, TxAtten::new(w).unwrap()).unwrap();
+                uhd.uhd_set_gain(Dir::Tx, ch.index(), MAX_TX_GAIN - w as f64 / 4.0).unwrap();
+                same(format!("tx {ch:?} attenuation word {w}"), &mut typed, &mut uhd);
+            }
+        }
+    }
+
+    /// The product id: product 0x08 in bits 7:3, any revision (I25).
+    #[test]
+    fn any_revision_is_an_ad9361() {
+        for v in 0x08..=0x0F {
+            assert_eq!(ProductId::parse(v).map(ProductId::revision).ok(), Some(v & 7));
+        }
+        for v in [0x00, 0x07, 0x10, 0x48, 0xFA] {
+            assert!(matches!(ProductId::parse(v), Err(Error::ProductId(p)) if p == v & 0xF8), "{v:#04x}");
+        }
+        let rev3 = |reg, regs: &[u8; 1024]| if reg == 0x037 { 0x0B } else { settled(reg, regs) };
+        assert!(Ad9361::init(Mock::new(rev3)).is_ok(), "revision 3 brought up");
+    }
+
     #[test]
     fn rates_reach_valid_firs() {
-        // every rate band, at and next to its edges, programs a FIR set
+        // every rate band, at and next to its edges, programs a FIR set of
+        // as many taps as its clocks allow: the table's choice is never
+        // fewer (x4: 128 at D 32 and 48; x2: 64 at the least)
         for rate in RATE_EDGES {
             let mut d = Ad9361::init(Mock::settled()).unwrap();
             d.setup_rates(rate).unwrap();
+            let (adc, fir) = (d.adc_freq, d.fir.unwrap());
+            let dac = if d.bbpll & 0x08 != 0 { adc / 2.0 } else { adc };
+            for clock in [dac, adc] {
+                let max = num_taps(16 * (clock / d.rate + 0.5) as usize);
+                assert_eq!(tables::fir(fir, max).len(), max, "rate {rate}: {fir:?} at {max} taps");
+            }
         }
     }
 
@@ -2284,11 +2556,11 @@ mod tests {
             assert_eq!(back(&mut d).lo_hz, lo, "{f} after a tx tune");
         }
         for (g0, g1) in [(0.0, 76.0), (60.0, 31.0)] {
-            d.set_gain(Dir::Rx, 0, g0).unwrap();
-            d.set_gain(Dir::Rx, 1, g1).unwrap();
+            d.uhd_set_gain(Dir::Rx, 0, g0).unwrap();
+            d.uhd_set_gain(Dir::Rx, 1, g1).unwrap();
             assert_eq!(back(&mut d).gain_db, [g0, g1]);
         }
-        d.set_rate(61.44e6).unwrap();
+        d.uhd_set_rate(61.44e6).unwrap();
         for bw in [1e6, 5e6, 20e6, 30.72e6, 56e6] {
             let set = d.set_bandwidth(Dir::Rx, bw).unwrap();
             let got = back(&mut d).bandwidth_hz;
@@ -2307,7 +2579,7 @@ mod tests {
         }
         rates.extend([1_000_500.0, 7_654_321.0, 12_500_623.0, 30.72e6]);
         for &rate in &rates {
-            let reached = d.set_rate(rate).unwrap();
+            let reached = d.uhd_set_rate(rate).unwrap();
             let r = &d.bus().regs;
             let back = rate_from_registers(RATE_REGS.map(|a| r[a.get() as usize])).unwrap();
             assert!((back - reached).abs() <= 1e-15 * reached, "{rate}: reached {reached}, read back {back}");
@@ -2340,7 +2612,7 @@ mod tests {
         let before;
         {
             let mut d = Ad9361::init(&mut m).unwrap();
-            d.set_rate(30.72e6).unwrap();
+            d.uhd_set_rate(30.72e6).unwrap();
             before = d.bus().log.len();
             d.set_channels(Channels::BOTH, Channels::BOTH).unwrap();
         }
@@ -2434,7 +2706,7 @@ mod tests {
             for old in 0..=359u16 {
                 for new in 0..=359u16 {
                     for to in [old, new] {
-                        d.set_gain(Dir::Tx, channel, gain(to)).unwrap();
+                        d.uhd_set_gain(Dir::Tx, channel, gain(to)).unwrap();
                         let mut want = now;
                         want[channel] = to;
                         let log = std::mem::take(&mut d.bus().log);
@@ -2499,7 +2771,7 @@ mod tests {
         let on_port_b = |m: &mut Mock| {
             let mut d = Ad9361::init(m).unwrap();
             d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-            d.set_lo(Dir::Tx, 2.45e9).unwrap();
+            d.uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
             d.bus().log.clear();
             d.set_channels(Channels::CH0, Channels::CH0).unwrap();
             tx_quad_phases(&d.bus().log)
@@ -2543,7 +2815,7 @@ mod tests {
         assert_eq!(d.tx_quadrature_miss(), Some(miss), "the first port that missed, recorded");
         // a receive-only configuration: no tx channel, its tx LO moved
         d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.set_lo(Dir::Tx, 2.45e9).expect("no tx channel on: reported");
+        d.uhd_set_lo(Dir::Tx, 2.45e9).expect("no tx channel on: reported");
         assert_eq!(d.tx_quadrature_miss(), Some(miss));
         // a transmitting one whose calibration converges: nothing missed
         converges.set(true);
@@ -2576,20 +2848,20 @@ mod tests {
         // as every plan: tx off, the LO, then the channels on
         let mut d = Ad9361::init(converging_on(&['B'], &[0, 1])).unwrap();
         d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.set_lo(Dir::Tx, 2.45e9).unwrap();
+        d.uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
         d.set_channels(Channels::CH0, Channels::CH0).expect("port B is the one in use at 2.45 GHz");
         assert_eq!(d.tx_quadrature_miss(), Some(TxQuadMiss { port: 'A', status: [0x02, 0x02], why: Unjudged::OtherPort }));
         // port A in use from 2.5 GHz: its miss is the error
         let mut d = Ad9361::init(converging_on(&['B'], &[0, 1])).unwrap();
         d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.set_lo(Dir::Tx, 3.5e9).unwrap();
+        d.uhd_set_lo(Dir::Tx, 3.5e9).unwrap();
         let e = d.set_channels(Channels::CH0, Channels::CH0).expect_err("port A in use, not converged, passed");
         assert!(matches!(e, Error::TxQuadCal { port: 'A', .. }), "{e:?}");
         // TX2 off: its miss does not count; on, it does
         let mut d = Ad9361::init(converging_on(&['A', 'B'], &[0])).unwrap();
-        d.set_rate(30.72e6).unwrap(); // two channels
+        d.uhd_set_rate(30.72e6).unwrap(); // two channels
         d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.set_lo(Dir::Tx, 2.45e9).unwrap();
+        d.uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
         d.set_channels(Channels::CH0, Channels::CH0).expect("TX2 is off");
         let e = d.set_channels(Channels::CH0, Channels::BOTH).expect_err("TX2 on, not converged, passed");
         assert!(matches!(e, Error::TxQuadCal { port: 'B', status: [0x03, 0x02] }), "{e:?}");
@@ -2604,7 +2876,7 @@ mod tests {
         let mut d = Ad9361::init(&mut m).unwrap();
         assert_eq!(tx_quad_phases(&d.bus().log), [0x15, 0x15], "bring-up: one per port");
         d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.set_lo(Dir::Tx, 2.45e9).unwrap();
+        d.uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
         d.bus().log.clear();
         assert!(d.set_channels(Channels::CH0, Channels::CH0).is_err());
         let search: Vec<u8> = std::iter::once(0x15).chain(0..32).collect();
@@ -2619,13 +2891,13 @@ mod tests {
     fn a_tx_port_change_with_tx_on_recalibrates() {
         let mut d = Ad9361::init(Mock::settled()).unwrap();
         d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.set_lo(Dir::Tx, 2.46e9).unwrap();
+        d.uhd_set_lo(Dir::Tx, 2.46e9).unwrap();
         d.set_channels(Channels::CH0, Channels::CH0).unwrap();
         d.bus().log.clear();
-        d.set_lo(Dir::Tx, 2.52e9).unwrap();
+        d.uhd_set_lo(Dir::Tx, 2.52e9).unwrap();
         assert_eq!(tx_quad_phases(&d.bus().log).len(), 2, "60 MHz, across the port edge: both ports calibrated");
         d.bus().log.clear();
-        d.set_lo(Dir::Tx, 2.56e9).unwrap();
+        d.uhd_set_lo(Dir::Tx, 2.56e9).unwrap();
         assert!(tx_quad_phases(&d.bus().log).is_empty(), "40 MHz, same port: inside UHD's window");
     }
 
@@ -2643,7 +2915,7 @@ mod tests {
         converges.set(true);
         d.set_channels(Channels::CH0, Channels::CH0).unwrap();
         converges.set(false);
-        let e = d.set_lo(Dir::Tx, 2.45e9).expect_err("a tx retune with tx on, not converged, passed");
+        let e = d.uhd_set_lo(Dir::Tx, 2.45e9).expect_err("a tx retune with tx on, not converged, passed");
         assert!(matches!(e, Error::TxQuadCal { .. }), "{e:?}");
     }
 
@@ -2656,9 +2928,9 @@ mod tests {
     fn rf_dc_is_recalibrated_when_the_port_or_gain_table_changes() {
         let mut d = Ad9361::init(Mock::settled()).unwrap();
         let mut rf_dc = |from: f64, to: f64| {
-            d.set_lo(Dir::Rx, from).unwrap();
+            d.uhd_set_lo(Dir::Rx, from).unwrap();
             d.bus().log.clear();
-            d.set_lo(Dir::Rx, to).unwrap();
+            d.uhd_set_lo(Dir::Rx, to).unwrap();
             d.bus().log.iter().filter(|a| **a == Access::Write { reg: CAL_CTRL, value: CAL_RF_DC }).count()
         };
         for (from, to) in [(1.2999e9, 1.3e9), (2.1999e9, 2.2e9), (3.9999e9, 4e9), (4e9, 3.95e9), (2.2e9, 2.15e9)] {
@@ -2685,7 +2957,7 @@ mod tests {
         };
         let mut m = Mock::settled();
         let mut d = Ad9361::init(&mut m).unwrap();
-        d.set_rate(61.44e6).unwrap();
+        d.uhd_set_rate(61.44e6).unwrap();
         let rate_words = adc_words(&d.bus().log);
         d.bus().log.clear();
         d.set_bandwidth(Dir::Rx, 1e6).unwrap();
@@ -2706,18 +2978,18 @@ mod tests {
     #[test]
     fn range_errors() {
         let mut d = Ad9361::init(Mock::settled()).unwrap();
-        assert!(matches!(d.set_rate(MAX_RATE + 1.0), Err(Error::Range { .. })));
-        assert!(matches!(d.set_rate(MIN_RATE - 1.0), Err(Error::Range { .. })));
-        assert!(matches!(d.set_lo(Dir::Rx, 69e6), Err(Error::Range { .. })));
-        assert!(matches!(d.set_gain(Dir::Tx, 0, 90.0), Err(Error::Range { .. })));
-        assert!(matches!(d.set_gain(Dir::Rx, 2, 10.0), Err(Error::Range { .. })));
+        assert!(matches!(d.uhd_set_rate(MAX_RATE + 1.0), Err(Error::Range { .. })));
+        assert!(matches!(d.uhd_set_rate(MIN_RATE - 1.0), Err(Error::Range { .. })));
+        assert!(matches!(d.uhd_set_lo(Dir::Rx, 69e6), Err(Error::Range { .. })));
+        assert!(matches!(d.uhd_set_gain(Dir::Tx, 0, 90.0), Err(Error::Range { .. })));
+        assert!(matches!(d.uhd_set_gain(Dir::Rx, 2, 10.0), Err(Error::Range { .. })));
         assert!(matches!(d.set_bandwidth(Dir::Rx, 57e6), Err(Error::Range { .. })));
         // two channels: at most 30.72 MS/s, from either side
-        d.set_rate(61.44e6).unwrap();
+        d.uhd_set_rate(61.44e6).unwrap();
         assert!(matches!(d.set_channels(Channels::BOTH, Channels::CH0), Err(Error::Range { .. })));
-        d.set_rate(30.72e6).unwrap();
+        d.uhd_set_rate(30.72e6).unwrap();
         d.set_channels(Channels::BOTH, Channels::BOTH).unwrap();
-        assert!(matches!(d.set_rate(40e6), Err(Error::Range { .. })));
+        assert!(matches!(d.uhd_set_rate(40e6), Err(Error::Range { .. })));
     }
 
     /// U2: the test mode read back is the one set, for every mode, after
@@ -2792,19 +3064,19 @@ mod tests {
         let synth = |log: &[Access]| log.iter().filter(|a| matches!(a, Access::Write { reg: 0x231, .. })).count();
         let lock_polls = |log: &[Access]| log.iter().filter(|a| matches!(a, Access::Read { reg: 0x247, .. })).count();
         unlocked.set(true);
-        assert!(matches!(d.set_lo(Dir::Rx, 2.4e9), Err(Error::Poll { reg: 0x247, .. })));
+        assert!(matches!(d.uhd_set_lo(Dir::Rx, 2.4e9), Err(Error::Poll { reg: 0x247, .. })));
         d.bus().log.clear();
-        let again = d.set_lo(Dir::Rx, 2.4e9);
+        let again = d.uhd_set_lo(Dir::Rx, 2.4e9);
         assert!(matches!(again, Err(Error::Poll { reg: 0x247, .. })), "the retry claimed {again:?} without tuning");
         assert_eq!((synth(&d.bus().log), lock_polls(&d.bus().log)), (1, 1), "programmed and polled again");
         unlocked.set(false);
         d.bus().log.clear();
-        let lo = d.set_lo(Dir::Rx, 2.4e9).unwrap();
+        let lo = d.uhd_set_lo(Dir::Rx, 2.4e9).unwrap();
         assert!((lo - 2.4e9).abs() < 10.0, "{lo}");
         assert_eq!((synth(&d.bus().log), lock_polls(&d.bus().log)), (1, 1), "the retry that locks");
         // negative control: a confirmed request is remembered
         d.bus().log.clear();
-        d.set_lo(Dir::Rx, 2.4e9).unwrap();
+        d.uhd_set_lo(Dir::Rx, 2.4e9).unwrap();
         assert!(d.bus().log.is_empty(), "{:?}", d.bus().log);
     }
 
@@ -2820,17 +3092,17 @@ mod tests {
         let mut d = Ad9361::init(&mut m).unwrap();
         let bbpll_polls = |log: &[Access]| log.iter().filter(|a| matches!(a, Access::Read { reg: 0x05E, .. })).count();
         unlocked.set(true);
-        assert!(matches!(d.set_rate(20e6), Err(Error::Poll { reg: 0x05E, .. })));
+        assert!(matches!(d.uhd_set_rate(20e6), Err(Error::Poll { reg: 0x05E, .. })));
         d.bus().log.clear();
-        let again = d.set_rate(20e6);
+        let again = d.uhd_set_rate(20e6);
         assert!(matches!(again, Err(Error::Poll { reg: 0x05E, .. })), "the retry claimed {again:?} without the BBPLL");
         assert_eq!(bbpll_polls(&d.bus().log), 1);
         unlocked.set(false);
         d.bus().log.clear();
-        d.set_rate(20e6).unwrap();
+        d.uhd_set_rate(20e6).unwrap();
         assert_eq!(bbpll_polls(&d.bus().log), 1, "the retry that locks");
         d.bus().log.clear();
-        d.set_rate(20e6).unwrap();
+        d.uhd_set_rate(20e6).unwrap();
         assert!(d.bus().log.is_empty(), "a confirmed rate is remembered");
     }
 }

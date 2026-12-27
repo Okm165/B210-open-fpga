@@ -69,6 +69,7 @@ name = "b210"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "b210",
  "clap",
  "libc",
  "miniz_oxide",

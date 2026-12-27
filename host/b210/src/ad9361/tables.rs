@@ -56,18 +56,20 @@ pub const FIR128_X4: [i16; 128] = [
     -96, 48, 143, 146, 69, -32, -99, -102, -49, 21, 67, 69, 34, -13, -45, -47, -23, 9, 31, 33, 17, -6, -23, -27, -15,
 ];
 
-/// The FIR coefficients for `taps` taps and a FIR rate change of `factor`
-/// (2: half-band, 4: low-pass at fs/4), for the combinations the rate
-/// setup reaches (`Ad9361::setup_rates`: 128 taps at either factor, 96 and
-/// 64 taps only at 2). UHD also carries 48-tap sets and x4 sets of 64 and 96
-/// taps; no rate selects them, so they are left out.
-pub fn fir(taps: usize, factor: u32) -> Option<&'static [i16]> {
-    match (taps, factor) {
-        (128, 4) => Some(&FIR128_X4),
-        (128, 2) => Some(&HB127),
-        (96, 2) => Some(&HB95),
-        (64, 2) => Some(&HB63),
-        _ => None,
+/// The FIR coefficients for a FIR rate change (x2: half-band, x4:
+/// low-pass at fs/4): the largest set not above `max_taps`, the most the
+/// FIR's clock allows (`Ad9361::setup_rates`). x4 has its 128-tap set only:
+/// the rates that select x4 decimate by 32 or 48, which allows 128 taps.
+/// x2 has 128, 96 and 64; the rates reach no fewer than 64 (the test
+/// `rates_reach_valid_firs` checks every band's edges take the full count).
+/// UHD also carries 48-tap sets and x4 sets of 64 and 96 taps; no rate
+/// selects them, so they are left out.
+pub(super) fn fir(fir: super::Fir, max_taps: usize) -> &'static [i16] {
+    match (fir, max_taps) {
+        (super::Fir::X4, _) => &FIR128_X4,
+        (super::Fir::X2, 128..) => &HB127,
+        (super::Fir::X2, 96..) => &HB95,
+        (super::Fir::X2, _) => &HB63,
     }
 }
 

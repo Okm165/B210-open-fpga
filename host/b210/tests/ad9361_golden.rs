@@ -151,10 +151,10 @@ fn run(cmds: &[String], m: &mut Mock) -> Result<Vec<Line>, String> {
         out.push(Line::Cmd(cmd.clone()));
         let w: Vec<&str> = cmd.split(' ').collect();
         let ret = match (w[0], w.len()) {
-            ("rate", 2) => d.set_rate(num(w[1])).map(Some),
+            ("rate", 2) => d.uhd_set_rate(num(w[1])).map(Some),
             ("channels", 3) => d.set_channels(channels(w[1]), channels(w[2])).map(|_| None),
-            ("freq", 3) => d.set_lo(dir(w[1]), num(w[2])).map(Some),
-            ("gain", 4) => d.set_gain(dir(w[1]), w[2].parse().unwrap(), num(w[3])).map(Some),
+            ("freq", 3) => d.uhd_set_lo(dir(w[1]), num(w[2])).map(Some),
+            ("gain", 4) => d.uhd_set_gain(dir(w[1]), w[2].parse().unwrap(), num(w[3])).map(Some),
             ("bandwidth", 3) => d.set_bandwidth(dir(w[1]), num(w[2])).map(Some),
             ("delays", 3) => d.set_delays(byte(w[1]), byte(w[2])).map(|_| None),
             ("test", 2) => {

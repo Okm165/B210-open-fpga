@@ -21,6 +21,16 @@ sha2 = "0.11"
 thiserror = "2"
 toml = "1"
 
+[features]
+# the driver's UHD-parity f64 layer (`Ad9361::uhd_set_*`, `bus`) and its
+# register-file mock, public for the golden test (tests/ad9361_golden.rs);
+# off in every build of the library and the binaries
+testing = []
+
+[dev-dependencies]
+# this crate with `testing`, for its own integration tests
+b210 = { path = ".", features = ["testing"] }
+
 # its config handling has unit tests: cargo test runs them
 [[example]]
 name = "rf_tone"
