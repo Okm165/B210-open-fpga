@@ -28,7 +28,8 @@ use crate::ad9361::{self, Test};
 use crate::config::{Change, Config};
 use crate::device::{self, Device, PollRecord, Probe, Stats};
 use crate::proto::{Channels, Event, Header, Op};
-use crate::regs::{self, Registers};
+use crate::regs::{self, PortMode, RadioReg, RxSource};
+use crate::units::MeasuredKsps;
 use crate::stream::{self, RxStream, Shape};
 use crate::usb::{self, Ctrl, Link, Nusb, Transport, Warning};
 use std::time::Duration;
@@ -52,6 +53,133 @@ impl std::fmt::Display for Image {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "protocol {}, build {}, commit {:08x}", self.protocol, self.build, self.commit)
     }
+}
+
+// -- reading the FPGA's registers --------------------------------------------------
+
+/// What reading the board's clock and time can find besides a USB error.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Usb(#[from] usb::Error),
+    #[error("the board measures {got} S/s (the FPGA's rate register, median of 7 windows of 1 ms), the configuration says {want}")]
+    Rate { got: f64, want: f64 },
+    #[error("no sample clock: the AD9361 is not running (`b210-radio apply CONFIG`)")]
+    NoSampleClock,
+    #[error("the sample time stopped at {at}, short of {want}: the sample clock stopped, or a reset of the \
+             AD9361 set it to 0")]
+    TimeStopped { at: u64, want: u64 },
+}
+
+/// Register reads in one command packet each call. `usb::Ctrl` has them,
+/// and `Rx`, the stream side of a board, which may read the FPGA's
+/// registers but writes only its own.
+pub trait Registers {
+    /// Registers in one command packet, so they describe the same moment.
+    fn read_all(&mut self, addrs: &[regs::FpgaReg]) -> usb::Result<Vec<u32>>;
+
+    fn read(&mut self, addr: regs::FpgaReg) -> usb::Result<u32> {
+        Ok(self.read_all(&[addr])?[0])
+    }
+}
+
+impl<T: Transport> Registers for Ctrl<T> {
+    fn read_all(&mut self, addrs: &[regs::FpgaReg]) -> usb::Result<Vec<u32>> {
+        Ctrl::read_all(self, addrs)
+    }
+
+    fn read(&mut self, addr: regs::FpgaReg) -> usb::Result<u32> {
+        Ctrl::read(self, addr)
+    }
+}
+
+/// The time now (`regs::time`: time_lo, then time_hi, in one command).
+pub fn now(ctrl: &mut impl Registers) -> usb::Result<u64> {
+    let r = ctrl.read_all(&[regs::TIME_LO, regs::TIME_HI])?;
+    Ok(regs::time(r[0], r[1]))
+}
+
+/// One reading of the board's health (`regs::Health`), one command.
+pub fn health(ctrl: &mut impl Registers) -> usb::Result<regs::Health> {
+    let r = ctrl.read_all(&regs::HEALTH_REGS)?;
+    Ok(regs::Health::decode(std::array::from_fn(|i| r[i])))
+}
+
+/// The event counters now (`regs::Counters`), one command.
+pub fn counters(ctrl: &mut impl Registers) -> usb::Result<regs::Counters> {
+    let r = ctrl.read_all(&regs::Counters::REGS)?;
+    Ok(regs::Counters::from_words(std::array::from_fn(|i| r[i])))
+}
+
+/// Wait until the sample time has reached `tick`, the sample domain's
+/// clock running at `rate`: what was scheduled before it has played. A
+/// burst is handed over (`Tx::send` returns) while its last samples are
+/// still in the FPGA's and the FX3's buffers; it is acknowledged (BURST_ACK)
+/// only when they have played, and a reset of the sample path before that
+/// (an AD9361 restart) cuts it off with none. So a burst's counts are read
+/// after its end tick. Sleeps the time left, then reads again; an error if
+/// the time stops or goes back (the sample clock stopped, or a reset set it
+/// to 0), which no wait would end.
+pub fn wait_until(ctrl: &mut impl Registers, tick: u64, rate: f64) -> Result<(), Error> {
+    const STALLS: usize = 3;
+    let mut last = now(ctrl)?;
+    let mut stalls = 0;
+    while last < tick {
+        let s = (tick - last) as f64 / rate;
+        std::thread::sleep(Duration::from_secs_f64(if s.is_finite() { s.clamp(0.0, 0.1) } else { 0.1 }));
+        let t = now(ctrl)?;
+        stalls = if t <= last { stalls + 1 } else { 0 };
+        if t < last || stalls >= STALLS {
+            return Err(Error::TimeStopped { at: t, want: tick });
+        }
+        last = t;
+    }
+    Ok(())
+}
+
+/// Windows of the rate register `sample_rate` takes the median of.
+const RATE_WINDOWS: usize = 7;
+
+/// The sample rate the sample domain sees, from the bus side's count of
+/// strobes per 1 ms window (0x005, kS/s): the median (`regs::median`) of
+/// `RATE_WINDOWS` windows read 1.1 ms apart. A stopped sample clock is an
+/// error: the AD9361 must be running before any stream.
+pub fn sample_rate(ctrl: &mut impl Registers) -> Result<f64, Error> {
+    let mut ksps = [MeasuredKsps(0); RATE_WINDOWS];
+    for (i, k) in ksps.iter_mut().enumerate() {
+        if i > 0 {
+            std::thread::sleep(Duration::from_micros(1100));
+        }
+        *k = MeasuredKsps(ctrl.read(regs::SAMPLE_RATE)?);
+    }
+    match regs::median(ksps) {
+        MeasuredKsps(0) => Err(Error::NoSampleClock),
+        k => Ok(k.0 as f64 * 1e3),
+    }
+}
+
+/// `sample_rate` once it agrees with the configured `want`, Hz
+/// (`regs::rate_agrees`): for a stream right after an apply. The register
+/// counts one 1 ms window, and one that the AD9361's relocking falls into
+/// reads wrong (measured: 114.689 and 49.152 MS/s just after a 61.44 MS/s
+/// apply), or 0 while the sample path restarts. 100 readings, 2 ms apart,
+/// bound it. A clock that reads 0 for the whole bound is no clock
+/// (`Error::NoSampleClock`); any other rate, a wrong one (`Error::Rate`).
+pub fn settled_rate(ctrl: &mut impl Registers, want: f64) -> Result<f64, Error> {
+    let mut got = 0.0;
+    for _ in 0..100 {
+        got = match sample_rate(ctrl) {
+            Ok(rate) => rate,
+            // not yet running: unsettled, like a wrong window
+            Err(Error::NoSampleClock) => 0.0,
+            Err(e) => return Err(e),
+        };
+        if regs::rate_agrees(MeasuredKsps((got / 1e3) as u32), want) {
+            return Ok(got);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Err(if got == 0.0 { Error::NoSampleClock } else { Error::Rate { got, want } })
 }
 
 /// The board, open: the control side and the two data endpoints.
@@ -152,7 +280,7 @@ impl<T: Transport> Board<T> {
 
     /// The rx sample rate the AD9361 runs at, read back from its registers
     /// (`device::configured_rate`): what a capture records. The FPGA's rate
-    /// register (`regs::sample_rate`) counts whole kS/s; it is a check
+    /// register (`board::sample_rate`) counts whole kS/s; it is a check
     /// that the clock runs, not the rate.
     pub fn configured_rate(&mut self) -> Result<f64, device::Error> {
         device::configured_rate(&mut self.ctrl)
@@ -397,18 +525,22 @@ pub struct Rx<'a, T: Transport> {
 }
 
 impl<T: Transport> Rx<'_, T> {
-    /// Start a stream of `shape` from `source` (`regs::rx_source`), as
+    /// Start a stream of `shape` from `source`, as
     /// `stream::RxStream` describes; run it with `RxStream::run`.
-    pub fn stream(&mut self, shape: Shape, source: u32) -> stream::Result<RxStream<'_, T>> {
+    pub fn stream(&mut self, shape: Shape, source: RxSource) -> stream::Result<RxStream<'_, T>> {
         RxStream::start(self.ctrl, self.pipe, self.depth, shape, source)
     }
 
     /// The channels the data port carries now, a stream's default: both
-    /// in 2R2T, channel 0 in 1R1T (`regs::RADIO` bit 1, `device::TWO_R2T`,
-    /// which the last apply set from its configuration's channels).
+    /// in 2R2T, channel 0 in 1R1T (`regs::RadioReg`'s port mode, which the
+    /// last apply set from its configuration's channels).
     pub fn port_channels(&mut self) -> usb::Result<Channels> {
-        let radio = self.ctrl.read(regs::RADIO)?;
-        Ok(if radio & device::TWO_R2T != 0 { Channels::BOTH } else { Channels::CH0 })
+        Ok(self.port_mode()?.channels())
+    }
+
+    /// The data port's mode now (`regs::RADIO`).
+    pub fn port_mode(&mut self) -> usb::Result<PortMode> {
+        Ok(RadioReg::decode(self.ctrl.read(regs::RADIO)?).port)
     }
 
     /// Event records met on the result endpoint since the last call.
@@ -462,7 +594,7 @@ mod tests {
         let (link, model) = fake::link(faults, DEPTH);
         let Ok(mut b) = Board::new(link) else { panic!("the fake's link is SuperSpeed") };
         // the data port in 2R2T, as an applied two-channel configuration leaves it
-        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        b.ctrl().write(regs::RADIO, RadioReg::RUN.encode()).unwrap();
         (b, model)
     }
 
@@ -522,8 +654,8 @@ mod tests {
         let mut check = Check::default();
         let mut n = 0;
         let mut rx = b.rx();
-        let s = rx.stream(TWO, rx_source::PATTERN).unwrap();
-        assert_eq!(s.before(), [0; 7]);
+        let s = rx.stream(TWO, RxSource::Pattern).unwrap();
+        assert_eq!(s.before(), regs::Counters::default());
         s.run(&mut check, &pattern, |_, _| {
             n += 1;
             Ok(n >= 3)
@@ -535,7 +667,7 @@ mod tests {
         // source, packet size, count, counters and START in one command
         let m = m(&h);
         let start = m.commands.iter().find(|c| c.contains(&Op::Write { addr: regs::RX_CTRL, data: regs::rx::START | regs::rx::config(TWO.format(), TWO.channels()) })).unwrap();
-        assert_eq!(&start[..3], &[Op::Write { addr: regs::RX_SOURCE, data: rx_source::PATTERN },
+        assert_eq!(&start[..3], &[Op::Write { addr: regs::RX_SOURCE, data: RxSource::Pattern.encode() },
                                  Op::Write { addr: regs::RX_SPP, data: TWO.spp() as u32 },
                                  Op::Write { addr: regs::RX_COUNT, data: 0 }]);
     }
@@ -544,12 +676,12 @@ mod tests {
     fn dropping_a_stream_sends_stop_once() {
         // never run
         let (mut b, h) = board(Faults::default());
-        drop(b.rx().stream(TWO, rx_source::PATTERN).unwrap());
+        drop(b.rx().stream(TWO, RxSource::Pattern).unwrap());
         closed(&b, &h, 1);
         // the consumer's error
         let (mut b, h) = board(Faults::default());
         let mut n = 0;
-        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| {
+        let r = b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| {
             n += 1;
             if n == 2 { Err(StreamError::Sink("the file writer stopped")) } else { Ok(false) }
         });
@@ -558,13 +690,13 @@ mod tests {
         // a panic in the consumer, unwinding through the stream
         let (mut b, h) = board(Faults::default());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| panic!("the consumer"))
+            b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| panic!("the consumer"))
         }));
         assert!(r.is_err());
         closed(&b, &h, 1);
         // the consumer asks for the end twice: one STOP
         let (mut b, h) = board(Faults::default());
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true)).unwrap();
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true)).unwrap();
         closed(&b, &h, 1);
     }
 
@@ -572,14 +704,14 @@ mod tests {
     fn an_error_mid_stream_leaves_rx_stopped_and_drained() {
         // a transfer that fails
         let (mut b, h) = board(Faults { rx_errors: vec![4], ..Faults::default() });
-        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
+        let r = b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
         assert!(matches!(r, Err(StreamError::Transfer(nusb::transfer::TransferError::Fault))), "{r:?}");
         closed(&b, &h, 1);
         // headers that do not decode, BAD_TRANSFERS_IN_A_ROW transfers in a
         // row: the stream cannot be read (one fewer: it goes on, below)
         let run = (3..3 + stream::BAD_TRANSFERS_IN_A_ROW as usize).collect::<Vec<_>>();
         let (mut b, h) = board(Faults { bad_headers: run.clone(), ..Faults::default() });
-        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
+        let r = b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
         let Err(e) = r else { panic!("{} bad transfers in a row passed", run.len()) };
         assert!(matches!(e, StreamError::Framing { in_a_row: 16, last: proto::Error::Version(2) }), "{e:?}");
         assert!(e.to_string().contains("16 transfers in a row held no whole packet (the last: header version 2"), "{e}");
@@ -587,13 +719,13 @@ mod tests {
         let (mut b, h) = board(Faults { bad_headers: run[1..].to_vec(), ..Faults::default() });
         let mut check = Check::default();
         let mut n = 0;
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 5) }).unwrap();
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 5) }).unwrap();
         assert_eq!(check.bad_transfers, stream::BAD_TRANSFERS_IN_A_ROW - 1);
         closed(&b, &h, 1);
         // the next stream on the same board starts clean
         let mut check = Check::default();
         let mut n = 0;
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
         assert!(check.clean() && check.stale == 0, "{check:?}");
         closed(&b, &h, 2);
     }
@@ -608,7 +740,7 @@ mod tests {
         let (mut b, h) = board(Faults { bad_headers: vec![3, 8], truncated: vec![7, 20], ..Faults::default() });
         let mut check = Check::default();
         let mut n = 0;
-        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 30) });
+        let r = b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 30) });
         assert!(r.is_ok(), "{r:?}");
         let made = m(&h).rx_made as u64;
         assert_eq!((check.bad_transfers, check.bad_headers, check.bad_values), (4, 0, 0), "{check:?}");
@@ -624,7 +756,7 @@ mod tests {
         let flag = AtomicBool::new(false);
         let mut check = Check::default();
         let mut n = 0;
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().stop_on(&flag).run(&mut check, &pattern, |_, _| {
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().stop_on(&flag).run(&mut check, &pattern, |_, _| {
             n += 1;
             if n == 3 {
                 flag.store(true, Ordering::Relaxed); // what the handler does
@@ -660,7 +792,7 @@ mod tests {
         let mut points = 0;
         for point in 0..16 {
             let mut n = 0;
-            b.rx().stream(TWO, rx_source::PATTERN).unwrap().stop_on(flag).run(&mut Check::default(), &pattern, |_, _| {
+            b.rx().stream(TWO, RxSource::Pattern).unwrap().stop_on(flag).run(&mut Check::default(), &pattern, |_, _| {
                 n += 1;
                 if point == 2 && n == 2 {
                     // SAFETY: raise delivers SIGINT to this thread; the
@@ -692,10 +824,10 @@ mod tests {
     fn a_stream_stopped_before_its_first_packet_ends_cleanly() {
         let (mut b, h) = board(Faults { first_packet_late: true, ..Faults::default() });
         // a first stream, so the next one's header-only packet carries its end time
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true)).unwrap();
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true)).unwrap();
         let flag = AtomicBool::new(true);
         let mut check = Check::default();
-        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().stop_on(&flag).run(&mut check, &pattern, |_, _| Ok(false));
+        let r = b.rx().stream(TWO, RxSource::Pattern).unwrap().stop_on(&flag).run(&mut check, &pattern, |_, _| Ok(false));
         assert!(r.is_ok(), "{r:?}");
         assert_eq!((check.packets, check.sample_times), (0, 0), "{check:?}");
         closed(&b, &h, 2);
@@ -710,7 +842,7 @@ mod tests {
     fn a_stream_left_running_is_closed_before_the_reset() {
         let (link, h) = fake::link(Faults { ring: 8, ..Faults::default() }, DEPTH);
         let Ok(mut b) = Board::new(link) else { panic!() };
-        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        b.ctrl().write(regs::RADIO, RadioReg::RUN.encode()).unwrap();
         m(&h).leave_running(8);
         let Ok(mut r) = b.bring_up() else { panic!("bring-up") };
         {
@@ -722,10 +854,10 @@ mod tests {
         }
         r.apply(&Config::parse(RX_ONLY).unwrap()).unwrap();
         let mut rx = r.rx();
-        assert_eq!(regs::settled_rate(&mut rx, 30.72e6).unwrap(), 30.72e6);
+        assert_eq!(settled_rate(&mut rx, 30.72e6).unwrap(), 30.72e6);
         let mut n = 0;
         let mut check = Check::default();
-        rx.stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        rx.stream(TWO, RxSource::Pattern).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
         assert!(check.clean(), "{check:?}");
     }
 
@@ -742,7 +874,7 @@ mod tests {
         };
         let (link, h) = fake::link(Faults { ring: 8, ..Faults::default() }, DEPTH);
         let Ok(mut b) = Board::new(link) else { panic!() };
-        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        b.ctrl().write(regs::RADIO, RadioReg::RUN.encode()).unwrap();
         m(&h).leave_running(8);
         b.reset_chip().unwrap();
         assert!(stopped_first(&h), "no STOP before the reset pulse");
@@ -750,11 +882,11 @@ mod tests {
 
         let (link, h) = fake::link(Faults { ring: 8, ..Faults::default() }, DEPTH);
         let Ok(mut b) = Board::new(link) else { panic!() };
-        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        b.ctrl().write(regs::RADIO, RadioReg::RUN.encode()).unwrap();
         m(&h).leave_running(8);
         b.hold_chip_in_reset().unwrap();
         assert!(stopped_first(&h), "no STOP before holding the reset");
-        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
+        b.ctrl().write(regs::RADIO, RadioReg::RUN.encode()).unwrap();
         assert!(!m(&h).sample_path_reset(), "released, the sample path stays in reset");
     }
 
@@ -764,12 +896,15 @@ mod tests {
     fn settled_rate_waits_out_zero_windows() {
         let (mut b, h) = board(Faults { zero_rate_reads: 10, ..Faults::default() });
         b.ctrl().write(regs::RADIO, 0).unwrap();
-        b.ctrl().write(regs::RADIO, device::RUN).unwrap();
-        assert_eq!(regs::settled_rate(&mut b.rx(), 30.72e6).unwrap(), 30.72e6);
+        b.ctrl().write(regs::RADIO, RadioReg::RUN.encode()).unwrap();
+        assert_eq!(settled_rate(&mut b.rx(), 30.72e6).unwrap(), 30.72e6);
+        // negative control: a clock that runs, at another rate than the
+        // configuration's, never settles (the settle predicate, TYP-E2)
+        assert!(matches!(settled_rate(&mut b.rx(), 61.44e6), Err(Error::Rate { got, want }) if got == 30.72e6 && want == 61.44e6));
         // negative control: a sample path held for the whole bound is no clock
         b.ctrl().write(regs::RADIO, 0).unwrap();
         assert!(m(&h).sample_path_reset());
-        assert!(matches!(regs::settled_rate(&mut b.rx(), 30.72e6), Err(usb::Error::NoSampleClock)));
+        assert!(matches!(settled_rate(&mut b.rx(), 30.72e6), Err(Error::NoSampleClock)));
     }
 
     /// U59: realtime priority was each tool's own request (four call
@@ -783,7 +918,7 @@ mod tests {
         let before = requests();
         let mut check = Check::default();
         let mut n = 0;
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
         assert_eq!(requests(), before + 1, "the rx loop");
         // a refusal (this host's answer to an unprivileged test) is the
         // caller's to say: the library prints nothing
@@ -791,7 +926,7 @@ mod tests {
             assert!(w.starts_with("streaming threads stay normal threads"), "{w}");
         }
         let (mut rx, mut tx) = b.split();
-        let at = regs::now(&mut rx).unwrap() + 20_000;
+        let at = now(&mut rx).unwrap() + 20_000;
         tx.send(burst(TWO, at, 100, |_, _| 0), Duration::ZERO).unwrap();
         assert_eq!(requests(), before + 2, "the tx burst");
     }
@@ -806,12 +941,12 @@ mod tests {
         // the tenths printed
         let rate = 100_000.0;
         let (mut b, h) = board(Faults::default());
-        let start = regs::now(&mut b.rx()).unwrap();
+        let start = now(&mut b.rx()).unwrap();
         // gaps 0.5 s, 2.6 s and 2.7 s into the stream (the stream's first
         // packet is at most a few commands after `start`)
         m(&h).faults.rx_gaps = vec![(start + 50_000, 100), (start + 260_000, 200), (start + 270_000, 300)];
         let mut check = Check::default();
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap()
+        b.rx().stream(TWO, RxSource::Pattern).unwrap()
             .run(&mut check, &pattern, |_, c| Ok(c.next.is_some_and(|(t, _)| t >= start + 400_000))).unwrap();
         assert_eq!(check.lost, 600);
         let text = check.loss_timing(rate).expect("losses are timed");
@@ -821,7 +956,7 @@ mod tests {
         let (mut b, _h) = board(Faults::default());
         let mut check = Check::default();
         let mut n = 0;
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 3) }).unwrap();
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 3) }).unwrap();
         assert_eq!(check.loss_timing(rate), None);
     }
 
@@ -831,7 +966,7 @@ mod tests {
         m(&h).leave_running(5);
         let mut check = Check::default();
         let mut n = 0;
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
         // its STOP and ours; its START and ours, which was not ignored
         closed(&b, &h, 2);
         assert_eq!(m(&h).starts(), 2);
@@ -842,7 +977,7 @@ mod tests {
         b.ctrl().write(regs::RX_CTRL, regs::rx::STOP).unwrap();
         let mut check = Check::default();
         let mut n = 0;
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut check, &pattern, |_, _| { n += 1; Ok(n >= 2) }).unwrap();
         // its first packet too carries START_OF_BURST and sequence 0: its
         // time, before this START's, tells it apart
         assert_eq!(check.stale, 3 + 1, "its three packets and its END_OF_BURST");
@@ -853,7 +988,7 @@ mod tests {
     #[test]
     fn a_start_that_is_not_confirmed_is_an_error() {
         let (mut b, h) = board(Faults { ignore_start: true, ..Faults::default() });
-        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
+        let r = b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
         let Err(e) = r else { panic!("no START_OF_BURST, yet the stream ran") };
         assert!(matches!(e, StreamError::NotStarted { rx_ctrl, status: 0b1111, .. } if rx_ctrl & 1 == 0), "{e}");
         closed(&b, &h, 1);
@@ -862,7 +997,7 @@ mod tests {
     #[test]
     fn a_stream_must_match_the_data_port() {
         let (mut b, h) = board(Faults::default());
-        let Err(e) = b.rx().stream(ONE, rx_source::PATTERN) else { panic!("1 channel on 2R2T") };
+        let Err(e) = b.rx().stream(ONE, RxSource::Pattern) else { panic!("1 channel on 2R2T") };
         assert!(matches!(e, StreamError::Port { channels: 1, port: "2R2T" }));
         assert_eq!(m(&h).starts(), 0, "refused before anything started");
         assert_eq!(b.rx.pending(), 0);
@@ -976,7 +1111,7 @@ mod tests {
     fn the_default_channels_are_the_data_ports() {
         let (mut b, _h) = board(Faults::default());
         assert_eq!(b.rx().port_channels().unwrap(), Channels::BOTH, "2R2T");
-        b.ctrl().write(regs::RADIO, device::RESETB).unwrap();
+        b.ctrl().write(regs::RADIO, RadioReg { resetb: true, port: PortMode::OneROneT }.encode()).unwrap();
         assert_eq!(b.rx().port_channels().unwrap(), Channels::CH0, "1R1T");
         // as an apply of one channel a direction leaves it
         let (mut r, _h) = radio(Faults::default());
@@ -1049,7 +1184,7 @@ mod tests {
         drop(r);
         let model = m(&h);
         assert_eq!([0x073, 0x074, 0x075, 0x076].map(|a| model.ad(a)), [0x67, 0x01, 0x67, 0x01]);
-        assert_eq!(model.radio, device::RUN);
+        assert_eq!(model.radio, RadioReg::RUN.encode());
         drop(model);
         let (mut r, _h) = radio(Faults::default());
         r.apply(&cfg).unwrap();
@@ -1079,7 +1214,7 @@ mod tests {
         let model = m(&h);
         // 4 x 89.75 = 359 = 0x167 on both channels
         assert_eq!([0x073, 0x074, 0x075, 0x076].map(|a| model.ad(a)), [0x67, 0x01, 0x67, 0x01]);
-        assert_eq!(model.radio, device::RUN, "muted, not reset: the rx side keeps running");
+        assert_eq!(model.radio, RadioReg::RUN.encode(), "muted, not reset: the rx side keeps running");
         drop(model);
         // a radio down after an error is held in reset instead
         let (mut r, h) = radio(Faults::default());
@@ -1135,7 +1270,7 @@ mod tests {
     /// when its last sample plays, after its last transfer: read before
     /// that, its ack is not in the burst's counts, and the next restart
     /// (RESETB, sample_domain srst) cuts it off unacknowledged. Waiting for
-    /// the burst's end (`regs::wait_until`) gives each its ack.
+    /// the burst's end (`wait_until`) gives each its ack.
     #[test]
     fn each_burst_is_acknowledged_when_it_has_played() {
         const BURST_ACK: usize = 4;
@@ -1151,14 +1286,14 @@ mod tests {
             }
             r.apply(&cfg).unwrap();
             let (mut rx, mut tx) = r.split();
-            let at = regs::now(&mut rx).unwrap() + 3000;
+            let at = now(&mut rx).unwrap() + 3000;
             let n = 20 * s.spp() as u64;
-            let before = regs::counters(&mut rx).unwrap();
+            let before = counters(&mut rx).unwrap();
             tx.send(burst(s, at, n, |_, _| 100), Duration::ZERO).unwrap();
-            regs::wait_until(&mut rx, at + n, 30.72e6).unwrap();
-            let after = regs::counters(&mut rx).unwrap();
-            acks.push(after[BURST_ACK] - before[BURST_ACK]);
-            assert_eq!([after[1], after[2]], [before[1], before[2]], "no UNDERFLOW, no LATE");
+            wait_until(&mut rx, at + n, 30.72e6).unwrap();
+            let after = counters(&mut rx).unwrap();
+            acks.push(after.since(before).burst_ack);
+            assert_eq!([after.underflow, after.late], [before.underflow, before.late], "no UNDERFLOW, no LATE");
         }
         assert_eq!(acks, [1, 1, 1], "each burst's ack in its own counts");
         assert_eq!(m(&h).counters_now()[BURST_ACK] - start[BURST_ACK], 3);
@@ -1170,15 +1305,15 @@ mod tests {
     fn a_late_burst_counts_late_and_no_ack() {
         let (mut b, h) = board(Faults::default());
         let (mut rx, mut tx) = b.split();
-        let t = regs::now(&mut rx).unwrap();
+        let t = now(&mut rx).unwrap();
         tx.send(burst(ONE, t - 1, 100, |_, _| 1), Duration::ZERO).unwrap();
-        regs::wait_until(&mut rx, t + 5000, 30.72e6).unwrap();
-        assert_eq!(regs::counters(&mut rx).unwrap()[1..5], [0, 1, 0, 0], "UNDERFLOW, LATE, SEQ_ERROR, BURST_ACK");
-        let t = regs::now(&mut rx).unwrap();
+        wait_until(&mut rx, t + 5000, 30.72e6).unwrap();
+        assert_eq!(counters(&mut rx).unwrap().words()[1..5], [0, 1, 0, 0], "UNDERFLOW, LATE, SEQ_ERROR, BURST_ACK");
+        let t = now(&mut rx).unwrap();
         tx.send(burst(ONE, t + 3000, 100, |_, _| 1), Duration::ZERO).unwrap();
         assert_eq!(m(&h).counters_now()[4], 0, "not yet played");
-        regs::wait_until(&mut rx, t + 3100, 30.72e6).unwrap();
-        assert_eq!(regs::counters(&mut rx).unwrap()[1..5], [0, 1, 0, 1]);
+        wait_until(&mut rx, t + 3100, 30.72e6).unwrap();
+        assert_eq!(counters(&mut rx).unwrap().words()[1..5], [0, 1, 0, 1]);
     }
 
     /// U19: a loopback capture under load reported 112.9 M bad values for
@@ -1196,7 +1331,7 @@ mod tests {
         // step; the gaps are placed relative to it
         let (mut b, h) = board(Faults::default());
         let (mut rx, _) = b.split();
-        let at = regs::now(&mut rx).unwrap() + 20_000;
+        let at = now(&mut rx).unwrap() + 20_000;
         m(&h).faults.tx_late = vec![(4, 500)];
         m(&h).faults.rx_gaps = vec![(at + 8 * TWO.spp() as u64, 700)];
         let (mut rx, mut tx) = b.split();
@@ -1207,17 +1342,17 @@ mod tests {
         let mut check = Check::default();
         check.follow_tx_gaps = true;
         let end = at + n + 4000;
-        rx.stream(TWO, rx_source::LOOPBACK).unwrap()
+        rx.stream(TWO, RxSource::Loopback).unwrap()
             .run(&mut check, &expect, |_, c| Ok(c.next.is_some_and(|(t, _)| t >= end))).unwrap();
-        let counters = regs::counters(&mut rx).unwrap();
-        assert_eq!(counters[1], 1, "one UNDERFLOW");
+        let counters = counters(&mut rx).unwrap();
+        assert_eq!(counters.underflow, 1, "one UNDERFLOW");
         assert_eq!((check.lost, check.overflow_flags), (700, 1), "the rx gap");
         assert_eq!(check.bad_values, 0, "{:?}", &check.mismatches[..check.mismatches.len().min(3)]);
         assert_eq!(check.tx_gap_times, 500);
         // negative control: a value that differs still counts
         m(&h).faults.tx_late.clear();
         let (mut rx, mut tx) = b.split();
-        let at = regs::now(&mut rx).unwrap() + 20_000;
+        let at = now(&mut rx).unwrap() + 20_000;
         tx.send(burst(TWO, at, n, |i, k| tone.value(i, k) ^ (i == 100 && k == 2) as i16), Duration::ZERO).unwrap();
         let expect = |t: u64| -> [i16; 4] {
             if t >= at && t < at + n { std::array::from_fn(|k| tone.value(t - at, k)) } else { [0; 4] }
@@ -1225,7 +1360,7 @@ mod tests {
         let mut check = Check::default();
         check.follow_tx_gaps = true;
         let end = at + n + 4000;
-        rx.stream(TWO, rx_source::LOOPBACK).unwrap()
+        rx.stream(TWO, RxSource::Loopback).unwrap()
             .run(&mut check, &expect, |_, c| Ok(c.next.is_some_and(|(t, _)| t >= end))).unwrap();
         assert_eq!((check.bad_values, check.tx_gap_times), (1, 0));
     }
@@ -1315,7 +1450,7 @@ mod tests {
     fn a_refused_start_is_an_error_naming_the_cause() {
         let (mut b, h) = board(Faults { refuse_start: true, ..Faults::default() });
         let t = std::time::Instant::now();
-        let r = b.rx().stream(TWO, rx_source::PATTERN).map(|_| ());
+        let r = b.rx().stream(TWO, RxSource::Pattern).map(|_| ());
         let Err(e) = r else { panic!("a refused start passed") };
         assert!(matches!(e, StreamError::Refused { .. }), "{e:?}");
         let text = e.to_string();
@@ -1325,10 +1460,10 @@ mod tests {
         closed(&b, &h, 0);
         // after a refused start, a start that runs clears it (negative control)
         m(&h).faults.refuse_start = false;
-        b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true)).unwrap();
+        b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true)).unwrap();
         // an image without bit 2 (it ignores the start): still NotStarted
         let (mut b, _) = board(Faults { ignore_start: true, ..Faults::default() });
-        let r = b.rx().stream(TWO, rx_source::PATTERN).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true));
+        let r = b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(true));
         assert!(matches!(r, Err(StreamError::NotStarted { .. })), "{r:?}");
     }
 

@@ -54,20 +54,10 @@ use crate::ad9361::{self, Ad9361, AdReg, Bus, Dir, Test};
 use crate::config::{self, Change, Config};
 use crate::proto::{self, Op, Reply, Spi24, SpiDevice, Status};
 use crate::units::{Micros, PollMs};
-use crate::regs;
+use crate::regs::{self, Bands, PortMode, RadioReg};
 use crate::usb;
 use std::time::{Duration, Instant};
 
-/// regs::RADIO bit 0: the AD9361 RESETB pin, 0 = held in reset.
-pub const RESETB: u32 = 1 << 0;
-/// regs::RADIO bit 1: the data port carries two channels, a sample time
-/// every two DATA_CLK periods. It must match the AD9361's data port, which
-/// this driver always sets to 2R2T (0x010 = 0xC8, a 50 % frame pulse), and
-/// may change only while no stream runs.
-pub const TWO_R2T: u32 = 1 << 1;
-/// The AD9361 out of reset with its data port as configured: the value
-/// every release from reset writes.
-pub const RUN: u32 = RESETB | TWO_R2T;
 
 /// The AD9361 product id register and the value this board reads and the
 /// driver's `mock::settled` rule answers: product 0x08 (bits 7:3),
@@ -317,9 +307,9 @@ fn check_all(replies: &[Reply]) -> usb::Result<()> {
 /// read the product id, in one command packet; the id read.
 pub fn reset<E: Exec>(ctrl: &mut E) -> usb::Result<u8> {
     let r = ctrl.exec(&[
-        Op::Write { addr: regs::RADIO, data: 0 },
+        Op::Write { addr: regs::RADIO, data: RadioReg::HELD.encode() },
         Op::Wait { us: Micros(RESET_LOW_US) },
-        Op::Write { addr: regs::RADIO, data: RUN },
+        Op::Write { addr: regs::RADIO, data: RadioReg::RUN.encode() },
         Op::Wait { us: Micros(RESET_RECOVERY_US) },
         Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_read(PRODUCT_ID) },
     ])?;
@@ -390,9 +380,9 @@ pub fn test_mode<E: Exec>(ctrl: &mut E) -> Result<Test, Error> {
     Ok(ad9361::test_from_registers(Spi::new(ctrl).read(ad9361::TEST_REGS)?))
 }
 
-/// Hold the AD9361 in reset (regs::RADIO = 0).
+/// Hold the AD9361 in reset (`RadioReg::HELD`: 0).
 pub fn hold_reset<E: Exec>(ctrl: &mut E) -> usb::Result<()> {
-    check_all(&ctrl.exec(&[Op::Write { addr: regs::RADIO, data: 0 }])?)
+    check_all(&ctrl.exec(&[Op::Write { addr: regs::RADIO, data: RadioReg::HELD.encode() }])?)
 }
 
 // -- the device -----------------------------------------------------------------
@@ -427,10 +417,6 @@ fn held(reset: Option<&Error>) -> String {
         Some(e) => format!("holding the AD9361 in reset failed too ({e}): the transmitter may be on"),
     }
 }
-
-/// `regs::RADIO` or `regs::BANDS` as not known: no value the FPGA holds,
-/// so the next setting is written.
-const UNKNOWN: u32 = u32::MAX;
 
 /// The chip: up (the driver, its state known up to `Device::config`), or
 /// down (only the bus: after an error, a reset held, or a failed bring-up),
@@ -473,11 +459,11 @@ impl<E: Exec> Probe<'_, E> {
 pub(crate) struct Device<E: Exec> {
     chip: Chip<E>,
     config: Option<Config>,
-    /// What `regs::BANDS` was last set to: the band-select switches for
-    /// the LOs the chip runs.
-    bands: u32,
-    /// What `regs::RADIO` was last set to.
-    radio: u32,
+    /// What `regs::BANDS` was last set to (the band-select switches for
+    /// the LOs the chip runs); None: not known, the next setting is written.
+    bands: Option<Bands>,
+    /// What `regs::RADIO` was last set to; None: not known.
+    radio: Option<RadioReg>,
 }
 
 impl<E: Exec> Device<E> {
@@ -485,7 +471,7 @@ impl<E: Exec> Device<E> {
     /// initialize(): every calibration, FDD, TX1 on at maximum attenuation).
     /// On an error the transport comes back with it.
     pub fn bring_up(ctrl: E) -> Result<Self, (Error, E)> {
-        let mut d = Device { chip: Chip::Down(Spi::new(ctrl)), config: None, bands: UNKNOWN, radio: UNKNOWN };
+        let mut d = Device { chip: Chip::Down(Spi::new(ctrl)), config: None, bands: None, radio: None };
         match d.restart() {
             Ok(()) => Ok(d),
             Err(e) => Err((e, d.into_ctrl())),
@@ -509,8 +495,8 @@ impl<E: Exec> Device<E> {
             Chip::Moving => unreachable!("Chip::Moving outside restart and poison"),
         };
         // the reset writes RADIO twice; known again once it has answered
-        self.radio = UNKNOWN;
-        self.bands = UNKNOWN;
+        self.radio = None;
+        self.bands = None;
         let id = match reset(spi.ctrl()) {
             Ok(id) => id,
             Err(e) => {
@@ -518,7 +504,7 @@ impl<E: Exec> Device<E> {
                 return Err(e.into());
             }
         };
-        self.radio = RUN;
+        self.radio = Some(RadioReg::RUN);
         if id != PRODUCT_ID_VALUE {
             self.chip = Chip::Down(spi);
             return Err(Error::ProductId(id));
@@ -536,7 +522,7 @@ impl<E: Exec> Device<E> {
             }
         }
         let Chip::Up(ad) = &self.chip else { unreachable!("just set") };
-        let bands = regs::bands::rx(ad.rx_band()) | regs::bands::tx(ad.tx_band());
+        let bands = Bands { rx: ad.rx_band(), tx: ad.tx_band() };
         self.set_bands(bands).inspect_err(|_| self.poison())
     }
 
@@ -594,24 +580,23 @@ impl<E: Exec> Device<E> {
         if chains.rx.is_empty() && chains.tx.is_empty() {
             return Ok(());
         }
-        let two = chains.dual();
-        let radio = RESETB | if two { TWO_R2T } else { 0 };
-        if radio == self.radio {
+        let radio = RadioReg { resetb: true, port: PortMode::for_channels(chains.dual()) };
+        if Some(radio) == self.radio {
             return Ok(());
         }
         let spi = self.spi();
         spi.flush()?;
-        check_all(&spi.ctrl().exec(&[Op::Write { addr: regs::RADIO, data: radio }])?)?;
-        self.radio = radio;
+        check_all(&spi.ctrl().exec(&[Op::Write { addr: regs::RADIO, data: radio.encode() }])?)?;
+        self.radio = Some(radio);
         Ok(())
     }
 
     /// Write the band-select switches (`regs::BANDS`), after the queue.
-    fn set_bands(&mut self, bands: u32) -> Result<(), Error> {
+    fn set_bands(&mut self, bands: Bands) -> Result<(), Error> {
         let spi = self.spi();
         spi.flush()?;
-        check_all(&spi.ctrl().exec(&[Op::Write { addr: regs::BANDS, data: bands }])?)?;
-        self.bands = bands;
+        check_all(&spi.ctrl().exec(&[Op::Write { addr: regs::BANDS, data: bands.encode() }])?)?;
+        self.bands = Some(bands);
         Ok(())
     }
 
@@ -676,14 +661,11 @@ impl<E: Exec> Device<E> {
             Change::Bandwidth { direction, hz } => ad.set_bandwidth(direction, hz).map(drop),
             // the front end's band-select switches follow the chip's port,
             // which the LO reached decided (UHD update_bandsel): one
-            // decision for both
+            // decision for both. The other direction's band is the driver's
+            // too, unchanged by this tune: both are written.
             Change::Lo { direction, hz } => {
                 ad.set_lo(direction, hz)?;
-                let (rx, tx) = (regs::bands::rx(ad.rx_band()), regs::bands::tx(ad.tx_band()));
-                let bands = match direction {
-                    Dir::Rx => self.bands & !regs::bands::RX | rx,
-                    Dir::Tx => self.bands & !regs::bands::TX | tx,
-                };
+                let bands = Bands { rx: ad.rx_band(), tx: ad.tx_band() };
                 return self.set_bands(bands);
             }
             Change::Chains(ch) => {
@@ -775,11 +757,11 @@ impl<E: Exec> Device<E> {
     /// lost; the next `apply` brings it up.
     pub fn hold_reset(&mut self) -> Result<(), Error> {
         self.poison();
-        self.radio = UNKNOWN;
+        self.radio = None;
         let spi = self.spi();
         spi.flush()?;
         hold_reset(spi.ctrl())?;
-        self.radio = 0;
+        self.radio = Some(RadioReg::HELD);
         Ok(())
     }
 }
@@ -1031,7 +1013,7 @@ mod tests {
         assert_eq!(f.packets[0], [
             Op::Write { addr: regs::RADIO, data: 0 },
             Op::Wait { us: Micros(RESET_LOW_US) },
-            Op::Write { addr: regs::RADIO, data: RUN },
+            Op::Write { addr: regs::RADIO, data: RadioReg::RUN.encode() },
             Op::Wait { us: Micros(RESET_RECOVERY_US) },
             Op::Spi { device: SpiDevice::Ad9361, word: Spi24::new(0x00_3700).unwrap() },
         ]);
@@ -1047,7 +1029,7 @@ mod tests {
         assert!(f.packets.len() > 1);
         // and from a configured device
         let d = Device::bring_up(Fpga::new(mock::settled)).unwrap();
-        assert_eq!(d.into_ctrl().radio, RUN);
+        assert_eq!(d.into_ctrl().radio, RadioReg::RUN.encode());
     }
 
     fn spi_writes(ops: &[Op], reg: u16) -> Vec<u8> {
@@ -1183,31 +1165,32 @@ mod tests {
             Op::Spi { .. } | Op::Wait { .. } | Op::Poll { .. }
                 | Op::Write { addr: regs::RADIO | regs::BANDS, .. })));
         // two channels a direction: the data port alternates them
-        assert_eq!(f.radio, RUN);
+        assert_eq!(f.radio, RadioReg::RUN.encode());
     }
 
     #[test]
     fn band_switches_follow_the_los() {
-        use regs::bands::*;
+        use crate::ad9361::{RxBand, TxBand};
+        let b = |rx, tx| Some(Bands { rx, tx });
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
         // init's LOs: rx 800 MHz (C), tx 850 MHz (B), in their own packet
-        assert_eq!(d.bands, RX_C | TX_B);
+        assert_eq!(d.bands, b(RxBand::C, TxBand::B));
         let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
         d.apply(&example).unwrap(); // 2.45 GHz both: rx B, tx B
-        assert_eq!(d.bands, RX_B | TX_B);
+        assert_eq!(d.bands, b(RxBand::B, TxBand::B));
         let mut high = example.clone();
         high.rx.as_mut().unwrap().lo_hz = 5.8e9;
         high.tx.as_mut().unwrap().lo_hz = 2.5e9;
         d.apply(&high).unwrap();
-        assert_eq!(d.bands, RX_A | TX_A);
+        assert_eq!(d.bands, b(RxBand::A, TxBand::A));
         // an rx change leaves the tx switch alone
         let mut low_rx = high.clone();
         low_rx.rx.as_mut().unwrap().lo_hz = 433e6;
         d.apply(&low_rx).unwrap();
-        assert_eq!(d.bands, RX_C | TX_A);
+        assert_eq!(d.bands, b(RxBand::C, TxBand::A));
         drop(d);
-        assert_eq!(f.bands, RX_C | TX_A, "what the FPGA was told");
+        assert_eq!(f.bands, Bands { rx: RxBand::C, tx: TxBand::A }.encode(), "what the FPGA was told");
         let writes = f.ops().iter().filter(|o| matches!(o, Op::Write { addr: regs::BANDS, .. })).count();
         assert_eq!(writes, 1 + 2 + 2 + 1, "bring-up, then one per LO change");
     }
@@ -1282,22 +1265,22 @@ mod tests {
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
         d.apply(&example).unwrap();
-        assert_eq!(d.radio, RUN, "2 + 2 channels: 2R2T, written with the reset");
+        assert_eq!(d.radio, Some(RadioReg::RUN), "2 + 2 channels: 2R2T, written with the reset");
         // one channel a direction at 61.44 MS/s: every DATA_CLK is a sample
         let mut one = example.clone();
         one.rate_hz = 61.44e6;
         for r in one.rx.iter_mut() { r.ch1 = None; }
         for t in one.tx.iter_mut() { t.ch1 = None; }
         d.apply(&one).unwrap();
-        assert_eq!(d.radio, RESETB, "1 + 1 channels: 1R1T");
+        assert_eq!(d.radio, Some(RadioReg { resetb: true, port: PortMode::OneROneT }), "1 + 1 channels: 1R1T");
         // and back: 2R2T again, ids and version untouched
         d.apply(&example).unwrap();
-        assert_eq!(d.radio, RUN);
+        assert_eq!(d.radio, Some(RadioReg::RUN));
         drop(d);
-        assert_eq!(f.radio, RUN, "what the FPGA was told");
+        assert_eq!(f.radio, RadioReg::RUN.encode(), "what the FPGA was told");
         let writes: Vec<_> = f.ops().iter().filter_map(|o| match o {
             Op::Write { addr: regs::RADIO, data } => Some(*data), _ => None }).collect();
-        assert_eq!(writes, [0, RUN, RESETB, RUN], "the reset (hold, release), 1R1T, 2R2T: unchanged settings are not rewritten");
+        assert_eq!(writes, [0, 3, 1, 3], "the reset (hold, release), 1R1T, 2R2T: unchanged settings are not rewritten");
     }
 
     #[test]

@@ -21,12 +21,12 @@
 //! the example config's 60 dB is 29.75 dB of attenuation, about -25 dBm.
 
 use anyhow::{bail, Context, Result};
-use b210::board::Board;
+use b210::board::{self, Board};
 use b210::config::Config;
 use b210::dsp::TestTone;
 use b210::proto::{Channels, Format};
 use b210::quality;
-use b210::regs::{self, rx_source};
+use b210::regs::RxSource;
 use b210::stream::{self, Check, Shape};
 use b210::usb::DEPTH_MS_DEFAULT;
 use std::time::{Duration, Instant};
@@ -137,12 +137,12 @@ fn main() -> Result<()> {
         // whole kS/s): what the metadata records; the count checks the clock
         let rate = radio.configured_rate()?;
         let (mut rx, mut tx) = radio.split();
-        regs::settled_rate(&mut rx, rate)?;
+        board::settled_rate(&mut rx, rate)?;
         s.check_bus_full_duplex(rate)?;
-        let at = regs::now(&mut rx)? + (LEAD * rate) as u64;
+        let at = board::now(&mut rx)? + (LEAD * rate) as u64;
         let n = (BURST_S * rate) as u64;
         // before the burst: its counters (tx bursts, ends) are part of the run
-        let before = regs::counters(&mut rx)?;
+        let before = board::counters(&mut rx)?;
         let tone = TestTone::new(TONE_HZ, rate, TONE_DBFS);
         let mut check = Check::default();
         check.check_values = false;
@@ -155,7 +155,7 @@ fn main() -> Result<()> {
             // the burst is scheduled LEAD ahead: wait until it is flowing, so
             // the whole capture holds the tone
             std::thread::sleep(Duration::from_secs_f64(LEAD + 0.15));
-            let r = rx.stream(s, rx_source::RADIO).and_then(|run| run.run(&mut check, &|_t| [0i16; 4], |packet, _| {
+            let r = rx.stream(s, RxSource::Radio).and_then(|run| run.run(&mut check, &|_t| [0i16; 4], |packet, _| {
                 if let Some((_, v)) = packet { iq.extend_from_slice(v.as_slice()); }
                 Ok(begin.elapsed().as_secs_f64() >= CAPTURE_S)
             }));
@@ -166,7 +166,7 @@ fn main() -> Result<()> {
         // the burst was handed over with its last samples still buffered: its
         // ack comes when they have played (and the next restart would cut
         // them off unacknowledged)
-        regs::wait_until(&mut rx, at + n, rate)?;
+        board::wait_until(&mut rx, at + n, rate)?;
         if let Some(prefix) = &out {
             let path = b210::capture::channel_path(std::path::Path::new(prefix), 0);
             let bytes: Vec<u8> = iq.iter().flat_map(|v| b210::capture::to_file(*v).to_le_bytes()).collect();
@@ -177,11 +177,11 @@ fn main() -> Result<()> {
             b210::capture::write_meta(&path, &b210::capture::Meta { rate_hz: Some(rate), lo_hz: None, start_unix_s: None,
                 hw: None, b210: Some(b210) })?;
         }
-        let after = regs::counters(&mut rx)?;
-        let moved: Vec<String> = b210::regs::COUNTER_NAMES.iter().zip(before.iter().zip(after.iter()))
-            .filter(|(_, (a, b))| a != b).map(|(n, (a, b))| format!("{n} +{}", b.wrapping_sub(*a))).collect();
+        let after = board::counters(&mut rx)?;
+        let rise = after.since(before);
+        let moved: Vec<String> = rise.named().filter(|&(_, d)| d != 0).map(|(n, d)| format!("{n} +{d}")).collect();
         if !moved.is_empty() { println!("  counters moved: {}", moved.join(", ")); }
-        acks += after[4].wrapping_sub(before[4]);
+        acks += rise.burst_ack;
         let r = quality::analyze(&iq, rate, 16_384).context("empty capture")?;
         let l = &r.level;
         let tone = b210::dsp::dbfs(amplitude(&iq, rate, TONE_HZ).powi(2));

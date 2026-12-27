@@ -238,7 +238,7 @@ impl fmt::Display for Reached {
 }
 
 /// A sample rate as the FPGA's rate register counts it: whole kS/s, +-1
-/// (regs::sample_rate). A measurement, never a configured rate.
+/// (board::sample_rate). A measurement, never a configured rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MeasuredKsps(pub u32);
 

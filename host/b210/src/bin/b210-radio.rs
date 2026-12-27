@@ -13,7 +13,7 @@ use b210::usb::DEPTH_MS_DEFAULT;
 use b210::stream::{self, Check, Shape};
 use b210::prbs::Checker;
 use b210::proto::Format;
-use b210::regs::{self, rx_source};
+use b210::regs::{self, RxSource};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -173,7 +173,7 @@ fn main() -> Result<()> {
                     check.check_values = false;
                     check.prbs = Some(Checker::default());
                     let begin = Instant::now();
-                    radio.rx().stream(s, rx_source::RADIO)
+                    radio.rx().stream(s, RxSource::Radio)
                         .and_then(|run| run.stop_on(interrupted)
                             .run(&mut check, &expect, |_, _| Ok(begin.elapsed().as_secs_f64() >= seconds)))
                         .with_context(|| format!("clock {clock}, data {data}"))?;

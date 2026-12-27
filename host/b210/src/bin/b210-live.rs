@@ -36,11 +36,11 @@
 use anyhow::{Context, Result, bail};
 use b210::ad9361::{MAX_LO, MAX_RX_BANDWIDTH, MAX_RX_GAIN, MIN_LO, MIN_RX_BANDWIDTH};
 use b210::config::{Config, RxChannel};
-use b210::board::Board;
+use b210::board::{self, Board};
 use b210::dsp;
 use b210::proto::Format;
 use b210::quality;
-use b210::regs::{self, rx_source};
+use b210::regs::{self, RxSource};
 use b210::stream::{self, Check, Shape};
 use b210::usb;
 use clap::Parser;
@@ -407,7 +407,7 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
     // Ctrl-C without a terminal (on one it is the key `q`'s byte): the same
     // end as the time running out
     let interrupted = stream::sigint();
-    let (mut moved, mut seconds, mut bad_headers, mut bad_transfers) = ([0u32; regs::COUNTER_NAMES.len()], 0.0, 0, 0);
+    let (mut moved, mut seconds, mut bad_headers, mut bad_transfers) = (regs::Counters::default(), 0.0, 0, 0);
     let mut budget = Budget::new(cli.seconds);
     let stop = || shared.quit.load(Relaxed) || interrupted.load(Relaxed);
     while !stop() && !budget.up(0, 1.0) {
@@ -415,7 +415,7 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
         let cfg = view.lock().expect("the view").cfg.clone();
         radio.apply(&cfg)?;
         let mut rx = radio.rx();
-        regs::settled_rate(&mut rx, cfg.rate_hz)?;
+        board::settled_rate(&mut rx, cfg.rate_hz)?;
         // a valid config's rx channels (checked above: there is an [rx])
         let shape = Shape::new(Format::Sc12, cfg.chains().rx).expect("checked above: there is an [rx]");
         let channels = shape.count();
@@ -423,7 +423,7 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
         // the counters around each stream (read as it starts), never across
         // an apply: while the AD9361 relocks, its clock moves rx_cdc_lost
         // with no stream running (measured)
-        let run = rx.stream(shape, rx_source::RADIO)?.stop_on(interrupted);
+        let run = rx.stream(shape, RxSource::Radio)?.stop_on(interrupted);
         let before = run.before();
 
         let mut check = Check::default();
@@ -471,11 +471,13 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
         budget.add(check.sample_times, cfg.rate_hz);
         bad_headers += check.bad_headers;
         bad_transfers += check.bad_transfers;
-        let after = regs::counters(&mut rx)?;
-        for (k, m) in moved.iter_mut().enumerate() { *m += after[k].wrapping_sub(before[k]); }
+        let after = board::counters(&mut rx)?;
+        let rise = after.since(before).words();
+        let total = moved.words();
+        moved = regs::Counters::from_words(std::array::from_fn(|k| total[k].wrapping_add(rise[k])));
     }
     let mut counters = String::new();
-    for (name, d) in regs::COUNTER_NAMES.iter().zip(moved) {
+    for (name, d) in moved.named() {
         if d != 0 { let _ = write!(counters, ", {name} +{d}"); }
     }
     if bad_headers > 0 { let _ = write!(counters, ", {bad_headers} bad headers"); }

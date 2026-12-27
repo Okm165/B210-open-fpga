@@ -26,10 +26,10 @@
 //! overflow flags; `clean()` is the gate.
 
 use anyhow::{bail, Context, Result};
-use b210::board::Board;
+use b210::board::{self, Board};
 use b210::config::Config;
 use b210::proto::Format;
-use b210::regs::{self, rx_source};
+use b210::regs::RxSource;
 use b210::stream::{self, Check, Shape};
 use b210::usb::DEPTH_MS_DEFAULT;
 use std::time::Instant;
@@ -63,7 +63,7 @@ fn main() -> Result<()> {
 
     // the same checks every command makes
     let mut rx = radio.rx();
-    let rate = regs::settled_rate(&mut rx, cfg.rate_hz)?;
+    let rate = board::settled_rate(&mut rx, cfg.rate_hz)?;
     s.check_bus(rate)?;
     println!("{:.3} MS/s, {} channel(s), {seconds} s", rate / 1e6, s.count());
 
@@ -75,7 +75,7 @@ fn main() -> Result<()> {
     check.check_values = false; // the radio has no closed form to compare against
     let begin = Instant::now();
     let expect = |_t: u64| [0i16; 4];
-    let streamed = rx.stream(s, rx_source::RADIO)?.stop_on(stream::sigint()).run(
+    let streamed = rx.stream(s, RxSource::Radio)?.stop_on(stream::sigint()).run(
         &mut check, &expect,
         |packet, _| {
             if let Some((_, v)) = packet {

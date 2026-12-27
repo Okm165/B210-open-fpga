@@ -33,7 +33,7 @@
 //!    stream starts from an idle framer and an empty endpoint.
 
 use crate::proto::{self, Channels, Flags, Format, Header, Kind, Length, BUS_BYTES_PER_SEC};
-use crate::regs::{self, rx, Counters};
+use crate::regs::{self, rx, Counters, PortMode, RadioReg, RxSource};
 use crate::usb::{self, Ctrl, Pipe, Transport};
 use nusb::transfer::TransferError;
 use std::ops::Range;
@@ -153,10 +153,9 @@ impl Shape {
 
     /// The stream's channel count is the data port's: 2R2T carries two, 1R1T
     /// one. The port is a property of the applied configuration (radio
-    /// register 0x030 bit 1), the channels of the stream.
-    pub fn port_matches(self, radio: u32) -> bool {
-        let two = radio & crate::device::TWO_R2T != 0;
-        self.count() == if two { 2 } else { 1 }
+    /// register 0x030 bit 1, `regs::RadioReg`), the channels of the stream.
+    pub fn port_matches(self, port: PortMode) -> bool {
+        self.count() == port.channels().count()
     }
 
     /// The bus cannot carry this stream alone (32 bits x 100 MHz,
@@ -573,19 +572,19 @@ pub struct RxStream<'a, T: Transport> {
 }
 
 impl<'a, T: Transport> RxStream<'a, T> {
-    /// Start a stream of `shape` from `source` (an `regs::rx_source`
-    /// value), continuous, full packets, `depth` transfers in flight.
-    pub(crate) fn start(ctrl: &'a mut Ctrl<T>, rx: &'a mut T::In, depth: usize, shape: Shape, source: u32) -> Result<Self> {
+    /// Start a stream of `shape` from `source`, continuous, full packets,
+    /// `depth` transfers in flight.
+    pub(crate) fn start(ctrl: &'a mut Ctrl<T>, rx: &'a mut T::In, depth: usize, shape: Shape, source: RxSource) -> Result<Self> {
         // the AD9361's data port is set by the applied configuration (radio
         // register 0x030 bit 1: 2R2T); a stream of a different width would
         // interleave the sample_times wrongly, so refuse it here
         let r = ctrl.read_all(&[regs::RADIO, regs::RX_CTRL])?;
-        let two_r2t = r[0] & crate::device::TWO_R2T != 0;
-        let port = if two_r2t { "2R2T" } else { "1R1T" };
-        if !shape.port_matches(r[0]) {
+        let mode = RadioReg::decode(r[0]).port;
+        let port = mode.name();
+        if !shape.port_matches(mode) {
             return Err(Error::Port { channels: shape.count(), port });
         }
-        let mut s = RxStream { ctrl, rx, shape, before: [0; 7], since: 0, stop_flag: None, stopped: true, ended: true, started: false };
+        let mut s = RxStream { ctrl, rx, shape, before: Counters::default(), since: 0, stop_flag: None, stopped: true, ended: true, started: false };
         if r[1] & rx::START != 0 {
             // a stream left running, or this START would be ignored
             stop_left_running(s.ctrl, s.rx)?;
@@ -597,11 +596,11 @@ impl<'a, T: Transport> RxStream<'a, T> {
         // from here the START may have run: dropping ends the stream
         (s.stopped, s.ended) = (false, false);
         let mut ops = vec![
-            proto::Op::Write { addr: regs::RX_SOURCE, data: source },
+            proto::Op::Write { addr: regs::RX_SOURCE, data: source.encode() },
             proto::Op::Write { addr: regs::RX_SPP, data: shape.spp() as u32 },
             proto::Op::Write { addr: regs::RX_COUNT, data: 0 },
         ];
-        ops.extend(regs::COUNTER_ADDRS.map(|addr| proto::Op::Read { addr }));
+        ops.extend(Counters::REGS.map(|addr| proto::Op::Read { addr }));
         // time_lo latches time_hi
         ops.extend([proto::Op::Read { addr: regs::TIME_LO }, proto::Op::Read { addr: regs::TIME_HI }]);
         let config = rx::config(shape.format, shape.channels);
@@ -614,14 +613,14 @@ impl<'a, T: Transport> RxStream<'a, T> {
         if let Some(r) = replies.iter().find(|r| !r.status.is_ok()) {
             return Err(usb::Error::Status { opcode: r.opcode, addr: r.addr, status: r.status }.into());
         }
-        s.before = std::array::from_fn(|i| replies[3 + i].data);
-        s.since = replies[10].data as u64 | (replies[11].data as u64) << 32;
+        s.before = Counters::from_words(std::array::from_fn(|i| replies[3 + i].data));
+        s.since = regs::time(replies[10].data, replies[11].data);
         let rx_ctrl = replies[13].data;
         // refused: no stream, nothing to stop or read (bit 2 with bit 0 set
         // would be an earlier start's, left over: a stream runs)
         if rx_ctrl & rx::REFUSED != 0 && rx_ctrl & rx::RUNNING == 0 {
             (s.stopped, s.ended) = (true, true);
-            let cause = rx::refusal(config, two_r2t);
+            let cause = rx::refusal(config, mode == PortMode::TwoRTwoT);
             return Err(Error::Refused { rx_ctrl, cause, format: shape.format, channels: shape.channels.bits(), port });
         }
         Ok(s)
@@ -940,11 +939,11 @@ mod tests {
 
     #[test]
     fn a_stream_must_match_the_data_port() {
-        use crate::device::TWO_R2T;
-        assert!(shape(Format::Sc12, Channels::CH0).port_matches(0));
-        assert!(!shape(Format::Sc12, Channels::BOTH).port_matches(0));
-        assert!(S.port_matches(TWO_R2T));
-        assert!(!shape(Format::Sc12, Channels::CH0).port_matches(TWO_R2T));
+        use crate::regs::PortMode::{OneROneT, TwoRTwoT};
+        assert!(shape(Format::Sc12, Channels::CH0).port_matches(OneROneT));
+        assert!(!shape(Format::Sc12, Channels::BOTH).port_matches(OneROneT));
+        assert!(S.port_matches(TwoRTwoT));
+        assert!(!shape(Format::Sc12, Channels::CH0).port_matches(TwoRTwoT));
     }
 
     fn rx_header(time: u64, sequence: u16, flags: Flags) -> Header {

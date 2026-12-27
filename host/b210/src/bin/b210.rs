@@ -19,13 +19,13 @@
 
 use anyhow::{bail, Context, Result};
 use b210::ad9361::Test;
-use b210::board::{Board, Rx};
+use b210::board::{self, Board, Rx};
 use b210::dsp::TestTone;
 use b210::proto::{self, Channels, Format};
-use b210::regs::{self, rx_source, Counters, COUNTER_NAMES};
+use b210::regs::{self, rx_source, Counters, RxSource};
 use b210::stream::{self, Check, Shape};
 use b210::usb::{self, Nusb, OnBus, DEPTH_MS_DEFAULT};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -82,18 +82,16 @@ enum Cmd {
     },
 }
 
-/// The three rx sources of a capture: the register's own three names, so the
-/// flag cannot drift from `regs::rx_source`. `loopback` is the FPGA's tx path
-/// returned on rx - it is not the AD9361's `test tone` (its BIST tone, at the
-/// chip's data port) and not its `loopback` (the chip's own test mode).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum Source { Radio, Loopback, Pattern }
-
-impl Source {
-    /// The name the SigMF metadata records (b210:source; `b210-plot` prints it).
-    fn name(self) -> &'static str {
-        match self { Source::Radio => "radio", Source::Loopback => "loopback", Source::Pattern => "pattern" }
-    }
+/// `--source`: the three rx sources of a capture by the register's own
+/// names (`regs::RxSource`'s text, which the SigMF metadata's b210:source
+/// records), so the flag cannot drift from the register. `loopback` is the
+/// FPGA's tx path returned on rx - it is not the AD9361's `test tone` (its
+/// BIST tone, at the chip's data port) and not its `loopback` (the chip's
+/// own test mode).
+fn source_arg() -> impl clap::builder::TypedValueParser<Value = RxSource> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(["radio", "loopback", "pattern"])
+        .map(|s| s.parse::<RxSource>().expect("a listed source"))
 }
 
 #[cfg(test)]
@@ -104,11 +102,14 @@ mod tests {
     /// will type back into --source: one name, and the parser accepts it.
     #[test]
     fn the_source_names_are_the_flag_values() {
-        for s in [Source::Radio, Source::Loopback, Source::Pattern] {
-            assert_eq!(Source::from_str(s.name(), true).unwrap(), s, "{}", s.name());
+        use clap::builder::TypedValueParser;
+        let cmd = clap::Command::new("t");
+        for s in RxSource::ALL {
+            let parsed = source_arg().parse_ref(&cmd, None, std::ffi::OsStr::new(&s.to_string())).unwrap();
+            assert_eq!(parsed, s, "{s}");
         }
         // negative control: the old name is not silently accepted
-        assert!(Source::from_str("tone", true).is_err());
+        assert!(source_arg().parse_ref(&cmd, None, std::ffi::OsStr::new("tone")).is_err());
     }
 
     /// A capture keeps exactly n sample times however its packets fall:
@@ -274,8 +275,8 @@ struct CaptureArgs {
     /// checked), loopback (the FPGA's tx path fed a host tone and returned on
     /// rx, every value checked) or pattern (the FPGA's f(t), every value
     /// checked)
-    #[arg(long, value_enum, default_value_t = Source::Radio)]
-    source: Source,
+    #[arg(long, default_value_t = RxSource::Radio, value_parser = source_arg())]
+    source: RxSource,
     /// radio only: check every word's bit 0 (data line 0) against the
     /// AD9361's BIST pseudo-random sequence (`b210-radio test CONFIG prbs`
     /// first) instead of keeping the sample times unchecked; lines 1..11
@@ -518,10 +519,9 @@ fn load(image: &std::path::Path, firmware: Option<&std::path::Path>) -> Result<(
 /// Every counter rose by exactly what `want` says (BURST_ACK and the rest).
 fn check_counters(before: &Counters, after: &Counters, want: Counters) -> bool {
     let mut ok = true;
-    for i in 0..before.len() {
-        let d = after[i].wrapping_sub(before[i]);
-        if d != want[i] {
-            println!("  FPGA {}: +{d}, expected +{}", COUNTER_NAMES[i], want[i]);
+    for ((name, d), (_, w)) in after.since(*before).named().zip(want.named()) {
+        if d != w {
+            println!("  FPGA {name}: +{d}, expected +{w}");
             ok = false;
         }
     }
@@ -531,9 +531,7 @@ fn check_counters(before: &Counters, after: &Counters, want: Counters) -> bool {
 /// Every counter's increase, pass or fail. No ring-fill register exists in
 /// docs/PROTOCOL.md section 6, so there is none to report.
 fn report_counters(before: &Counters, after: &Counters) {
-    let rises: Vec<String> = (0..before.len())
-        .map(|i| format!("{} +{}", COUNTER_NAMES[i], after[i].wrapping_sub(before[i])))
-        .collect();
+    let rises: Vec<String> = after.since(*before).named().map(|(name, d)| format!("{name} +{d}")).collect();
     println!("counters: {}", rises.join(" "));
 }
 
@@ -595,19 +593,19 @@ fn report_rx(c: &Check, seconds: f64, rate: f64) {
 fn rx_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let mut rx = board.rx();
     let s = shape(a, rx.port_channels()?)?;
-    let rate = regs::sample_rate(&mut rx)?;
+    let rate = board::sample_rate(&mut rx)?;
     s.check_bus(rate)?;
     println!("rx-test {} x{}: {:.3} MS/s, {:.1} MB/s", a.format, s.count(), rate / 1e6, mbytes(s, rate));
     let pattern = |t: u64| std::array::from_fn(|k| rx_source::pattern(t, k));
     let begin = Instant::now();
     let mut check = Check::default();
-    let run = rx.stream(s, rx_source::PATTERN)?.stop_on(stream::sigint());
+    let run = rx.stream(s, RxSource::Pattern)?.stop_on(stream::sigint());
     let before = run.before();
     let seconds = run.run(&mut check, &pattern, |_, _| Ok(begin.elapsed().as_secs_f64() >= a.seconds))?;
     report_interrupted();
     report_rx(&check, seconds, rate);
-    let after = regs::counters(&mut rx)?;
-    let counters_ok = check_counters(&before, &after, [0; 7]);
+    let after = board::counters(&mut rx)?;
+    let counters_ok = check_counters(&before, &after, Counters::default());
     report_counters(&before, &after);
     report_events(&mut rx);
     println!("{}", verdict("rx-test", counters_ok & check.clean(), stream::sigint().load(Relaxed), seconds, a.seconds,
@@ -623,15 +621,15 @@ fn burst_value(i: u64, k: usize) -> i16 {
 }
 
 /// One BURST_ACK, nothing else.
-const BURST_COUNTERS: Counters = [0, 0, 0, 0, 1, 0, 0];
+const BURST_COUNTERS: Counters = Counters { burst_ack: 1, overflow: 0, underflow: 0, late: 0, seq_error: 0, bad_packet: 0, rx_cdc_lost: 0 };
 
 fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     let (mut rx, mut tx) = board.split();
     let s = shape(a, rx.port_channels()?)?;
-    let rate = regs::sample_rate(&mut rx)?;
+    let rate = board::sample_rate(&mut rx)?;
     s.check_bus_full_duplex(rate)?;
     println!("loop-test {} x{}: {:.3} MS/s, {:.1} MB/s each way", a.format, s.count(), rate / 1e6, mbytes(s, rate));
-    let at = regs::now(&mut rx)? + (LEAD * rate) as u64;
+    let at = board::now(&mut rx)? + (LEAD * rate) as u64;
     let n = (a.seconds * rate) as u64;
     let end = at + n;
     let tail = (TAIL * rate) as u64;
@@ -640,7 +638,7 @@ fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     };
     let mut check = Check::default();
     // rx runs before the burst is queued, so it covers the burst's start
-    let run = rx.stream(s, rx_source::LOOPBACK)?.stop_on(stream::sigint());
+    let run = rx.stream(s, RxSource::Loopback)?.stop_on(stream::sigint());
     let before = run.before();
     let (rx_result, tx_result) = std::thread::scope(|scope| {
         let sender = scope.spawn(move || {
@@ -660,7 +658,7 @@ fn loop_test(board: &mut Board, a: &StreamArgs) -> Result<()> {
     if !covered {
         println!("  rx did not cover the whole burst");
     }
-    let after = regs::counters(&mut rx)?;
+    let after = board::counters(&mut rx)?;
     let counters_ok = check_counters(&before, &after, BURST_COUNTERS);
     report_counters(&before, &after);
     report_events(&mut rx);
@@ -684,24 +682,25 @@ fn monitor(board: &mut Board, interval_ms: u64) -> Result<()> {
     // few microseconds of the bus, so even 50 ms costs nothing
     let interval = Duration::from_millis(interval_ms.max(50));
     let ring = |used: u32, words: u32| 100.0 * used as f64 / words as f64;
-    let mut last = regs::health(ctrl)?;
+    let mut last = board::health(ctrl)?;
     ctrl.write(regs::RX_HWM, 0)?;
     ctrl.write(regs::TX_HWM, 0)?;
     println!("lock clk  rate MS/s  rx ring % (max)  tx ring % (max)  OVERFLOW UNDERFLOW LATE SEQ_ERR BURST_ACK BAD_PKT cdc_lost cmd_drop");
     loop {
         std::thread::sleep(interval);
-        let h = regs::health(ctrl)?;
+        let h = board::health(ctrl)?;
         ctrl.write(regs::RX_HWM, 0)?;
         ctrl.write(regs::TX_HWM, 0)?;
-        let d: [u32; 8] = std::array::from_fn(|i| h.counts[i].wrapping_sub(last.counts[i]));
+        let rise = h.counters.since(last.counters).words();
+        let d: [u32; 8] = std::array::from_fn(|i| if i < 7 { rise[i] } else { h.cmd_dropped.wrapping_sub(last.cmd_dropped) });
         println!("{:>4} {:>3}  {:>9.3}  {:>6.1} ({:>5.1})   {:>6.1} ({:>5.1})   {:>8} {:>9} {:>4} {:>7} {:>9} {:>7} {:>8} {:>8}{}",
-                 if h.status & 1 != 0 { "ok" } else { "NO" }, if h.status & 2 != 0 { "ok" } else { "NO" },
-                 h.sample_ksps as f64 / 1e3,
+                 if h.status.locked() { "ok" } else { "NO" }, if h.status.sample_running() { "ok" } else { "NO" },
+                 h.sample_ksps.0 as f64 / 1e3,
                  ring(h.rx_used, regs::RX_RING_WORDS), ring(h.rx_hwm, regs::RX_RING_WORDS),
                  ring(h.tx_used, regs::TX_RING_WORDS), ring(h.tx_hwm, regs::TX_RING_WORDS),
                  d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
                  if h.rx_running { "  rx streaming" } else { "" });
-        if h.time <= last.time && h.status & 2 != 0 {
+        if h.time <= last.time && h.status.sample_running() {
             println!("  the sample tick did not advance ({} -> {}) with the clock reported running", last.time, h.time);
         }
         for e in ctrl.drain_events() {
@@ -757,11 +756,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     let s = shape(a, board.rx().port_channels()?)?;
     let nv = 2 * s.count();
     let paths: Vec<_> = (0..s.count()).map(|ch| capture::channel_path(&c.out, ch)).collect();
-    let src = match c.source {
-        Source::Pattern => rx_source::PATTERN,
-        Source::Loopback => rx_source::LOOPBACK,
-        Source::Radio => rx_source::RADIO,
-    };
+    let src = c.source;
     // The rate the AD9361 runs at, read back from its registers: what the
     // metadata records and the analysis uses. The FPGA's count (whole kS/s,
     // up to 1 kS/s off) must agree with it: the clock runs at that rate.
@@ -769,32 +764,32 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     // What a radio stream carries: the ADC, or the test mode the chip drives
     // its data port with (b210-radio test): no antenna signal, so no level
     // advice and no clipping refusal applies to it (quality::Origin::of)
-    let chip_test = if c.source == Source::Radio { board.chip_test()? } else { Test::None };
+    let chip_test = if c.source == RxSource::Radio { board.chip_test()? } else { Test::None };
     // what the recording states of the radio: the LO, gains and bandwidth
     // the chip holds, read back (not the configuration asked for)
-    let rx_back = if c.source == Source::Radio { Some(board.rx_readback()?) } else { None };
+    let rx_back = if c.source == RxSource::Radio { Some(board.rx_readback()?) } else { None };
     let hw = format!("Ettus Research USRP B210 (AD9361), open FPGA image{}",
                      board.image().map_or(String::new(), |i| format!(" {i}")));
     if c.prbs && chip_test != Test::Prbs {
         bail!("--prbs checks the AD9361's BIST PRBS, but its test mode is {}: `b210-radio test CONFIG prbs` first",
               chip_test.name().unwrap_or("none"));
     }
-    let origin = quality::Origin::of(c.source.name(), chip_test.name());
+    let origin = quality::Origin::of(&c.source.to_string(), chip_test.name());
     let (mut rx, mut tx) = board.split();
-    let measured = regs::settled_rate(&mut rx, rate)?;
+    let measured = board::settled_rate(&mut rx, rate)?;
     s.check_bus(rate)?;
     println!("sample rate {rate:.3} Hz (the AD9361's registers); the FPGA counts {:.0} kS/s", measured / 1e3);
-    if c.source == Source::Loopback && !(c.tone_hz.abs() < rate / 2.0 && c.tone_dbfs <= 0.0) {
+    if c.source == RxSource::Loopback && !(c.tone_hz.abs() < rate / 2.0 && c.tone_dbfs <= 0.0) {
         bail!("--tone-hz within +-rate/2 ({:.0} Hz), --tone-dbfs <= 0", rate / 2.0);
     }
-    println!("capture {} x{} from {}{}: {:.3} MS/s -> {}", a.format, s.count(), c.source.name(),
+    println!("capture {} x{} from {}{}: {:.3} MS/s -> {}", a.format, s.count(), c.source,
              chip_test.name().map_or(String::new(), |t| format!(" (the AD9361's test mode {t}, not the ADC)")), rate / 1e6,
              paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     // sample times, not wall time: the stream's start must not shorten the
     // record
     let n = (a.seconds * rate).round() as u64;
     let tone = TestTone::new(c.tone_hz, rate, c.tone_dbfs);
-    if c.source == Source::Loopback {
+    if c.source == RxSource::Loopback {
         println!("tone {:+.6} MHz (snapped to {} / {} of the rate) at {:.1} dBFS; channel 1 at the negative frequency",
                  tone.freq(rate) / 1e6, tone.m, TestTone::L, c.tone_dbfs);
     }
@@ -813,23 +808,23 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     // The sample times kept: the burst's for a tone (known before the
     // stream starts), else the first n from the first packet (known when it
     // arrives: `first_n`).
-    let burst = if src != rx_source::LOOPBACK { None } else {
-        let at = regs::now(&mut rx)? + (LEAD * rate) as u64;
+    let burst = if src != RxSource::Loopback { None } else {
+        let at = board::now(&mut rx)? + (LEAD * rate) as u64;
         Some((at, at + n))
     };
     let (from, to) = burst.unwrap_or((0, u64::MAX));
     let tail = (TAIL * rate) as u64;
     let expect = move |t: u64| -> [i16; 4] {
-        if src == rx_source::PATTERN { std::array::from_fn(|k| rx_source::pattern(t, k)) }
+        if src == RxSource::Pattern { std::array::from_fn(|k| rx_source::pattern(t, k)) }
         else if t >= from && t < to { std::array::from_fn(|k| tone.value(t - from, k)) }
         else { [0; 4] }
     };
     let mut check = Check::default();
-    check.check_values = src != rx_source::RADIO;
+    check.check_values = src != RxSource::Radio;
     // a tx gap delays the rest of the burst: checked shifted, not all bad
-    check.follow_tx_gaps = src == rx_source::LOOPBACK;
+    check.follow_tx_gaps = src == RxSource::Loopback;
     if c.prbs {
-        if src != rx_source::RADIO {
+        if src != RxSource::Radio {
             bail!("--prbs is for --source radio (the AD9361's BIST)");
         }
         check.prbs = Some(b210::prbs::Checker::default());
@@ -869,7 +864,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
             for f in &mut files { f.flush()?; }
             Ok(kept)
         });
-        let sender = (src == rx_source::LOOPBACK).then(|| scope.spawn(move || {
+        let sender = (src == RxSource::Loopback).then(|| scope.spawn(move || {
             // Ctrl-C ends the burst too: the packets stop, the burst is closed
             let packets = stream::burst(s, from, n, |i, v| tone.value(i, v)).take_while(|_| !stream::sigint().load(Relaxed));
             tx.send(packets, Duration::from_secs_f64(LEAD))
@@ -897,12 +892,11 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
         Ok(kept)
     })?;
     report_interrupted();
-    let after = regs::counters(&mut rx)?;
-    let want = if src == rx_source::LOOPBACK { BURST_COUNTERS } else { [0; 7] };
+    let after = board::counters(&mut rx)?;
+    let want = if src == RxSource::Loopback { BURST_COUNTERS } else { Counters::default() };
     let counters_ok = check_counters(&before, &after, want);
     if check.tx_gap_times > 0 {
-        const UNDERFLOW: usize = 1;
-        let underflows = after[UNDERFLOW].wrapping_sub(before[UNDERFLOW]);
+        let underflows = after.since(before).underflow;
         if underflows > 0 {
             println!("  tx gaps: zeros at {} sample times where the burst was due ({underflows} UNDERFLOW: tx was not \
                       fed in time); the burst played on shifted by them, and was checked shifted", check.tx_gap_times);
@@ -938,7 +932,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     let start_unix_s = start.zip(arrived).and_then(|(at, (seen, wall))| capture::unix_time_of(at, seen, wall, rate));
     for (ch, path) in paths.iter().enumerate() {
         let b210 = capture::B210 {
-            channel: ch, source: c.source.name().to_string(), chip_test: chip_test.name().map(str::to_string),
+            channel: ch, source: c.source.to_string(), chip_test: chip_test.name().map(str::to_string),
             format: a.format.to_string(), adc_bits: capture::ADC_BITS, lost: check.lost,
             gain_db: rx_back.map(|r| r.gain_db[ch]), bandwidth_hz: rx_back.map(|r| r.bandwidth_hz),
         };

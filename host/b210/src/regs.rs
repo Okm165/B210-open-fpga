@@ -2,7 +2,9 @@
 
 //! Register addresses (docs/PROTOCOL.md section 6, fpga/rtl/regs.v).
 //!
-//! The map is complete, not just the part the commands drive: SCRATCH is
+//! The register map and the values of its registers: pure, a word to a
+//! value and back; reading them is `board`'s. The map is complete, not
+//! just the part the commands drive: SCRATCH is
 //! for `b210 read/write` sanity checks, and the timed-start registers
 //! (time_set_lo/hi, time_ctrl, rx_at_lo/hi) are implemented by the image
 //! but no command sets them - a stream starts when START is written. They
@@ -116,6 +118,8 @@ pub fn register(addr: u16) -> Option<(FpgaReg, &'static str, Access)> {
 }
 
 /// `id`: "B210".
+use crate::units::MeasuredKsps;
+
 pub const ID_VALUE: u32 = 0x4232_3130;
 
 /// The protocol version this host speaks, and the only one `Board::open`
@@ -219,12 +223,8 @@ pub mod bands {
     }
 }
 
-/// rx_source: what the rx stream carries.
+/// The pattern source (`RxSource::Pattern`).
 pub mod rx_source {
-    pub const RADIO: u32 = 0;
-    pub const PATTERN: u32 = 1;
-    pub const LOOPBACK: u32 = 2;
-
     /// The pattern value k (I0, Q0, I1, Q1) of sample time t, as a 12-bit
     /// two's-complement code: I0 = t, Q0 = !t, I1 = 7 t, Q1 = 13 t + 5,
     /// each modulo 2^12 (fpga/rtl/sample_domain.v).
@@ -239,138 +239,200 @@ pub mod rx_source {
     }
 }
 
-// -- typed reads ------------------------------------------------------------------
+// -- values of registers ------------------------------------------------------------
+//
+// Pure: a register's word to a value and back. Reading and waiting are
+// `board`'s (its `Registers`, `sample_rate`, `settled_rate`, `wait_until`).
 
-use crate::usb::{Ctrl, Error, Result, Transport};
-
-/// Register reads in one command packet each call: what the typed reads
-/// below need. `usb::Ctrl` has them, and `board::Rx`, the stream side of a
-/// board, which may read the FPGA's registers but writes only its own.
-pub trait Registers {
-    /// Registers in one command packet, so they describe the same moment.
-    fn read_all(&mut self, addrs: &[FpgaReg]) -> Result<Vec<u32>>;
-
-    fn read(&mut self, addr: FpgaReg) -> Result<u32> {
-        Ok(self.read_all(&[addr])?[0])
-    }
+/// The AD9361 data port's mode: one channel per direction on every DATA_CLK
+/// period (1R1T), or two alternating (2R2T). `RADIO` bit 1; the AD9361's own
+/// port needs no write (0x010 = 0xC8 serves both, UG-570 p. 104).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PortMode {
+    OneROneT,
+    TwoRTwoT,
 }
 
-impl<T: Transport> Registers for Ctrl<T> {
-    fn read_all(&mut self, addrs: &[FpgaReg]) -> Result<Vec<u32>> {
-        Ctrl::read_all(self, addrs)
+impl PortMode {
+    /// The mode whose port carries two channels of a direction (`two`) or one.
+    pub fn for_channels(two: bool) -> PortMode {
+        if two { PortMode::TwoRTwoT } else { PortMode::OneROneT }
     }
 
-    fn read(&mut self, addr: FpgaReg) -> Result<u32> {
-        Ctrl::read(self, addr)
-    }
-}
-
-/// The event counters by code 1 .. 6 (index code - 1), then rx_cdc_lost.
-pub type Counters = [u32; 7];
-/// The counters' addresses, in `Counters` order.
-pub const COUNTER_ADDRS: [FpgaReg; 7] = [EVENTS[0], EVENTS[1], EVENTS[2], EVENTS[3], EVENTS[4], EVENTS[5], RX_CDC_LOST];
-pub const COUNTER_NAMES: [&str; 7] = ["OVERFLOW", "UNDERFLOW", "LATE", "SEQ_ERROR", "BURST_ACK", "BAD_PACKET", "rx_cdc_lost"];
-
-/// The time now (reading time_lo latches time_hi: both in one command).
-pub fn now(ctrl: &mut impl Registers) -> Result<u64> {
-    let r = ctrl.read_all(&[TIME_LO, TIME_HI])?;
-    Ok(r[0] as u64 | (r[1] as u64) << 32)
-}
-
-/// Wait until the sample time has reached `tick`, the sample domain's
-/// clock running at `rate`: what was scheduled before it has played. A
-/// burst is handed over (`Tx::send` returns) while its last samples are
-/// still in the FPGA's and the FX3's buffers; it is acknowledged (BURST_ACK)
-/// only when they have played, and a reset of the sample path before that
-/// (an AD9361 restart) cuts it off with none. So a burst's counts are read
-/// after its end tick. Sleeps the time left, then reads again; an error if
-/// the time stops or goes back (the sample clock stopped, or a reset set it
-/// to 0), which no wait would end.
-pub fn wait_until(ctrl: &mut impl Registers, tick: u64, rate: f64) -> Result<()> {
-    const STALLS: usize = 3;
-    let mut last = now(ctrl)?;
-    let mut stalls = 0;
-    while last < tick {
-        let s = (tick - last) as f64 / rate;
-        std::thread::sleep(std::time::Duration::from_secs_f64(if s.is_finite() { s.clamp(0.0, 0.1) } else { 0.1 }));
-        let t = now(ctrl)?;
-        stalls = if t <= last { stalls + 1 } else { 0 };
-        if t < last || stalls >= STALLS {
-            return Err(Error::TimeStopped { at: t, want: tick });
+    /// The channels a stream of this mode carries: both in 2R2T, channel 0
+    /// in 1R1T.
+    pub fn channels(self) -> crate::proto::Channels {
+        match self {
+            PortMode::OneROneT => crate::proto::Channels::CH0,
+            PortMode::TwoRTwoT => crate::proto::Channels::BOTH,
         }
-        last = t;
     }
-    Ok(())
-}
 
-pub fn counters(ctrl: &mut impl Registers) -> Result<Counters> {
-    let r = ctrl.read_all(&COUNTER_ADDRS)?;
-    Ok(std::array::from_fn(|i| r[i]))
-}
-
-/// Windows `sample_rate` reads.
-const RATE_WINDOWS: usize = 7;
-
-/// The sample rate the sample domain sees, from the bus side's count of
-/// strobes per 1 ms window (0x005, kS/s): the median of `RATE_WINDOWS`
-/// windows read 1.1 ms apart. One window is off by one when its edges fall
-/// between strobes (measured: 61441 for 61.44 MS/s, a 16 ppm wrong rate in
-/// a capture's metadata) and far off while the AD9361 relocks
-/// (`settled_rate`); the median is exact for a rate of whole kS/s. A stopped
-/// sample clock is an error: the AD9361 must be running before any stream.
-pub fn sample_rate(ctrl: &mut impl Registers) -> Result<f64> {
-    let mut ksps = [0u32; RATE_WINDOWS];
-    for (i, k) in ksps.iter_mut().enumerate() {
-        if i > 0 {
-            std::thread::sleep(std::time::Duration::from_micros(1100));
+    /// As PROTOCOL.md and the errors name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            PortMode::OneROneT => "1R1T",
+            PortMode::TwoRTwoT => "2R2T",
         }
-        *k = ctrl.read(SAMPLE_RATE)?;
-    }
-    match median(ksps) {
-        0 => Err(Error::NoSampleClock),
-        k => Ok(k as f64 * 1e3),
     }
 }
 
-fn median<const N: usize>(mut v: [u32; N]) -> u32 {
-    v.sort_unstable();
-    v[N / 2]
+/// `RADIO` (0x030): bit 0 drives the AD9361's RESETB pin (false: held in
+/// reset, the value after the FPGA loads), bit 1 the data port's mode. The
+/// mode may change only while no stream runs (PROTOCOL.md 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RadioReg {
+    pub resetb: bool,
+    pub port: PortMode,
 }
 
-/// `sample_rate` once it agrees with the configured `want`, Hz: for a stream
-/// right after an apply. The register counts one 1 ms window, and one that the
-/// AD9361's relocking falls into reads wrong (measured: 114.689 and 49.152
-/// MS/s just after a 61.44 MS/s apply), or 0 while the sample path restarts.
-/// Agreement is within 2 counts (1 kS/s each) and 100 ppm for the two
-/// crystals; 100 readings, 2 ms apart, bound it. A clock that reads 0 for
-/// the whole bound is no clock (`Error::NoSampleClock`); any other rate, a
-/// wrong one (`Error::Rate`).
-pub fn settled_rate(ctrl: &mut impl Registers, want: f64) -> Result<f64> {
-    let mut got = 0.0;
-    for _ in 0..100 {
-        got = match sample_rate(ctrl) {
-            Ok(rate) => rate,
-            // not yet running: unsettled, like a wrong window
-            Err(Error::NoSampleClock) => 0.0,
-            Err(e) => return Err(e),
-        };
-        if (got - want).abs() <= 2e3 + 1e-4 * want {
-            return Ok(got);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+impl RadioReg {
+    /// The chip held in reset: 0.
+    pub const HELD: RadioReg = RadioReg { resetb: false, port: PortMode::OneROneT };
+    /// Out of reset with the port in 2R2T: what every release from reset writes.
+    pub const RUN: RadioReg = RadioReg { resetb: true, port: PortMode::TwoRTwoT };
+
+    pub fn encode(self) -> u32 {
+        self.resetb as u32 | ((self.port == PortMode::TwoRTwoT) as u32) << 1
     }
-    Err(if got == 0.0 { Error::NoSampleClock } else { Error::Rate { got, want } })
+
+    /// The register's word; bits above 1 are not the radio's (regs.v reads 0).
+    pub fn decode(word: u32) -> RadioReg {
+        RadioReg { resetb: word & 1 != 0, port: PortMode::for_channels(word & 2 != 0) }
+    }
+}
+
+/// `STATUS` (0x004), bit by bit (regs.v: {28'd0, sample_ready, delay_ready,
+/// sample_running, locked}).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Status(pub u32);
+
+impl Status {
+    /// Bit 0: the bus clock's PLL is locked.
+    pub fn locked(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// Bit 1: the sample clock (the AD9361's DATA_CLK) runs.
+    pub fn sample_running(self) -> bool {
+        self.0 & 2 != 0
+    }
+
+    /// Bit 2: the data-port input delays are calibrated.
+    pub fn delay_ready(self) -> bool {
+        self.0 & 4 != 0
+    }
+
+    /// Bit 3: the sample path is out of reset: streams can run.
+    pub fn sample_ready(self) -> bool {
+        self.0 & 8 != 0
+    }
+}
+
+/// `BANDS` (0x031): one band-select switch per direction. The band is the
+/// AD9361's port (`Ad9361::rx_band`, `tx_band`), decided once from the LO
+/// reached: the switches never choose a band of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Bands {
+    pub rx: crate::ad9361::RxBand,
+    pub tx: crate::ad9361::TxBand,
+}
+
+impl Bands {
+    pub fn encode(self) -> u32 {
+        bands::rx(self.rx) | bands::tx(self.tx)
+    }
+}
+
+/// `RX_SOURCE` (0x0F0): what the rx stream carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RxSource {
+    /// The AD9361's samples.
+    Radio = 0,
+    /// The FPGA's f(t) (`rx_source::pattern`).
+    Pattern = 1,
+    /// The FPGA's tx path, returned on rx.
+    Loopback = 2,
+}
+
+impl RxSource {
+    pub const ALL: [RxSource; 3] = [RxSource::Radio, RxSource::Pattern, RxSource::Loopback];
+
+    pub fn encode(self) -> u32 {
+        self as u32
+    }
+}
+
+impl std::fmt::Display for RxSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            RxSource::Radio => "radio",
+            RxSource::Pattern => "pattern",
+            RxSource::Loopback => "loopback",
+        })
+    }
+}
+
+impl std::str::FromStr for RxSource {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<RxSource, String> {
+        RxSource::ALL.into_iter().find(|r| r.to_string() == s).ok_or_else(|| format!("{s:?}: expected radio, pattern or loopback"))
+    }
+}
+
+/// The event counters (codes 1 .. 6, PROTOCOL.md 5: `EVENTS`) and
+/// rx_cdc_lost, by name. Each runs mod 2^32: `since` is the rise between
+/// two readings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Counters {
+    pub overflow: u32,
+    pub underflow: u32,
+    pub late: u32,
+    pub seq_error: u32,
+    pub burst_ack: u32,
+    pub bad_packet: u32,
+    pub rx_cdc_lost: u32,
+}
+
+impl Counters {
+    /// The registers, in `from_words` order.
+    pub const REGS: [FpgaReg; 7] = [EVENTS[0], EVENTS[1], EVENTS[2], EVENTS[3], EVENTS[4], EVENTS[5], RX_CDC_LOST];
+    /// Their names: PROTOCOL.md 5's codes, then the register's.
+    pub const NAMES: [&str; 7] = ["OVERFLOW", "UNDERFLOW", "LATE", "SEQ_ERROR", "BURST_ACK", "BAD_PACKET", "rx_cdc_lost"];
+
+    /// From the words of `REGS`, in order.
+    pub fn from_words(w: [u32; 7]) -> Counters {
+        let [overflow, underflow, late, seq_error, burst_ack, bad_packet, rx_cdc_lost] = w;
+        Counters { overflow, underflow, late, seq_error, burst_ack, bad_packet, rx_cdc_lost }
+    }
+
+    /// In `REGS` order.
+    pub fn words(self) -> [u32; 7] {
+        [self.overflow, self.underflow, self.late, self.seq_error, self.burst_ack, self.bad_packet, self.rx_cdc_lost]
+    }
+
+    /// The rise from `earlier` to this reading, each counter mod 2^32.
+    pub fn since(self, earlier: Counters) -> Counters {
+        let (a, b) = (self.words(), earlier.words());
+        Counters::from_words(std::array::from_fn(|i| a[i].wrapping_sub(b[i])))
+    }
+
+    /// (name, value) in `REGS` order.
+    pub fn named(self) -> impl Iterator<Item = (&'static str, u32)> {
+        Self::NAMES.into_iter().zip(self.words())
+    }
 }
 
 /// One reading of the board's health, every register in one command
-/// packet, so they describe the same moment.
+/// packet (`HEALTH_REGS`), so they describe the same moment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Health {
-    pub status: u32,
+    pub status: Status,
     pub rx_running: bool,
-    pub sample_ksps: u32,
-    /// Event codes 1 .. 6, rx_cdc_lost, cmd_dropped.
-    pub counts: [u32; 8],
+    pub sample_ksps: MeasuredKsps,
+    pub counters: Counters,
+    pub cmd_dropped: u32,
     pub rx_used: u32,
     pub rx_hwm: u32,
     pub tx_used: u32,
@@ -378,22 +440,50 @@ pub struct Health {
     pub time: u64,
 }
 
-pub fn health(ctrl: &mut impl Registers) -> Result<Health> {
-    let r = ctrl.read_all(&[
-        STATUS, RX_CTRL, SAMPLE_RATE, EVENTS[0], EVENTS[1], EVENTS[2], EVENTS[3], EVENTS[4], EVENTS[5], RX_CDC_LOST,
-        CMD_DROPPED, RX_USED, RX_HWM, TX_USED, TX_HWM, TIME_LO, TIME_HI,
-    ])?;
-    Ok(Health {
-        status: r[0],
-        rx_running: r[1] & rx::START != 0,
-        sample_ksps: r[2],
-        counts: std::array::from_fn(|i| r[3 + i]),
-        rx_used: r[11],
-        rx_hwm: r[12],
-        tx_used: r[13],
-        tx_hwm: r[14],
-        time: r[15] as u64 | (r[16] as u64) << 32,
-    })
+/// `Health`'s registers, in `Health::decode`'s order.
+pub const HEALTH_REGS: [FpgaReg; 17] = [
+    STATUS, RX_CTRL, SAMPLE_RATE, EVENTS[0], EVENTS[1], EVENTS[2], EVENTS[3], EVENTS[4], EVENTS[5], RX_CDC_LOST,
+    CMD_DROPPED, RX_USED, RX_HWM, TX_USED, TX_HWM, TIME_LO, TIME_HI,
+];
+
+impl Health {
+    /// From the words of `HEALTH_REGS`, in order.
+    pub fn decode(r: [u32; 17]) -> Health {
+        Health {
+            status: Status(r[0]),
+            rx_running: r[1] & rx::RUNNING != 0,
+            sample_ksps: MeasuredKsps(r[2]),
+            counters: Counters::from_words(std::array::from_fn(|i| r[3 + i])),
+            cmd_dropped: r[10],
+            rx_used: r[11],
+            rx_hwm: r[12],
+            tx_used: r[13],
+            tx_hwm: r[14],
+            time: time(r[15], r[16]),
+        }
+    }
+}
+
+/// The time from `TIME_LO` and `TIME_HI` read in that order (reading
+/// time_lo latches time_hi).
+pub fn time(lo: u32, hi: u32) -> u64 {
+    lo as u64 | (hi as u64) << 32
+}
+
+/// The median of readings of the rate register: one 1 ms window is off by
+/// one when its edges fall between strobes (measured: 61441 for 61.44 MS/s)
+/// and far off while the AD9361 relocks; the median of several is exact for
+/// a rate of whole kS/s.
+pub fn median<const N: usize>(mut v: [MeasuredKsps; N]) -> MeasuredKsps {
+    v.sort_unstable();
+    v[N / 2]
+}
+
+/// Whether a measured rate is the configured `want` (Hz): within 2 counts
+/// (1 kS/s each, the window's edges) and 100 ppm (the two crystals).
+/// `board::settled_rate` waits for it (TYP-E2: the settle predicate alone).
+pub fn rate_agrees(got: MeasuredKsps, want: f64) -> bool {
+    (got.0 as f64 * 1e3 - want).abs() <= 2e3 + 1e-4 * want
 }
 
 #[cfg(test)]
@@ -415,10 +505,137 @@ mod tests {
     #[test]
     fn the_rate_is_the_median_window() {
         use super::median;
+        use crate::units::MeasuredKsps as K;
         // one window off by one, one in a relock: neither moves the rate
-        assert_eq!(median([61440, 61441, 61440, 114_689, 61440, 61439, 61440]), 61440);
+        assert_eq!(median([61440, 61441, 61440, 114_689, 61440, 61439, 61440].map(K)), K(61440));
         // negative control: a single window is what the register says
-        assert_eq!(median([61441]), 61441);
+        assert_eq!(median([K(61441)]), K(61441));
+    }
+
+    /// The settle predicate (TYP-E2), at its edges: 2 counts plus 100 ppm.
+    #[test]
+    fn a_rate_agrees_within_two_counts_and_100_ppm() {
+        use super::rate_agrees;
+        use crate::units::MeasuredKsps as K;
+        // 30.72 MS/s: 2e3 + 3072 = 5072 Hz either side, so 5 counts agree, 6 do not
+        assert!(rate_agrees(K(30_720), 30.72e6));
+        assert!(rate_agrees(K(30_725), 30.72e6) && rate_agrees(K(30_715), 30.72e6));
+        assert!(!rate_agrees(K(30_726), 30.72e6) && !rate_agrees(K(30_714), 30.72e6));
+        // 1 MS/s: 2e3 + 100 Hz: 2 counts agree, 3 do not
+        assert!(rate_agrees(K(1_002), 1e6) && !rate_agrees(K(1_003), 1e6));
+        // the relock reading (measured) and a stopped clock never do
+        assert!(!rate_agrees(K(114_689), 61.44e6) && !rate_agrees(K(0), 61.44e6));
+    }
+
+    /// TYP-A2: RADIO's bits by name (PROTOCOL.md 6 row 0x030; regs.v
+    /// `resetb <= reg_wdata[0]; two <= reg_wdata[1]`).
+    #[test]
+    fn the_radio_register_is_resetb_and_the_port_mode() {
+        use super::{PortMode, RadioReg};
+        use crate::proto::Channels;
+        assert_eq!((RadioReg::HELD.encode(), RadioReg::RUN.encode()), (0, 3));
+        assert_eq!(RadioReg { resetb: true, port: PortMode::OneROneT }.encode(), 1);
+        assert_eq!(RadioReg { resetb: false, port: PortMode::TwoRTwoT }.encode(), 2);
+        for w in 0..4 {
+            assert_eq!(RadioReg::decode(w).encode(), w);
+        }
+        assert_eq!(RadioReg::decode(0xFFFF_FFFC), RadioReg::HELD, "bits above 1 are not the radio's");
+        assert_eq!((PortMode::OneROneT.channels(), PortMode::TwoRTwoT.channels()), (Channels::CH0, Channels::BOTH));
+        let v = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fpga/rtl/regs.v")).unwrap();
+        assert!(v.contains("16'h030: begin resetb <= reg_wdata[0]; two <= reg_wdata[1]; end"));
+    }
+
+    /// TYP-F4: STATUS's bits by name, as regs.v reads them.
+    #[test]
+    fn the_status_bits_are_regs_v_s() {
+        use super::Status;
+        let v = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fpga/rtl/regs.v")).unwrap();
+        assert!(v.contains("16'h004: reg_rdata <= {28'd0, sample_ready, delay_ready, sample_running, locked};"));
+        let bits = |s: Status| [s.locked(), s.sample_running(), s.delay_ready(), s.sample_ready()];
+        for k in 0..4 {
+            let mut want = [false; 4];
+            want[k] = true;
+            assert_eq!(bits(Status(1 << k)), want, "bit {k}");
+        }
+        assert_eq!(bits(Status(0xFFFF_FFF0)), [false; 4]);
+    }
+
+    /// The rx sources are PROTOCOL.md 6's rx_source codes, by name.
+    #[test]
+    fn rx_sources_are_the_registers_codes() {
+        use super::RxSource;
+        assert_eq!(RxSource::ALL.map(RxSource::encode), [0, 1, 2]);
+        assert_eq!(RxSource::ALL.map(|r| r.to_string()), ["radio", "pattern", "loopback"]);
+        for r in RxSource::ALL {
+            assert_eq!(r.to_string().parse::<RxSource>(), Ok(r));
+        }
+        assert!("tone".parse::<RxSource>().is_err());
+        let v = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fpga/rtl/regs.v")).unwrap();
+        assert!(v.contains("rx_source <= reg_wdata[1:0]"));
+    }
+
+    /// TYP-B6: the counters by name; a rise across the wrap is the rise.
+    #[test]
+    fn counters_rise_mod_2_32() {
+        use super::{Counters, EVENTS, RX_CDC_LOST};
+        let a = Counters::from_words([u32::MAX, 5, 0, 0, 7, 0, 1]);
+        let b = Counters::from_words([1, 5, 0, 0, 8, 0, 1]);
+        assert_eq!(b.since(a).words(), [2, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(b.since(a), Counters { overflow: 2, burst_ack: 1, ..Counters::default() });
+        assert_eq!(b.since(b), Counters::default());
+        assert_eq!(Counters::REGS[..6], EVENTS);
+        assert_eq!(Counters::REGS[6], RX_CDC_LOST);
+        assert_eq!(b.named().nth(4), Some(("BURST_ACK", 8)));
+        assert_eq!(Counters::from_words(b.words()), b);
+        // the link to PROTOCOL.md 5's event codes: counter k counts code k + 1
+        for k in 0..6 {
+            let mut record = [0u8; 16];
+            record[0] = k as u8 + 1;
+            let event = crate::proto::events(&record).unwrap()[0];
+            assert_eq!(event.code.to_string(), Counters::NAMES[k], "code {}", k + 1);
+        }
+    }
+
+    /// Health from its 17 registers, each at its place.
+    #[test]
+    fn health_decodes_each_register_at_its_place() {
+        use super::{Health, Status, HEALTH_REGS, STATUS, RX_CTRL, TIME_HI, TIME_LO, CMD_DROPPED};
+        use crate::units::MeasuredKsps;
+        let h = Health::decode(std::array::from_fn(|i| 100 + i as u32));
+        assert_eq!(h.status, Status(100));
+        assert_eq!(h.sample_ksps, MeasuredKsps(102));
+        assert_eq!(h.counters.words(), [103, 104, 105, 106, 107, 108, 109]);
+        assert_eq!((h.cmd_dropped, h.rx_used, h.rx_hwm, h.tx_used, h.tx_hwm), (110, 111, 112, 113, 114));
+        assert_eq!(h.time, 115 | 116 << 32);
+        assert_eq!((HEALTH_REGS[0], HEALTH_REGS[1], HEALTH_REGS[10], HEALTH_REGS[15], HEALTH_REGS[16]),
+                   (STATUS, RX_CTRL, CMD_DROPPED, TIME_LO, TIME_HI));
+        // rx_ctrl bit 0 is RUNNING (TFo-run: it was tested with START, the same bit)
+        assert!(Health::decode(std::array::from_fn(|i| if i == 1 { 1 } else { 0 })).rx_running);
+        assert!(!Health::decode(std::array::from_fn(|i| if i == 1 { 0b110 } else { 0 })).rx_running);
+    }
+
+    /// TYP-A1, STR-S3H: the register map is pure, a word to a value and
+    /// back: no sleeping, no clock, no bus (reading is `board`'s). STR-S11b:
+    /// the stream knows the port mode from here, not from the device.
+    #[test]
+    fn the_register_map_is_pure() {
+        let code = |file: &str| {
+            let s = std::fs::read_to_string(format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            s[..s.find("#[cfg(test)]\nmod tests").unwrap_or(s.len())].to_string()
+        };
+        let regs = code("regs.rs");
+        for io in ["thread::sleep", "Instant", "Duration", "crate::usb", "crate::board", "crate::device"] {
+            assert!(!regs.contains(io), "regs.rs names {io}");
+        }
+        assert!(!code("stream.rs").contains("crate::device"), "stream.rs reaches into device");
+    }
+
+    #[test]
+    fn bands_encode_one_switch_per_direction() {
+        use super::Bands;
+        use crate::ad9361::{RxBand, TxBand};
+        assert_eq!(Bands { rx: RxBand::A, tx: TxBand::A }.encode(), 1 | 8);
+        assert_eq!(Bands { rx: RxBand::C, tx: TxBand::B }.encode(), 4 | 16);
     }
 
     #[test]

@@ -384,7 +384,7 @@ const TX_PORT_A_FROM: u64 = 2_500_000_000;
 
 /// The receive band of an LO: the AD9361's input port and the B210's
 /// front-end path that feeds it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RxBand {
     /// 4 .. 6 GHz.
     A,
@@ -396,7 +396,7 @@ pub enum RxBand {
 
 /// The transmit band of an LO: the AD9361's output port and the B210's
 /// path from it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TxBand {
     /// 2.5 .. 6 GHz.
     A,

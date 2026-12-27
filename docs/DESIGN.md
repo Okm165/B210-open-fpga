@@ -383,7 +383,7 @@ Each entry is a property the code relies on and the measurement behind it.
   61.44 MS/s kept 16,368 of 6,144,000 sample times by the clock, and
   keeps exactly 6,144,000 now.
 - The rate in the sidecar is the median of 7 one-millisecond windows
-  (`regs::sample_rate`). One window read 61,441 kS/s for 61.44 MS/s:
+  (`board::sample_rate`). One window read 61,441 kS/s for 61.44 MS/s:
   16 ppm wrong in every frequency computed from the file.
 - The disk never stops the radio. The rx loop queues up to 1 GiB of
   packets for the file writer (4.4 s at the highest rate) and reuses the
@@ -458,7 +458,7 @@ On the board at 1 x 61.44 MS/s, sc12, on a 32-core host:
 - `rx_cdc_lost` (and OVERFLOW with it) moves during an apply, with no stream
   running, and the rate register can read wrong in the window it falls into
   (114.689 and 49.152 for 61.44 MS/s): counters are compared around one
-  stream, and `regs::settled_rate` waits for the configured rate.
+  stream, and `board::settled_rate` waits for the configured rate.
 
 ## Not built
 
