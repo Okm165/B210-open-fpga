@@ -199,6 +199,7 @@
 //! bits) so that the port stays exact even where a value leaves [0, 256).
 
 mod tables;
+pub mod target;
 /// A register-file AD9361 for tests: this crate's, and the golden test's
 /// through the `testing` feature; not part of the driver (TYP-G2).
 #[cfg(any(test, feature = "testing"))]
@@ -209,6 +210,7 @@ use tables::GainTable;
 
 use crate::proto::{Channels, Spi24};
 use crate::units::{Ch, LoHz, RateHz, Reached, RxGainIndex, TxAtten};
+pub use target::{Readback, Target};
 
 /// A method of the UHD-parity layer (f64 in, f64 out, pinned by the golden
 /// traces): `pub` with the `testing` feature, through which the golden test
@@ -500,27 +502,114 @@ impl Fir {
 }
 
 /// The BBPLL words: BBPLL = BB_REF (nint + nfrac / BB_MOD), ADC clock =
-/// BBPLL / 2^k.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BbWords {
-    nint: i32,
-    nfrac: i32,
+/// BBPLL / 2^k. Registers: nint 0x044, nfrac 0x041 (bits 23:16) .. 0x043,
+/// k 0x00A bits 2:0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BbWords {
+    nint: u8,
+    nfrac: u32,
     k: u8,
 }
 
+impl BbWords {
+    /// The words for the ADC clock `f` (Hz), as `adc_clock` writes them: the
+    /// least k in 1..=6 that puts the BBPLL in its range, then the nearest
+    /// words (`frac_n`). None: no k does.
+    fn for_adc(f: f64) -> Option<BbWords> {
+        let k = (1..=6).find(|&k| (BB_VCO_MIN..=BB_VCO_MAX).contains(&(f * (1 << k) as f64)))?;
+        let (nint, nfrac) = frac_n(f, 1 << k, BB_REF as u64, BB_MOD as u32);
+        Some(BbWords { nint: nint as u8, nfrac: nfrac as u32, k })
+    }
+
+    pub fn nint(self) -> u8 {
+        self.nint
+    }
+
+    pub fn nfrac(self) -> u32 {
+        self.nfrac
+    }
+
+    pub fn k(self) -> u8 {
+        self.k
+    }
+
+    /// The register values: 0x041, 0x042, 0x043, 0x044, and k for 0x00A
+    /// bits 2:0.
+    pub fn encode(self) -> ([u8; 4], u8) {
+        ([(self.nfrac >> 16) as u8, (self.nfrac >> 8) as u8, self.nfrac as u8, self.nint], self.k)
+    }
+
+    /// Words from register values; None for words this driver never writes
+    /// (nint 0, as a chip in reset reads; nfrac >= BB_MOD; k outside 1..=6).
+    pub fn decode([f2, f1, f0, nint]: [u8; 4], k: u8) -> Option<BbWords> {
+        let nfrac = (f2 as u32) << 16 | (f1 as u32) << 8 | f0 as u32;
+        (nint != 0 && nfrac < BB_MOD as u32 && (1..=6).contains(&k)).then_some(BbWords { nint, nfrac, k })
+    }
+
+    /// The ADC clock these words make, exactly: BB_REF (nint + nfrac /
+    /// BB_MOD) / 2^k.
+    pub fn adc(self) -> Reached {
+        let n = self.nint as u128 * BB_MOD as u128 + self.nfrac as u128;
+        Reached::new(BB_REF as u128 * n, BB_MOD as u64 * (1u64 << self.k))
+    }
+
+    /// The rx sample rate with the rx filter stages `rxfilt` (0x003):
+    /// the ADC clock over their decimation, exactly.
+    pub fn rate(self, rxfilt: u8) -> Reached {
+        let adc = self.adc();
+        Reached::new(adc.num(), adc.den() * rate_change(rxfilt) as u64)
+    }
+}
+
 /// The RF synthesizer words: VCO = RF_REF (nint + nfrac / RF_MOD), LO = VCO
-/// / 2^(k + 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RfWords {
-    nint: i32,
-    nfrac: i32,
+/// / 2^(k + 1). Registers (rx; tx at + 0x40): nint 0x231 and 0x232 bits
+/// 2:0, nfrac 0x233 .. 0x235 (bits 23:16), k 0x005 bits 3:0 (tx 7:4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RfWords {
+    nint: u16,
+    nfrac: u32,
     k: u8,
 }
 
 impl RfWords {
+    /// The words for the LO `f` (Hz), as `tune_lo` writes them: the k in
+    /// 0..=6 that puts the VCO in 6 .. 12 GHz, then the nearest words
+    /// (`frac_n`, ties up). None: below the least LO a divider reaches.
+    fn for_lo(f: f64) -> Option<RfWords> {
+        let k = (0..=6).find(|&k| (RF_VCO_MIN..=RF_VCO_MAX).contains(&(f * (2 << k) as f64)))?;
+        let (nint, nfrac) = frac_n(f, 2 << k, RF_REF as u64, RF_MOD as u32);
+        Some(RfWords { nint: nint as u16, nfrac: nfrac as u32, k })
+    }
+
+    pub fn nint(self) -> u16 {
+        self.nint
+    }
+
+    pub fn nfrac(self) -> u32 {
+        self.nfrac
+    }
+
+    pub fn k(self) -> u8 {
+        self.k
+    }
+
+    /// The register values: 0x231 .. 0x235 (tx: 0x271 ..), and k for the
+    /// direction's nibble of 0x005.
+    pub fn encode(self) -> ([u8; 5], u8) {
+        ([self.nint as u8, (self.nint >> 8) as u8, self.nfrac as u8, (self.nfrac >> 8) as u8, (self.nfrac >> 16) as u8], self.k)
+    }
+
+    /// Words from register values; None for words this driver never writes
+    /// (nint 0, as a chip in reset reads; nfrac >= RF_MOD; k above 6).
+    pub fn decode([i0, i1, f0, f1, f2]: [u8; 5], k: u8) -> Option<RfWords> {
+        let nint = i0 as u16 | ((i1 & 0x07) as u16) << 8;
+        let nfrac = f0 as u32 | (f1 as u32) << 8 | (f2 as u32) << 16;
+        (nint != 0 && k <= 6 && nfrac < RF_MOD as u32).then_some(RfWords { nint, nfrac, k })
+    }
+
     /// The LO these words reach, exactly: RF_REF (nint + nfrac / RF_MOD) /
     /// 2^(k + 1).
-    fn reached(self) -> Reached {
+    pub fn reached(self) -> Reached {
         let n = self.nint as u128 * RF_MOD as u128 + self.nfrac as u128;
         Reached::new(RF_REF as u128 * n, RF_MOD as u64 * (2u64 << self.k))
     }
@@ -532,7 +621,9 @@ impl RfWords {
         RF_REF as u128 * n >= edge as u128 * (2u128 << self.k) * RF_MOD as u128
     }
 
-    fn rx_band(self) -> RxBand {
+    /// The receive band of the LO reached: the chip's input port and the
+    /// board's switches (law L3f).
+    pub fn rx_band(self) -> RxBand {
         if !self.reaches(RX_PORT_B_FROM) {
             RxBand::C
         } else if !self.reaches(RX_PORT_A_FROM) {
@@ -542,7 +633,8 @@ impl RfWords {
         }
     }
 
-    fn tx_band(self) -> TxBand {
+    /// The transmit band of the LO reached.
+    pub fn tx_band(self) -> TxBand {
         if self.reaches(TX_PORT_A_FROM) { TxBand::A } else { TxBand::B }
     }
 }
@@ -724,13 +816,13 @@ pub const RATE_REGS: [AdReg; 7] = [AdReg(0x003), AdReg(0x00A), AdReg(0x041), AdR
 /// reset reads 0, or a reference scaler this driver never writes).
 pub fn rate_from_registers(v: [u8; 7]) -> Option<f64> {
     let [rxfilt, bbpll, f2, f1, f0, nint, scaler] = v;
-    let k = bbpll & 0x07;
-    if nint == 0 || scaler != 0 || !(1..=6).contains(&k) {
+    if scaler != 0 {
         return None;
     }
-    let n = nint as u64 * BB_MOD as u64 + ((f2 as u64) << 16 | (f1 as u64) << 8 | f0 as u64);
+    let w = BbWords::decode([f2, f1, f0, nint], bbpll & 0x07)?;
+    let n = w.nint as u64 * BB_MOD as u64 + w.nfrac as u64;
     let num = BB_REF as u64 * n;
-    let den = BB_MOD as u64 * (1 << k) * rate_change(rxfilt) as u64;
+    let den = BB_MOD as u64 * (1 << w.k) * rate_change(rxfilt) as u64;
     Some(num as f64 / den as f64)
 }
 
@@ -760,15 +852,10 @@ pub struct RxReadback {
 /// holds no words this driver writes (a chip in reset reads 0).
 pub fn rx_from_registers(v: [u8; 10]) -> Option<RxReadback> {
     let [i0, i1, f0, f1, f2, divs, g1, g2, mhz, steps] = v;
-    let nint = i0 as u64 | ((i1 & 0x07) as u64) << 8;
-    let nfrac = f0 as u64 | (f1 as u64) << 8 | (f2 as u64) << 16;
-    let k = divs & 0x0F;
-    if nint == 0 || k > 6 || nfrac >= RF_MOD as u64 {
-        return None;
-    }
-    let vco = RF_REF * (nint as f64 + nfrac as f64 / RF_MOD as f64);
+    let w = RfWords::decode([i0, i1, f0, f1, f2], divs & 0x0F)?;
+    let vco = RF_REF * (w.nint as f64 + w.nfrac as f64 / RF_MOD as f64);
     Some(RxReadback {
-        lo_hz: vco / (2u64 << k) as f64,
+        lo_hz: vco / (2u64 << w.k) as f64,
         gain_db: [g1 & 0x7F, g2 & 0x7F].map(f64::from),
         bandwidth_hz: 2.0 * (mhz as f64 * 1e6 + (steps & 0x7F) as f64 * 7812.5),
     })
@@ -965,9 +1052,7 @@ impl<B: Bus> Ad9361<B> {
     /// value (law L3c).
     pub fn set_rate(&mut self, rate: RateHz) -> Result<Reached> {
         self.uhd_set_rate(rate.as_f64())?;
-        let w = self.bb_words.expect("a rate set has BBPLL words");
-        let n = w.nint as u128 * BB_MOD as u128 + w.nfrac as u128;
-        Ok(Reached::new(BB_REF as u128 * n, BB_MOD as u64 * (1u64 << w.k) * rate_change(self.rxfilt) as u64))
+        Ok(self.bb_words.expect("a rate set has BBPLL words").rate(self.rxfilt))
     }
 
     parity! {
@@ -1432,8 +1517,8 @@ impl<B: Bus> Ad9361<B> {
         }
         self.staged.adc = f;
         let range = Error::Range { what: "ADC clock", value: f, min: BB_VCO_MIN / 64.0, max: BB_VCO_MAX / 2.0 };
-        let k = (1..=6).find(|&k| (BB_VCO_MIN..=BB_VCO_MAX).contains(&(f * (1 << k) as f64))).ok_or(range)?;
-        let (nint, nfrac) = frac_n(f, 1 << k, BB_REF as u64, BB_MOD as u32);
+        let words = BbWords::for_adc(f).ok_or(range)?;
+        let BbWords { nint, nfrac, k } = words;
         let actual = BB_REF * (nint as f64 + nfrac as f64 / BB_MOD as f64);
         // charge pump current 150 uA at 1280 MHz, proportional to the VCO;
         // register: 25 uA steps from 25 uA
@@ -1450,14 +1535,14 @@ impl<B: Bus> Ad9361<B> {
             (0x043, nfrac as u8),
             (0x042, (nfrac >> 8) as u8),
             (0x041, (nfrac >> 16) as u8),
-            (0x044, nint as u8),
+            (0x044, nint),
         ])?;
         // calibrate (0x03F bit 2 starts it), raise the KV and phase margin,
         // wait for lock (0x05E bit 7): UHD checks 1001 times, 2 ms apart
         self.writes(&[(0x03F, 0x05), (0x03F, 0x01), (0x04C, 0x86), (0x04D, 0x01), (0x04D, 0x05)])?;
         self.poll_reg(0x05E, 0x80, 0x80, uhd_limit(1001, 2))?;
-        self.bbpll = self.bbpll & 0xF8 | k as u8;
-        self.bb_words = Some(BbWords { nint, nfrac, k: k as u8 });
+        self.bbpll = self.bbpll & 0xF8 | k;
+        self.bb_words = Some(words);
         self.bbpll_freq = actual;
         self.adc_freq = actual / (1 << k) as f64;
         Ok(self.adc_freq)
@@ -1506,11 +1591,11 @@ impl<B: Bus> Ad9361<B> {
     fn tune_lo(&mut self, dir: Dir, value: f64) -> Result<f64> {
         let what = ["rx LO", "tx LO"][dir as usize];
         let range = Error::Range { what, value, min: RF_VCO_MIN / 128.0, max: MAX_LO };
-        let k = (0..=6).find(|&k| (RF_VCO_MIN..=RF_VCO_MAX).contains(&(value * (2 << k) as f64))).ok_or(range)?;
-        let div = (2 << k) as f64;
         // the nearest words (UHD 3.15 truncates the fraction: module header,
         // changes from UHD)
-        let (nint, nfrac) = frac_n(value, 2 << k, RF_REF as u64, RF_MOD as u32);
+        let words = RfWords::for_lo(value).ok_or(range)?;
+        let RfWords { nint, nfrac, k } = words;
+        let div = (2 << k) as f64;
         let actual_vco = RF_REF * (nint as f64 + nfrac as f64 / RF_MOD as f64);
         let lo = actual_vco / div;
         // the tx registers are the rx ones + 0x40
@@ -1520,7 +1605,6 @@ impl<B: Bus> Ad9361<B> {
         // chooses it from the request): a request within half a step below
         // an edge reaches the edge, and the board's band switches
         // (`rx_band`, `tx_band`) follow this one decision.
-        let words = RfWords { nint, nfrac, k };
         match dir {
             Dir::Rx => {
                 // input port (0x004 bits 5:0): C 0x30, B 0x0C, A 0x03, balanced

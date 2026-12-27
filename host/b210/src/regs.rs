@@ -374,6 +374,24 @@ impl Bands {
     pub fn encode(self) -> u32 {
         bands::rx(self.rx) | bands::tx(self.tx)
     }
+
+    /// The register's word; None unless exactly one switch per direction
+    /// is on (what `encode` writes).
+    pub fn decode(word: u32) -> Option<Bands> {
+        use crate::ad9361::{RxBand, TxBand};
+        let rx = match word & bands::RX {
+            bands::RX_A => RxBand::A,
+            bands::RX_B => RxBand::B,
+            bands::RX_C => RxBand::C,
+            _ => return None,
+        };
+        let tx = match word & bands::TX {
+            bands::TX_A => TxBand::A,
+            bands::TX_B => TxBand::B,
+            _ => return None,
+        };
+        Some(Bands { rx, tx })
+    }
 }
 
 /// `RX_SOURCE` (0x0F0): what the rx stream carries.
@@ -668,6 +686,15 @@ mod tests {
         use crate::ad9361::{RxBand, TxBand};
         assert_eq!(Bands { rx: RxBand::A, tx: TxBand::A }.encode(), 1 | 8);
         assert_eq!(Bands { rx: RxBand::C, tx: TxBand::B }.encode(), 4 | 16);
+        for rx in [RxBand::A, RxBand::B, RxBand::C] {
+            for tx in [TxBand::A, TxBand::B] {
+                let b = Bands { rx, tx };
+                assert_eq!(Bands::decode(b.encode()), Some(b));
+            }
+        }
+        for word in [0, 1, 8, 1 | 2 | 8, 4 | 8 | 16, 0x1F] {
+            assert_eq!(Bands::decode(word), None, "{word:#x}");
+        }
     }
 
     #[test]

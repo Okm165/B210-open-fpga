@@ -1172,6 +1172,77 @@ mod tests {
         assert_eq!(f.radio, RadioReg::RUN.encode());
     }
 
+    /// Laws L2 and L3f (h6-design 4): after `apply(cfg)` the chip's and
+    /// the FPGA's registers read back as `Target::of(cfg)`, from a fresh
+    /// bring-up and from the configuration applied before; and the chip's
+    /// ports and the FPGA's switches are one band decision. Configurations:
+    /// the 13 shipped ones; rx and tx LOs at every port, gain-table and VCO
+    /// divider edge +-3 Hz; a rate at and beside each rate band edge.
+    #[test]
+    fn apply_then_readback_is_the_target() {
+        use crate::ad9361::{Readback, Target};
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let mut files = vec![examples.join("config.toml")];
+        for dir in ["amateur", "cellular"] {
+            files.extend(std::fs::read_dir(examples.join(dir)).unwrap().map(|e| e.unwrap().path()));
+        }
+        files.retain(|f| f.extension().is_some_and(|e| e == "toml"));
+        files.sort();
+        assert_eq!(files.len(), 13);
+        let mut cfgs: Vec<(String, RadioConfig)> =
+            files.iter().map(|f| (f.display().to_string(), RadioConfig::parse(&std::fs::read_to_string(f).unwrap()).unwrap())).collect();
+        let edges = [2_200_000_000u64, 4_000_000_000, 2_500_000_000, 1_300_000_000].into_iter().chain((1..7).map(|k| 6_000_000_000 >> k));
+        for e in edges {
+            for f in e - 3..=e + 3 {
+                let text = format!("rate_hz = 30.72e6\n[rx]\nlo_hz = {f}\nbandwidth_hz = 20e6\nch0 = {{ gain_db = 30 }}\n\
+                                    ch1 = {{ gain_db = 40 }}\n[tx]\nlo_hz = {f}\nbandwidth_hz = 20e6\nch0 = {{ gain_db = 10 }}\n");
+                cfgs.push((format!("LOs {f}"), RadioConfig::parse(&text).unwrap()));
+            }
+        }
+        for r in [800_000u64, 1_562_499, 1_562_500, 20_000_000, 20_000_001, 22_999_999, 23_000_000, 40_000_000, 40_000_001,
+                  53_333_333, 53_333_334, 58_000_000, 58_000_001, 61_440_000] {
+            let mut text = format!("rate_hz = {r}\n[rx]\nlo_hz = 915e6\nbandwidth_hz = {}\nch0 = {{ gain_db = 20 }}\n", r.min(56_000_000));
+            if r >= 1_080_000 {
+                text += &format!("[tx]\nlo_hz = 2.6e9\nbandwidth_hz = {}\nch0 = {{ gain_db = 5 }}\n", r.min(40_000_000));
+            }
+            cfgs.push((format!("rate {r}"), RadioConfig::parse(&text).unwrap()));
+        }
+        let check = |what: &str, cfg: &RadioConfig, f: &mut Fpga| {
+            let t = Target::of(cfg);
+            let r = Readback::decode(Readback::AD_REGS.map(|a| f.regs[a.get() as usize]), f.radio, f.bands);
+            assert_eq!(r.seen_as(&t), Some(t), "{what}");
+            assert_eq!(r.switches, r.rx_port.map(|rx| Bands { rx, tx: r.tx_port }), "{what}: one band decision");
+        };
+        let mut chain = Device::bring_up(Fpga::new(mock::settled)).unwrap();
+        for (what, cfg) in &cfgs {
+            let mut fresh = Device::bring_up(Fpga::new(mock::settled)).unwrap();
+            fresh.apply(cfg).unwrap();
+            check(&format!("{what}, from a bring-up"), cfg, fresh.ctrl());
+            chain.apply(cfg).unwrap();
+            check(&format!("{what}, after the one before"), cfg, chain.ctrl());
+        }
+        // not vacuous: one register bit off is seen, in every register read
+        // (the example: both directions, both channels, so all are set)
+        let (what, example) = cfgs.iter().find(|(w, _)| w.ends_with("examples/config.toml")).unwrap();
+        let t = Target::of(example);
+        let mut d = Device::bring_up(Fpga::new(mock::settled)).unwrap();
+        d.apply(example).unwrap();
+        let f = d.ctrl();
+        let seen = |f: &Fpga| Readback::decode(Readback::AD_REGS.map(|a| f.regs[a.get() as usize]), f.radio, f.bands).seen_as(&t);
+        assert_eq!(seen(f), Some(t), "{what}");
+        for a in Readback::AD_REGS {
+            f.regs[a.get() as usize] ^= 1;
+            assert_ne!(seen(f), Some(t), "{what}: {a:?} bit 0 flipped, not seen");
+            f.regs[a.get() as usize] ^= 1;
+        }
+        for (radio, bands) in [(f.radio ^ 1, f.bands), (f.radio ^ 2, f.bands), (f.radio, f.bands ^ 3), (f.radio, f.bands ^ 0x18)] {
+            let (r0, b0) = (f.radio, f.bands);
+            (f.radio, f.bands) = (radio, bands);
+            assert_ne!(seen(f), Some(t), "{what}: RADIO {radio:#x} BANDS {bands:#x} not seen");
+            (f.radio, f.bands) = (r0, b0);
+        }
+    }
+
     #[test]
     fn band_switches_follow_the_los() {
         use crate::ad9361::{RxBand, TxBand};
