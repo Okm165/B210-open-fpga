@@ -22,6 +22,11 @@
 //! every public call. Calibrations wait in POLL operations on the FPGA, not
 //! in host round trips.
 //!
+//! The driver holds no bus: [`Ad9361`] is the chip's state (the register
+//! shadows, the LOs, the requests) and [`Ad9361::on`] a [`Session`] that
+//! borrows a bus for a call or a few, so whatever fails, the caller still
+//! holds its bus.
+//!
 //! # Units
 //!
 //! Frequencies, rates and bandwidths in Hz (f64), gains in dB, waits in us,
@@ -797,9 +802,10 @@ fn c_u16(x: f64) -> u16 {
     x as i32 as u16
 }
 
-/// UHD freq_is_nearly_equal: requests closer than 1 Hz are the same.
-fn nearly_equal(a: f64, b: f64) -> bool {
-    (a - b).abs() < 1.0
+/// UHD freq_is_nearly_equal: requests closer than 1 Hz are the same; an
+/// unknown one equals none.
+fn nearly_equal(a: f64, b: Option<f64>) -> bool {
+    b.is_some_and(|b| (a - b).abs() < 1.0)
 }
 
 /// The registers that set the rx sample rate, for `rate_from_registers`:
@@ -872,24 +878,23 @@ fn rate_change(filt: u8) -> u32 {
 
 /// What the chip was asked for, for the skips of an equal request (UHD
 /// `freq_is_nearly_equal`) and the test registers' writes of a change only.
-/// NaN and None are unknown: equal to no request.
+/// None is unknown: equal to no request.
 #[derive(Clone, Copy, Debug)]
 struct Requests {
     /// The LO requested, per `Dir` (Hz).
-    lo: [f64; 2],
-    rate: f64,
-    adc: f64,
+    lo: [Option<f64>; 2],
+    rate: Option<f64>,
+    adc: Option<f64>,
     bist: Option<u8>,
     loopback: Option<u8>,
 }
 
 impl Requests {
-    const UNKNOWN: Requests = Requests { lo: [f64::NAN; 2], rate: f64::NAN, adc: f64::NAN, bist: None, loopback: None };
+    const UNKNOWN: Requests = Requests { lo: [None; 2], rate: None, adc: None, bist: None, loopback: None };
 }
 
 /// The AD9361 of one B210, configured.
-pub struct Ad9361<B: Bus> {
-    bus: B,
+pub struct Ad9361 {
     // register shadows (UHD chip_regs_t), and the test registers
     vcodivs: u8,
     inputsel: u8,
@@ -943,18 +948,14 @@ enum Need {
     Report,
 }
 
-impl<B: Bus> Ad9361<B> {
-    /// Reset and bring up the chip (UHD initialize()): rate about 50 MS/s,
-    /// rx LO 800 MHz, tx LO 850 MHz, every calibration run, TX1 enabled at
-    /// maximum attenuation, FDD.
-    pub fn init(bus: B) -> Result<Self> {
-        Self::try_init(bus).map_err(|(e, _)| e)
-    }
-
-    /// `init`, giving the bus back with the error.
-    pub fn try_init(bus: B) -> std::result::Result<Self, (Error, B)> {
-        let mut d = Ad9361 {
-            bus,
+impl Ad9361 {
+    /// Reset and bring up the chip over `bus` (UHD initialize()): rate
+    /// about 50 MS/s, rx LO 800 MHz, tx LO 850 MHz, every calibration run,
+    /// TX1 enabled at maximum attenuation, FDD. The driver holds no bus:
+    /// each call borrows one (`on`), so whatever fails, the caller still
+    /// has it (THT-11).
+    pub fn init<B: Bus>(bus: &mut B) -> Result<Ad9361> {
+        let mut st = Ad9361 {
             vcodivs: 0x00,
             inputsel: 0x30,
             rxfilt: 0x00,
@@ -982,32 +983,18 @@ impl<B: Bus> Ad9361<B> {
             tx_quad_miss: None,
             tx_quad_port: None,
         };
-        match d.initialize().and_then(|()| d.bus.flush()) {
-            Ok(()) => {
-                d.req = d.staged;
-                Ok(d)
-            }
-            Err(e) => Err((e, d.bus)),
+        {
+            let mut d = st.on(bus);
+            d.initialize()?;
+            d.bus.flush()?;
+            d.st.req = d.st.staged;
         }
+        Ok(st)
     }
 
-    /// Run one public call's operations and the queue: its requests are
-    /// remembered only if every operation and poll passed; any error
-    /// forgets every request (module doc, Invariants).
-    fn op<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        self.staged = self.req;
-        let r = f(self).and_then(|v| self.bus.flush().map(|()| v));
-        self.req = if r.is_ok() { self.staged } else { Requests::UNKNOWN };
-        r
-    }
-
-    parity! {
-        /// The bus (for its owner: statistics, events, the mock's log). Not
-        /// public: a write through it would change the chip behind the
-        /// driver's shadows and the configuration cache (TYP-D1).
-        fn bus(&mut self) -> &mut B {
-            &mut self.bus
-        }
+    /// The driver at work on `bus` for one call or a few.
+    pub fn on<'a, B: Bus>(&'a mut self, bus: &'a mut B) -> Session<'a, B> {
+        Session { st: self, bus }
     }
 
     /// The LO of `dir` as reached (Hz).
@@ -1031,8 +1018,6 @@ impl<B: Bus> Ad9361<B> {
         if self.inputsel & 0x40 != 0 { TxBand::B } else { TxBand::A }
     }
 
-    /// The bus back. Every public call ends with the queue run, so nothing
-    /// is left queued on it.
     /// The last TX quadrature calibration, if it did not converge: one run
     /// when nothing transmitted (at bring-up, or a tx LO moved with no tx
     /// channel on), recorded for the caller to report. A transmitting
@@ -1041,9 +1026,30 @@ impl<B: Bus> Ad9361<B> {
     pub fn tx_quadrature_miss(&self) -> Option<TxQuadMiss> {
         self.tx_quad_miss
     }
+}
 
-    pub fn into_bus(self) -> B {
-        self.bus
+/// The driver's state and the bus it borrows (`Ad9361::on`): every
+/// operation of the chip. Every public call ends with the queue run, so
+/// nothing is left queued on the bus between calls.
+pub struct Session<'a, B: Bus> {
+    st: &'a mut Ad9361,
+    bus: &'a mut B,
+}
+
+impl<B: Bus> Session<'_, B> {
+    /// The driver's state (its LOs, bands, the last TX quadrature miss).
+    pub fn state(&self) -> &Ad9361 {
+        self.st
+    }
+
+    /// Run one public call's operations and the queue: its requests are
+    /// remembered only if every operation and poll passed; any error
+    /// forgets every request (module doc, Invariants).
+    fn op<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.st.staged = self.st.req;
+        let r = f(self).and_then(|v| self.bus.flush().map(|()| v));
+        self.st.req = if r.is_ok() { self.st.staged } else { Requests::UNKNOWN };
+        r
     }
 
     /// Set the rate (samples per second per channel); the rate the BBPLL's
@@ -1052,14 +1058,14 @@ impl<B: Bus> Ad9361<B> {
     /// value (law L3c).
     pub fn set_rate(&mut self, rate: RateHz) -> Result<Reached> {
         self.uhd_set_rate(rate.as_f64())?;
-        Ok(self.bb_words.expect("a rate set has BBPLL words").rate(self.rxfilt))
+        Ok(self.st.bb_words.expect("a rate set has BBPLL words").rate(self.st.rxfilt))
     }
 
     parity! {
         /// Set the rate (samples per second per channel); the rate reached.
         /// All calibrations run again (UHD set_clock_rate).
         fn uhd_set_rate(&mut self, rate: f64) -> Result<f64> {
-            let n = self.channels.iter().map(|c| c.count()).max().unwrap_or(1).max(1);
+            let n = self.st.channels.iter().map(|c| c.count()).max().unwrap_or(1).max(1);
             check("rate", rate, MIN_RATE, MAX_RATE / n as f64)?;
             self.op(|d| d.clock_rate(rate))
         }
@@ -1074,7 +1080,8 @@ impl<B: Bus> Ad9361<B> {
             if rx == Channels::BOTH || tx == Channels::BOTH {
                 // the rate as requested: the one reached is off by a fraction of a
                 // BBPLL step (30.72 MS/s comes out 0.02 Hz high)
-                check("rate for 2 channels", self.req.rate, MIN_RATE, MAX_RATE_2CH)?;
+                // an unknown rate is in no range (NaN only in the message)
+                check("rate for 2 channels", self.st.req.rate.unwrap_or(f64::NAN), MIN_RATE, MAX_RATE_2CH)?;
             }
             self.op(|d| d.chains(rx, tx))
         }
@@ -1095,7 +1102,7 @@ impl<B: Bus> Ad9361<B> {
     /// The sequence of `uhd_set_lo` on the same value (law L3c).
     pub fn set_lo(&mut self, dir: Dir, lo: LoHz) -> Result<Reached> {
         self.uhd_set_lo(dir, lo.as_f64())?;
-        Ok(self.rf_words[dir as usize].expect("a tuned LO has words").reached())
+        Ok(self.st.rf_words[dir as usize].expect("a tuned LO has words").reached())
     }
 
     parity! {
@@ -1157,12 +1164,12 @@ impl<B: Bus> Ad9361<B> {
             Test::Loopback => (0, 1),
         };
         self.op(|d| {
-            if d.staged.bist != Some(bist) {
-                d.staged.bist = Some(bist);
+            if d.st.staged.bist != Some(bist) {
+                d.st.staged.bist = Some(bist);
                 d.w(BIST, bist)?;
             }
-            if d.staged.loopback != Some(loopback) {
-                d.staged.loopback = Some(loopback);
+            if d.st.staged.loopback != Some(loopback) {
+                d.st.staged.loopback = Some(loopback);
                 d.w(LOOPBACK, loopback)?;
             }
             Ok(())
@@ -1262,13 +1269,13 @@ impl<B: Bus> Ad9361<B> {
         // UHD: "The order of the following process is EXTREMELY important."
         self.enter_alert()?;
         self.calibrate_charge_pumps()?;
-        self.tune_lo(Dir::Rx, self.lo[0])?;
-        self.tune_lo(Dir::Tx, self.lo[1])?;
+        self.tune_lo(Dir::Rx, self.st.lo[0])?;
+        self.tune_lo(Dir::Tx, self.st.lo[1])?;
         self.program_mixer_gm()?;
         self.program_gain_table()?;
         self.setup_gain_control()?;
-        self.bw_filter(Dir::Rx, self.rate)?;
-        self.bw_filter(Dir::Tx, self.rate)?;
+        self.bw_filter(Dir::Rx, self.st.rate)?;
+        self.bw_filter(Dir::Tx, self.st.rate)?;
         self.setup_adc()?;
         self.calibrate_bb_dc()?;
         self.calibrate_rf_dc()?;
@@ -1303,14 +1310,14 @@ impl<B: Bus> Ad9361<B> {
     fn after_calibrations(&mut self) -> Result<()> {
         self.w(0x18B, 0xAD)?;
         self.w(0x169, 0xCF)?;
-        self.cal_lo = self.lo;
+        self.st.cal_lo = self.st.lo;
         self.writes(&[(0x012, 0x02), (0x013, 0x01), (0x015, 0x04)])
     }
 
     /// UHD set_clock_rate(), past its range check.
     fn clock_rate(&mut self, rate: f64) -> Result<f64> {
-        if nearly_equal(rate, self.staged.rate) {
-            return Ok(self.rate);
+        if nearly_equal(rate, self.st.staged.rate) {
+            return Ok(self.st.rate);
         }
         // to SLEEP/WAIT (0x014 = 0) for the BBPLL change
         let state = self.ensm_state()?;
@@ -1323,18 +1330,18 @@ impl<B: Bus> Ad9361<B> {
             STATE_FDD => self.w(ENSM_CTRL, 0x00)?,
             s => return Err(Error::State(s)),
         }
-        let chains = (self.txfilt & 0xC0, self.rxfilt & 0xC0);
+        let chains = (self.st.txfilt & 0xC0, self.st.rxfilt & 0xC0);
         self.setup_rates(rate)?;
         self.enter_alert()?;
         self.calibrate_charge_pumps()?;
-        self.tune_lo(Dir::Rx, self.lo[0])?;
-        self.tune_lo(Dir::Tx, self.lo[1])?;
+        self.tune_lo(Dir::Rx, self.st.lo[0])?;
+        self.tune_lo(Dir::Tx, self.st.lo[1])?;
         self.program_mixer_gm()?;
         self.program_gain_table()?;
         self.setup_gain_control()?;
         self.reprogram_gains()?;
-        self.bw_filter(Dir::Rx, self.rate)?;
-        self.bw_filter(Dir::Tx, self.rate)?;
+        self.bw_filter(Dir::Rx, self.st.rate)?;
+        self.bw_filter(Dir::Tx, self.st.rate)?;
         self.setup_adc()?;
         self.calibrate_bb_dc()?;
         self.calibrate_rf_dc()?;
@@ -1342,11 +1349,11 @@ impl<B: Bus> Ad9361<B> {
         self.after_calibrations()?;
         if state == STATE_FDD {
             // back to FDD with the chains as they were (setup_rates enabled all)
-            self.txfilt = self.txfilt & 0x3F | chains.0;
-            self.rxfilt = self.rxfilt & 0x3F | chains.1;
-            self.writes(&[(0x002, self.txfilt), (0x003, self.rxfilt), (ENSM_CTRL, TO_FDD)])?;
+            self.st.txfilt = self.st.txfilt & 0x3F | chains.0;
+            self.st.rxfilt = self.st.rxfilt & 0x3F | chains.1;
+            self.writes(&[(0x002, self.st.txfilt), (0x003, self.st.rxfilt), (ENSM_CTRL, TO_FDD)])?;
         }
-        Ok(self.rate)
+        Ok(self.st.rate)
     }
 
     /// UHD set_active_chains(tx1, tx2, rx1, rx2), for a configuration: tx
@@ -1357,10 +1364,10 @@ impl<B: Bus> Ad9361<B> {
 
     /// `chains`, the calibration's need given.
     fn chains_with(&mut self, rx: Channels, tx: Channels, need: Need) -> Result<()> {
-        self.channels = [rx, tx];
+        self.st.channels = [rx, tx];
         let bits = |c: Channels| if c.contains(0) { CHAIN1 } else { 0 } | if c.contains(1) { CHAIN2 } else { 0 };
-        self.txfilt = self.txfilt & 0x3F | bits(tx);
-        self.rxfilt = self.rxfilt & 0x3F | bits(rx);
+        self.st.txfilt = self.st.txfilt & 0x3F | bits(tx);
+        self.st.rxfilt = self.st.rxfilt & 0x3F | bits(rx);
         let state = self.ensm_state()?;
         if state == STATE_FDD {
             self.w(ENSM_CTRL, TO_ALERT)?; // through the FDD flush state
@@ -1371,8 +1378,8 @@ impl<B: Bus> Ad9361<B> {
             // at the slowest ADC clock (10.56 MHz)
             self.poll_reg(ENSM_STATE, 0x0F, STATE_ALERT, 1)?;
         }
-        self.w(0x002, self.txfilt)?;
-        self.w(0x003, self.rxfilt)?;
+        self.w(0x002, self.st.txfilt)?;
+        self.w(0x003, self.st.rxfilt)?;
         if !tx.is_empty() {
             self.calibrate_tx_quadrature(need)?;
         }
@@ -1385,10 +1392,10 @@ impl<B: Bus> Ad9361<B> {
     /// UHD tune().
     fn tune(&mut self, dir: Dir, value: f64) -> Result<f64> {
         let d = dir as usize;
-        if nearly_equal(value, self.staged.lo[d]) {
-            return Ok(self.lo[d]);
+        if nearly_equal(value, self.st.staged.lo[d]) {
+            return Ok(self.st.lo[d]);
         }
-        let last_cal = self.cal_lo[d];
+        let last_cal = self.st.cal_lo[d];
         let not_in_alert = self.ensm_state()? != STATE_ALERT;
         if not_in_alert {
             self.w(ENSM_CTRL, TO_ALERT)?;
@@ -1400,11 +1407,11 @@ impl<B: Bus> Ad9361<B> {
         self.reprogram_gains()?;
         // also on a port or gain table change, however small the move
         // (module header, changes from UHD)
-        let rf_dc_stale = dir == Dir::Rx && self.rf_dc_at != self.gain_table.map(|band| (self.inputsel & 0x3F, band));
+        let rf_dc_stale = dir == Dir::Rx && self.st.rf_dc_at != self.st.gain_table.map(|band| (self.st.inputsel & 0x3F, band));
         // likewise a tx output port change with a tx channel on: the port
         // now in use was not the one judged
-        let tx_port_stale = dir == Dir::Tx && !self.channels[1].is_empty()
-            && self.tx_quad_port.is_some_and(|p| p != self.inputsel & 0x40);
+        let tx_port_stale = dir == Dir::Tx && !self.st.channels[1].is_empty()
+            && self.st.tx_quad_port.is_some_and(|p| p != self.st.inputsel & 0x40);
         if (last_cal - f).abs() > CAL_WINDOW || rf_dc_stale || tx_port_stale {
             match dir {
                 Dir::Rx => self.with_chains_on(Dir::Rx, |d| {
@@ -1414,20 +1421,20 @@ impl<B: Bus> Ad9361<B> {
                     d.w(0x18B, 0xAD) // rx BB DC tracking on
                 })?,
                 // no tx channel on: nothing transmits with it yet (U66)
-                Dir::Tx => self.calibrate_tx_quadrature(if self.channels[1].is_empty() { Need::Report } else { Need::Converge })?,
+                Dir::Tx => self.calibrate_tx_quadrature(if self.st.channels[1].is_empty() { Need::Report } else { Need::Converge })?,
             }
-            self.cal_lo[d] = f;
+            self.st.cal_lo[d] = f;
             self.w(0x169, 0xCF)?; // rx IQ tracking on
         }
         if not_in_alert {
             self.w(ENSM_CTRL, TO_FDD)?;
         }
-        Ok(self.lo[d])
+        Ok(self.st.lo[d])
     }
 
     /// UHD set_gain().
     fn gain(&mut self, dir: Dir, channel: usize, value: f64) -> Result<f64> {
-        self.gain[dir as usize][channel] = value;
+        self.st.gain[dir as usize][channel] = value;
         match dir {
             Dir::Rx => {
                 let index = (value as i32).clamp(0, MAX_RX_GAIN as i32);
@@ -1455,7 +1462,7 @@ impl<B: Bus> Ad9361<B> {
     /// The stored gains again (the gain table may have changed).
     fn reprogram_gains(&mut self) -> Result<()> {
         for (dir, ch) in [(Dir::Rx, 0), (Dir::Rx, 1), (Dir::Tx, 0), (Dir::Tx, 1)] {
-            self.gain(dir, ch, self.gain[dir as usize][ch])?;
+            self.gain(dir, ch, self.st.gain[dir as usize][ch])?;
         }
         Ok(())
     }
@@ -1465,7 +1472,7 @@ impl<B: Bus> Ad9361<B> {
         let bw = rf_bw.clamp(MIN_BANDWIDTH, MAX_BANDWIDTH);
         match dir {
             Dir::Rx => {
-                self.rx_bb_bw = self.calibrate_rx_bb_filter(bw)?;
+                self.st.rx_bb_bw = self.calibrate_rx_bb_filter(bw)?;
                 self.calibrate_rx_tia(bw)?;
             }
             Dir::Tx => {
@@ -1479,7 +1486,7 @@ impl<B: Bus> Ad9361<B> {
     /// The one-sided bandwidth of a filter for the RF bandwidth `rf_bw`: half
     /// of it, at most rate / 2, in [min, max] (each filter's range).
     fn bbbw(&self, rf_bw: f64, (min, max): (f64, f64)) -> f64 {
-        (rf_bw / 2.0).min(self.rate / 2.0).clamp(min, max)
+        (rf_bw / 2.0).min(self.st.rate / 2.0).clamp(min, max)
     }
 
     // -- clocks and rates ---------------------------------------------------------
@@ -1487,21 +1494,21 @@ impl<B: Bus> Ad9361<B> {
     /// UHD _setup_rates(): the filter stages for the rate band, the BBPLL for
     /// f_adc = rate x D_rx, the DAC divider, the FIRs.
     fn setup_rates(&mut self, rate: f64) -> Result<()> {
-        self.staged.rate = rate;
+        self.st.staged.rate = Some(rate);
         let all = CHAIN1 | CHAIN2; // every chain on for the calibrations
         let (rx, tx, fir) = filters(rate);
-        (self.rxfilt, self.txfilt, self.fir) = (all | rx, all | tx, Some(fir));
+        (self.st.rxfilt, self.st.txfilt, self.st.fir) = (all | rx, all | tx, Some(fir));
         let d_rx = rate_change(rx) as f64;
         let adc = self.adc_clock(rate * d_rx)?;
         let dac = if adc > DAC_MAX {
-            self.bbpll |= 0x08; // DAC clock = ADC clock / 2
+            self.st.bbpll |= 0x08; // DAC clock = ADC clock / 2
             adc / 2.0
         } else {
-            self.bbpll &= 0xF7;
+            self.st.bbpll &= 0xF7;
             adc
         };
-        self.writes(&[(0x002, self.txfilt), (0x003, self.rxfilt), (0x004, self.inputsel), (0x00A, self.bbpll)])?;
-        self.rate = adc / d_rx;
+        self.writes(&[(0x002, self.st.txfilt), (0x003, self.st.rxfilt), (0x004, self.st.inputsel), (0x00A, self.st.bbpll)])?;
+        self.st.rate = adc / d_rx;
         // the FIRs compute 16 taps per clock: 16 x (clock / rate) taps, at most
         // 128 (UG-671); the tx FIR's 64-tap limit applies at x1, never used
         let tx_taps = num_taps(16 * (dac / rate + 0.5) as usize);
@@ -1512,10 +1519,10 @@ impl<B: Bus> Ad9361<B> {
 
     /// UHD _tune_bbvco(): the BBPLL for ADC clock `f`; the ADC clock reached.
     fn adc_clock(&mut self, f: f64) -> Result<f64> {
-        if nearly_equal(f, self.staged.adc) {
-            return Ok(self.adc_freq);
+        if nearly_equal(f, self.st.staged.adc) {
+            return Ok(self.st.adc_freq);
         }
-        self.staged.adc = f;
+        self.st.staged.adc = Some(f);
         let range = Error::Range { what: "ADC clock", value: f, min: BB_VCO_MIN / 64.0, max: BB_VCO_MAX / 2.0 };
         let words = BbWords::for_adc(f).ok_or(range)?;
         let BbWords { nint, nfrac, k } = words;
@@ -1541,11 +1548,11 @@ impl<B: Bus> Ad9361<B> {
         // wait for lock (0x05E bit 7): UHD checks 1001 times, 2 ms apart
         self.writes(&[(0x03F, 0x05), (0x03F, 0x01), (0x04C, 0x86), (0x04D, 0x01), (0x04D, 0x05)])?;
         self.poll_reg(0x05E, 0x80, 0x80, uhd_limit(1001, 2))?;
-        self.bbpll = self.bbpll & 0xF8 | k;
-        self.bb_words = Some(words);
-        self.bbpll_freq = actual;
-        self.adc_freq = actual / (1 << k) as f64;
-        Ok(self.adc_freq)
+        self.st.bbpll = self.st.bbpll & 0xF8 | k;
+        self.st.bb_words = Some(words);
+        self.st.bbpll_freq = actual;
+        self.st.adc_freq = actual / (1 << k) as f64;
+        Ok(self.st.adc_freq)
     }
 
     /// UHD _program_fir_filter() for both chains of `dir`, with the
@@ -1600,7 +1607,7 @@ impl<B: Bus> Ad9361<B> {
         let lo = actual_vco / div;
         // the tx registers are the rx ones + 0x40
         let o = 0x40 * dir as u16;
-        self.staged.lo[dir as usize] = value;
+        self.st.staged.lo[dir as usize] = Some(value);
         // The port by the LO these words reach, not by the request (UHD
         // chooses it from the request): a request within half a step below
         // an edge reaches the edge, and the board's band switches
@@ -1613,19 +1620,19 @@ impl<B: Bus> Ad9361<B> {
                     RxBand::B => 0x0C,
                     RxBand::A => 0x03,
                 };
-                self.inputsel = self.inputsel & 0xC0 | port;
-                self.vcodivs = self.vcodivs & 0xF0 | k;
+                self.st.inputsel = self.st.inputsel & 0xC0 | port;
+                self.st.vcodivs = self.st.vcodivs & 0xF0 | k;
             }
             Dir::Tx => {
                 // output port (0x004 bit 6): 1 B, 0 A
-                self.inputsel = match words.tx_band() {
-                    TxBand::B => self.inputsel | 0x40,
-                    TxBand::A => self.inputsel & 0xBF,
+                self.st.inputsel = match words.tx_band() {
+                    TxBand::B => self.st.inputsel | 0x40,
+                    TxBand::A => self.st.inputsel & 0xBF,
                 };
-                self.vcodivs = self.vcodivs & 0x0F | k << 4;
+                self.st.vcodivs = self.st.vcodivs & 0x0F | k << 4;
             }
         }
-        self.w(0x004, self.inputsel)?;
+        self.w(0x004, self.st.inputsel)?;
         self.setup_synth(o, actual_vco)?;
         self.writes(&[
             (0x233 + o, nfrac as u8),
@@ -1633,13 +1640,13 @@ impl<B: Bus> Ad9361<B> {
             (0x235 + o, (nfrac >> 16) as u8),
             (0x232 + o, (nint >> 8) as u8),
             (0x231 + o, nint as u8),
-            (0x005, self.vcodivs), // VCO dividers 2^(k + 1): rx bits 3:0, tx 7:4
+            (0x005, self.st.vcodivs), // VCO dividers 2^(k + 1): rx bits 3:0, tx 7:4
         ])?;
         // 2 ms to lock (UHD), then the lock bit (0x247 bit 1), polled (ADI)
         self.wait_ms(2)?;
         self.poll_reg(0x247 + o, 0x02, 0x02, PLL_LOCK_MS)?;
-        self.lo[dir as usize] = lo;
-        self.rf_words[dir as usize] = Some(words);
+        self.st.lo[dir as usize] = lo;
+        self.st.rf_words[dir as usize] = Some(words);
         Ok(lo)
     }
 
@@ -1691,11 +1698,11 @@ impl<B: Bus> Ad9361<B> {
     /// UHD _program_gain_table(): the rx LO's band's table, if not loaded;
     /// rows 77 .. 90 zero.
     fn program_gain_table(&mut self) -> Result<()> {
-        let band = GainBand::of(self.lo[0]);
-        if self.gain_table == Some(band) {
+        let band = GainBand::of(self.st.lo[0]);
+        if self.st.gain_table == Some(band) {
             return Ok(());
         }
-        self.gain_table = Some(band);
+        self.st.gain_table = Some(band);
         let table = band.table();
         self.w(0x137, 0x1A)?; // table clock on
         for index in 0..91u8 {
@@ -1738,8 +1745,8 @@ impl<B: Bus> Ad9361<B> {
     fn calibrate_rx_bb_filter(&mut self, rf_bw: f64) -> Result<f64> {
         let bbbw = self.bbbw(rf_bw, RX_BB_BBBW);
         let tune_clk = 1.4 * bbbw * 2.0 * PI / LN_2;
-        self.rx_tune_div = c_u16((self.bbpll_freq / tune_clk).ceil()).min(511);
-        self.bbftune_config = self.bbftune_config & 0xFE | (self.rx_tune_div >> 8) as u8 & 1;
+        self.st.rx_tune_div = c_u16((self.st.bbpll_freq / tune_clk).ceil()).min(511);
+        self.st.bbftune_config = self.st.bbftune_config & 0xFE | (self.st.rx_tune_div >> 8) as u8 & 1;
         // bbbw in whole MHz (0x1FB) and the fraction in 7.8125 kHz steps (0x1FC)
         let mhz = bbbw / 1e6;
         let frac = (mhz - mhz.floor()) * 1000.0 / 7.8125;
@@ -1747,8 +1754,8 @@ impl<B: Bus> Ad9361<B> {
         self.writes(&[
             (0x1FB, c_u8(mhz)),
             (0x1FC, khz),
-            (0x1F8, self.rx_tune_div as u8), // tune divider bits 7:0; bit 8 in 0x1F9 bit 0
-            (0x1F9, self.bbftune_config),
+            (0x1F8, self.st.rx_tune_div as u8), // tune divider bits 7:0; bit 8 in 0x1F9 bit 0
+            (0x1F9, self.st.bbftune_config),
             (0x1D5, 0x3F), // rx mix voltage (UHD: "only change with apps engineer help")
             (0x1C0, 0x03),
             (0x1E2, 0x02), // rx1, rx2 filter tuners on
@@ -1794,10 +1801,10 @@ impl<B: Bus> Ad9361<B> {
     fn calibrate_tx_bb_filter(&mut self, rf_bw: f64) -> Result<()> {
         let bbbw = self.bbbw(rf_bw, TX_BB_BBBW);
         let tune_clk = 1.6 * bbbw * 2.0 * PI / LN_2;
-        let div = c_u16((self.bbpll_freq / tune_clk).ceil()).min(511);
-        self.bbftune_mode = self.bbftune_mode & 0xFE | (div >> 8) as u8 & 1;
+        let div = c_u16((self.st.bbpll_freq / tune_clk).ceil()).min(511);
+        self.st.bbftune_mode = self.st.bbftune_mode & 0xFE | (div >> 8) as u8 & 1;
         // divider bits 7:0 (0x0D6), bit 8 (0x0D7 bit 0); tuner on (0x0CA)
-        self.writes(&[(0x0D6, div as u8), (0x0D7, self.bbftune_mode), (0x0CA, 0x22)])?;
+        self.writes(&[(0x0D6, div as u8), (0x0D7, self.st.bbftune_mode), (0x0CA, 0x22)])?;
         self.calibrate(CAL_TX_BB, uhd_limit(101, 1))?;
         self.w(0x0CA, 0x26) // tuner off
     }
@@ -1842,10 +1849,10 @@ impl<B: Bus> Ad9361<B> {
     /// kept operation for operation.
     fn setup_adc(&mut self) -> Result<()> {
         // the rx filter's bandwidth as tuned: f_bbpll / div x ln 2 / (1.4 x 2 pi), MHz
-        let bbbw_mhz = ((self.bbpll_freq / 1e6) / self.rx_tune_div as f64 * LN_2 / (1.4 * 2.0 * PI)).clamp(0.20, 28.0);
+        let bbbw_mhz = ((self.st.bbpll_freq / 1e6) / self.st.rx_tune_div as f64 * LN_2 / (1.4 * 2.0 * PI)).clamp(0.20, 28.0);
         let [c3_msb, c3_lsb, r2346] = self.read_regs([0x1EB, 0x1EC, 0x1E6])?;
         let (c3_msb, c3_lsb, r2346) = ((c3_msb & 0x3F) as f64, (c3_lsb & 0x7F) as f64, r2346 & 0x07);
-        let fsadc = self.adc_freq / 1e6;
+        let fsadc = self.st.adc_freq / 1e6;
         // 1 / (2 pi x 1.4 bbbw x R x C), the filter's RC against the corner,
         // derated by 1 % per MHz above 18 MHz
         let r = (18300 * r2346 as i32) as f64;
@@ -1857,7 +1864,7 @@ impl<B: Bus> Ad9361<B> {
         };
         let scale_res = (1.0 / rc).sqrt();
         let scale_cap = (1.0 / rc).sqrt();
-        let scale_snr = if self.adc_freq < 80e6 { 1.0 } else { 1.584893192 }; // +2 dB = 10^0.2
+        let scale_snr = if self.st.adc_freq < 80e6 { 1.0 } else { 1.584893192 }; // +2 dB = 10^0.2
         let maxsnr = 4.0; // 640 / 160 (an integer division in UHD)
         let s = (maxsnr * fsadc / 640.0).sqrt().min(1.0);
         let slope = 0.98 + 0.02 * ((640.0 / fsadc) / maxsnr).max(1.0);
@@ -1915,11 +1922,11 @@ impl<B: Bus> Ad9361<B> {
     /// wait count, tracking off; UHD checks 201 times, 50 ms apart; then RF DC
     /// tracking on.
     fn calibrate_rf_dc(&mut self) -> Result<()> {
-        let counts = if self.lo[0] < 4e9 { [0x32, 0x24, 0x05] } else { [0x28, 0x34, 0x06] };
+        let counts = if self.st.lo[0] < 4e9 { [0x32, 0x24, 0x05] } else { [0x28, 0x34, 0x06] };
         self.writes(&[(0x186, counts[0]), (0x187, counts[1]), (0x188, counts[2])])?;
         self.writes(&[(0x185, 0x20), (0x18B, 0x83), (0x189, 0x30)])?;
         self.calibrate(CAL_RF_DC, uhd_limit(201, 50))?;
-        self.rf_dc_at = self.gain_table.map(|band| (self.inputsel & 0x3F, band));
+        self.st.rf_dc_at = self.st.gain_table.map(|band| (self.st.inputsel & 0x3F, band));
         self.w(0x18B, 0x8D)
     }
 
@@ -1929,8 +1936,8 @@ impl<B: Bus> Ad9361<B> {
     /// UHD checks 1001 times, 5 ms apart.
     fn calibrate_rx_quadrature(&mut self) -> Result<()> {
         self.writes(&[(0x168, 0x03), (0x16E, 0x25), (0x16A, 0x75), (0x16B, 0x95), (0x057, 0x33), (0x169, 0xC0)])?;
-        let tx = self.lo[1];
-        self.tune_lo(Dir::Tx, self.lo[0] + self.rx_bb_bw / 2.0)?;
+        let tx = self.st.lo[1];
+        self.tune_lo(Dir::Tx, self.st.lo[0] + self.st.rx_bb_bw / 2.0)?;
         self.calibrate(CAL_RX_QUAD, uhd_limit(1001, 5))?;
         self.w(0x057, 0x30)?; // tx mixers on
         self.tune_lo(Dir::Tx, tx)?;
@@ -1951,11 +1958,11 @@ impl<B: Bus> Ad9361<B> {
     fn with_chains_on(&mut self, dir: Dir, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let all = CHAIN1 | CHAIN2;
         let mut off: Vec<(u16, u8)> = Vec::with_capacity(2);
-        if dir == Dir::Tx && self.txfilt & all != all {
-            off.push((0x002, self.txfilt));
+        if dir == Dir::Tx && self.st.txfilt & all != all {
+            off.push((0x002, self.st.txfilt));
         }
-        if self.rxfilt & all != all {
-            off.push((0x003, self.rxfilt));
+        if self.st.rxfilt & all != all {
+            off.push((0x003, self.st.rxfilt));
         }
         for &(reg, filt) in &off {
             self.w(reg, filt | all)?;
@@ -1974,14 +1981,14 @@ impl<B: Bus> Ad9361<B> {
     /// (`tx_quadrature_miss`).
     fn calibrate_tx_quadrature(&mut self, need: Need) -> Result<()> {
         self.check(ENSM_STATE, 0x0F, STATE_ALERT)?;
-        self.tx_quad_miss = None;
-        let in_use = self.inputsel & 0x40;
-        let on = if self.channels[1].is_empty() { Channels::BOTH } else { self.channels[1] };
+        self.st.tx_quad_miss = None;
+        let in_use = self.st.inputsel & 0x40;
+        let on = if self.st.channels[1].is_empty() { Channels::BOTH } else { self.st.channels[1] };
         self.with_chains_on(Dir::Tx, |d| {
             d.w(0x169, 0xC0)?;
-            let inputsel = d.inputsel;
-            for port in [d.inputsel & 0xBF, d.inputsel | 0x40] {
-                d.inputsel = port;
+            let inputsel = d.st.inputsel;
+            for port in [d.st.inputsel & 0xBF, d.st.inputsel | 0x40] {
+                d.st.inputsel = port;
                 d.w(0x004, port)?;
                 let judged = need == Need::Converge && port & 0x40 == in_use;
                 let status = d.tx_quadrature_routine(on, judged)?;
@@ -1991,13 +1998,13 @@ impl<B: Bus> Ad9361<B> {
                         return Err(Error::TxQuadCal { port, status });
                     }
                     let why = if need == Need::Report { Unjudged::NothingTransmits } else { Unjudged::OtherPort };
-                    d.tx_quad_miss.get_or_insert(TxQuadMiss { port, status, why });
+                    d.st.tx_quad_miss.get_or_insert(TxQuadMiss { port, status, why });
                 }
             }
-            d.inputsel = inputsel;
+            d.st.inputsel = inputsel;
             d.w(0x004, inputsel)?;
             if need == Need::Converge {
-                d.tx_quad_port = Some(in_use);
+                d.st.tx_quad_port = Some(in_use);
             }
             Ok(())
         })
@@ -2019,9 +2026,9 @@ impl<B: Bus> Ad9361<B> {
         self.w(0x0A3, reg0a3 & 0x3F | nco)?;
         // tone = rate x FIR factor x (NCO + 1) / 32 x 2; the rx filter
         // passes rate / 2, within [200 kHz, 28 MHz]
-        let fir = self.fir.expect("init sets a rate before any TX quadrature calibration");
-        let tone = self.rate * fir.factor() as f64 * ((nco >> 6) + 1) as f64 / 32.0 * 2.0;
-        let bandwidth = (self.rate / 2.0).clamp(0.20e6, 28e6);
+        let fir = self.st.fir.expect("init sets a rate before any TX quadrature calibration");
+        let tone = self.st.rate * fir.factor() as f64 * ((nco >> 6) + 1) as f64 / 32.0 * 2.0;
+        let bandwidth = (self.st.rate / 2.0).clamp(0.20e6, 28e6);
         if tone > bandwidth {
             return Err(Error::CalTone { tone, bandwidth });
         }
@@ -2032,7 +2039,7 @@ impl<B: Bus> Ad9361<B> {
             (0x0A5, 0x01), // magnitude thresholds
             (0x0A6, 0x01),
             // gain table index giving TIA index 1, LPF index 0 in the band's table
-            (0x0AA, if self.lo[0] < 1300e6 { 0x22 } else { 0x25 }),
+            (0x0AA, if self.st.lo[0] < 1300e6 { 0x22 } else { 0x25 }),
             (0x0A4, 0xF0), // setting count
             (0x0AE, 0x00), // LPF gain index (split mode)
         ])?;
@@ -2197,7 +2204,7 @@ fn check(what: &'static str, value: f64, min: f64, max: f64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::mock::{settled, Access, Mock};
+    use super::mock::{settled, Access, Chip, Mock};
     use super::*;
 
     #[test]
@@ -2256,7 +2263,7 @@ mod tests {
 
     #[test]
     fn rate_bands_keep_adis_clock_limits() {
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let mut d = Chip::init(Mock::settled()).unwrap();
         let mut rates: Vec<f64> = RATE_EDGES.to_vec();
         let mut r = MIN_RATE;
         while r <= MAX_RATE {
@@ -2264,7 +2271,7 @@ mod tests {
             r *= 1.003;
         }
         for &rate in &rates {
-            d.setup_rates(rate).unwrap();
+            d.on().setup_rates(rate).unwrap();
             let v = clock_violations(d.bbpll_freq, d.adc_freq, d.bbpll & 0x08 != 0, d.rxfilt, d.txfilt);
             assert!(v.is_empty(), "{rate}: {v:?}");
         }
@@ -2296,8 +2303,8 @@ mod tests {
         // at the ADC clock, D_rx / 2 with the DAC at half of it
         let mut rate = MIN_RATE;
         while rate <= MAX_RATE {
-            let mut d = Ad9361::init(Mock::settled()).unwrap();
-            d.setup_rates(rate).unwrap();
+            let mut d = Chip::init(Mock::settled()).unwrap();
+            d.on().setup_rates(rate).unwrap();
             let (d_rx, d_tx) = (rate_change(d.rxfilt), rate_change(d.txfilt));
             let half = d.bbpll & 0x08 != 0;
             assert_eq!(half, d.adc_freq > DAC_MAX, "{rate}");
@@ -2309,8 +2316,8 @@ mod tests {
             rate *= 1.07;
         }
         for rate in RATE_EDGES {
-            let mut d = Ad9361::init(Mock::settled()).unwrap();
-            d.setup_rates(rate).unwrap();
+            let mut d = Chip::init(Mock::settled()).unwrap();
+            d.on().setup_rates(rate).unwrap();
             let half = d.bbpll & 0x08 != 0;
             assert_eq!(rate_change(d.txfilt) * if half { 2 } else { 1 }, rate_change(d.rxfilt), "{rate}");
         }
@@ -2347,10 +2354,10 @@ mod tests {
     fn rf_pll_lock_is_polled() {
         // UHD's 2 ms wait, then the lock bit polled for up to PLL_LOCK_MS
         let mut m = Mock::settled();
-        let mut d = Ad9361::init(&mut m).unwrap();
-        d.bus().log.clear();
-        d.uhd_set_lo(Dir::Tx, 2.4e9).unwrap();
-        let log = &d.bus().log;
+        let mut d = Chip::init(&mut m).unwrap();
+        d.bus.log.clear();
+        d.on().uhd_set_lo(Dir::Tx, 2.4e9).unwrap();
+        let log = &d.bus.log;
         let at = log.iter().position(|a| *a == Access::Read { reg: 0x287, value: 0x02 }).unwrap();
         assert_eq!(log[at - 1], Access::Wait { us: 2000 });
         assert_eq!(log[at + 1], Access::Poll { mask: 0x02, want: 0x02, ms: PLL_LOCK_MS, ok: true });
@@ -2359,23 +2366,23 @@ mod tests {
     #[test]
     fn realisable_bandwidths_reach_every_filter_exactly() {
         assert_eq!((MIN_RX_BANDWIDTH, MAX_RX_BANDWIDTH, MIN_TX_BANDWIDTH, MAX_TX_BANDWIDTH), (0.8e6, 56e6, 1.08e6, 40e6));
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
-        d.uhd_set_rate(MAX_RATE).unwrap();
+        let mut d = Chip::init(Mock::settled()).unwrap();
+        d.on().uhd_set_rate(MAX_RATE).unwrap();
         let filters = [[RX_BB_BBBW, RX_TIA_BBBW], [TX_BB_BBBW, TX_SECONDARY_BBBW]];
         let limits = [(MIN_RX_BANDWIDTH, MAX_RX_BANDWIDTH), (MIN_TX_BANDWIDTH, MAX_TX_BANDWIDTH)];
         for (filters, (min, max)) in filters.into_iter().zip(limits) {
             for bw in [min, (min + max) / 2.0, max] {
-                assert!(filters.iter().all(|&f| d.bbbw(bw, f) == bw / 2.0), "{bw}");
+                assert!(filters.iter().all(|&f| d.on().bbbw(bw, f) == bw / 2.0), "{bw}");
             }
             // negative control: just outside, some filter is clamped
             for bw in [min - 1.0, max + 1.0] {
-                assert!(filters.iter().any(|&f| d.bbbw(bw, f) != bw / 2.0), "{bw}");
+                assert!(filters.iter().any(|&f| d.on().bbbw(bw, f) != bw / 2.0), "{bw}");
             }
         }
         // and the rate clips: a bandwidth above it is not set as asked
-        d.uhd_set_rate(10e6).unwrap();
-        assert_eq!(d.bbbw(10e6, RX_TIA_BBBW), 5e6);
-        assert_ne!(d.bbbw(10e6 + 2.0, RX_TIA_BBBW), (10e6 + 2.0) / 2.0);
+        d.on().uhd_set_rate(10e6).unwrap();
+        assert_eq!(d.on().bbbw(10e6, RX_TIA_BBBW), 5e6);
+        assert_ne!(d.on().bbbw(10e6 + 2.0, RX_TIA_BBBW), (10e6 + 2.0) / 2.0);
     }
 
     /// Law L3c (h6-design 4): a typed call is the UHD-parity call on its
@@ -2390,9 +2397,9 @@ mod tests {
     /// every gain index and every attenuation on both channels.
     #[test]
     fn typed_calls_are_the_uhd_calls() {
-        let (mut typed, mut uhd) = (Ad9361::init(Mock::settled()).unwrap(), Ad9361::init(Mock::settled()).unwrap());
-        let same = |what: String, typed: &mut Ad9361<Mock>, uhd: &mut Ad9361<Mock>| {
-            let (t, u) = (std::mem::take(&mut typed.bus().log), std::mem::take(&mut uhd.bus().log));
+        let (mut typed, mut uhd) = (Chip::init(Mock::settled()).unwrap(), Chip::init(Mock::settled()).unwrap());
+        let same = |what: String, typed: &mut Chip, uhd: &mut Chip| {
+            let (t, u) = (std::mem::take(&mut typed.bus.log), std::mem::take(&mut uhd.bus.log));
             assert!(!t.is_empty() || what.contains("again"), "{what}: no access");
             assert_eq!(t, u, "{what}");
         };
@@ -2426,8 +2433,8 @@ mod tests {
         let mut last = [0u64; 2];
         for &f in &los {
             for dir in [Dir::Rx, Dir::Tx] {
-                let r = typed.set_lo(dir, LoHz::new(f).unwrap()).unwrap();
-                let lo = uhd.uhd_set_lo(dir, f as f64).unwrap();
+                let r = typed.on().set_lo(dir, LoHz::new(f).unwrap()).unwrap();
+                let lo = uhd.on().uhd_set_lo(dir, f as f64).unwrap();
                 let again = if f.abs_diff(last[dir as usize]) < 1 { " again" } else { "" };
                 same(format!("{dir:?} LO {f}{again}"), &mut typed, &mut uhd);
                 if again.is_empty() {
@@ -2444,10 +2451,10 @@ mod tests {
 
         // the rates (the edges are whole hertz)
         for rate in RATE_EDGES {
-            let r = typed.set_rate(RateHz::new(rate as u64).unwrap()).unwrap();
-            let reached = uhd.uhd_set_rate(rate).unwrap();
+            let r = typed.on().set_rate(RateHz::new(rate as u64).unwrap()).unwrap();
+            let reached = uhd.on().uhd_set_rate(rate).unwrap();
             same(format!("rate {rate}"), &mut typed, &mut uhd);
-            let regs = typed.bus().regs;
+            let regs = typed.bus.regs;
             let [rxfilt, bbpll, f2, f1, f0, nint] = [0x003, 0x00A, 0x041, 0x042, 0x043, 0x044].map(|a| regs[a]);
             let n = nint as u128 * BB_MOD as u128 + ((f2 as u128) << 16 | (f1 as u128) << 8 | f0 as u128);
             let den = BB_MOD as u64 * (1 << (bbpll & 7)) * rate_change(rxfilt) as u64;
@@ -2458,13 +2465,13 @@ mod tests {
         // the gains
         for ch in Ch::ALL {
             for i in 0..=76 {
-                typed.set_rx_gain(ch, RxGainIndex::new(i).unwrap()).unwrap();
-                uhd.uhd_set_gain(Dir::Rx, ch.index(), i as f64).unwrap();
+                typed.on().set_rx_gain(ch, RxGainIndex::new(i).unwrap()).unwrap();
+                uhd.on().uhd_set_gain(Dir::Rx, ch.index(), i as f64).unwrap();
                 same(format!("rx {ch:?} gain index {i}"), &mut typed, &mut uhd);
             }
             for w in (0..=359).rev() {
-                typed.set_tx_atten(ch, TxAtten::new(w).unwrap()).unwrap();
-                uhd.uhd_set_gain(Dir::Tx, ch.index(), MAX_TX_GAIN - w as f64 / 4.0).unwrap();
+                typed.on().set_tx_atten(ch, TxAtten::new(w).unwrap()).unwrap();
+                uhd.on().uhd_set_gain(Dir::Tx, ch.index(), MAX_TX_GAIN - w as f64 / 4.0).unwrap();
                 same(format!("tx {ch:?} attenuation word {w}"), &mut typed, &mut uhd);
             }
         }
@@ -2480,7 +2487,7 @@ mod tests {
             assert!(matches!(ProductId::parse(v), Err(Error::ProductId(p)) if p == v & 0xF8), "{v:#04x}");
         }
         let rev3 = |reg, regs: &[u8; 1024]| if reg == 0x037 { 0x0B } else { settled(reg, regs) };
-        assert!(Ad9361::init(Mock::new(rev3)).is_ok(), "revision 3 brought up");
+        assert!(Chip::init(Mock::new(rev3)).is_ok(), "revision 3 brought up");
     }
 
     #[test]
@@ -2489,8 +2496,8 @@ mod tests {
         // as many taps as its clocks allow: the table's choice is never
         // fewer (x4: 128 at D 32 and 48; x2: 64 at the least)
         for rate in RATE_EDGES {
-            let mut d = Ad9361::init(Mock::settled()).unwrap();
-            d.setup_rates(rate).unwrap();
+            let mut d = Chip::init(Mock::settled()).unwrap();
+            d.on().setup_rates(rate).unwrap();
             let (adc, fir) = (d.adc_freq, d.fir.unwrap());
             let dac = if d.bbpll & 0x08 != 0 { adc / 2.0 } else { adc };
             for clock in [dac, adc] {
@@ -2504,13 +2511,13 @@ mod tests {
     fn lo_formula_lands_within_half_a_step() {
         // f_lo within half a fractional step of the request, on either side:
         // 80 MHz / 8388593 / div / 2 (UHD 3.15: up to a step below)
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let mut d = Chip::init(Mock::settled()).unwrap();
         for f in [MIN_LO, 100e6, 433.92e6, 2.4e9, 5.8e9, MAX_LO] {
-            let lo = d.tune_lo(Dir::Rx, f).unwrap();
+            let lo = d.on().tune_lo(Dir::Rx, f).unwrap();
             let div = (2 << (d.vcodivs & 0x0F)) as f64;
             assert!((f - lo).abs() <= RF_REF / RF_MOD as f64 / div / 2.0 + 1e-6, "{f}: {lo}");
         }
-        assert!(matches!(d.tune_lo(Dir::Rx, 6.001e9), Err(Error::Range { .. })));
+        assert!(matches!(d.on().tune_lo(Dir::Rx, 6.001e9), Err(Error::Range { .. })));
     }
 
     /// `f` as the exact binary fraction an f64 holds: (m, s) with
@@ -2575,15 +2582,15 @@ mod tests {
     /// reported is the words' to within floating point.
     #[test]
     fn rf_pll_words_are_the_nearest_to_the_request() {
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let mut d = Chip::init(Mock::settled()).unwrap();
         let edges = [93.75e6, 187.5e6, 375e6, 750e6, 1.5e9, 3e9, MIN_LO, MAX_LO];
         let fs = requests(MIN_LO, MAX_LO, 997_331.0, &edges, RF_REF / 64.0);
         assert!(fs.len() > 25_000);
         for f in fs {
             for dir in [Dir::Rx, Dir::Tx] {
-                let lo = d.tune_lo(dir, f).unwrap();
+                let lo = d.on().tune_lo(dir, f).unwrap();
                 let o = 0x40 * dir as usize;
-                let r = &d.bus().regs;
+                let r = &d.bus.regs;
                 let nfrac = r[0x233 + o] as i128 | (r[0x234 + o] as i128) << 8 | (r[0x235 + o] as i128) << 16;
                 let nint = r[0x231 + o] as i128 | ((r[0x232 + o] & 0x07) as i128) << 8;
                 let k = r[0x005] >> (4 * dir as u8) & 0x0F;
@@ -2594,7 +2601,7 @@ mod tests {
                 assert_nearest(f, n, div, RF_REF as i128, RF_MOD as i128);
                 let words = RF_REF * n as f64 / RF_MOD as f64 / div as f64;
                 assert!((lo - words).abs() <= 1e-5, "{f}: reported {lo}, the words' {words}");
-                d.bus().log.clear();
+                d.bus.log.clear();
             }
         }
     }
@@ -2603,13 +2610,13 @@ mod tests {
     /// clock asked for, over the ADC range.
     #[test]
     fn bbpll_words_are_the_nearest_to_the_request() {
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let mut d = Chip::init(Mock::settled()).unwrap();
         let edges = [BB_VCO_MIN / 32.0, BB_VCO_MAX / 32.0, BB_VCO_MIN / 16.0, BB_VCO_MAX / 8.0, BB_VCO_MAX / 4.0, BB_VCO_MAX / 2.0, 491.52e6, 245.76e6];
         let fs = requests(MIN_ADC_CLK, MAX_ADC_CLK, 99_991.0, &edges, BB_REF / 64.0);
         for f in fs {
-            d.staged.adc = f64::NAN;
-            let adc = d.adc_clock(f).unwrap();
-            let r = &d.bus().regs;
+            d.staged.adc = None;
+            let adc = d.on().adc_clock(f).unwrap();
+            let r = &d.bus.regs;
             let nfrac = r[0x043] as i128 | (r[0x042] as i128) << 8 | (r[0x041] as i128) << 16;
             let nint = r[0x044] as i128;
             let div = 1i128 << (d.bbpll & 7);
@@ -2618,7 +2625,7 @@ mod tests {
             assert_nearest(f, n, div, BB_REF as i128, BB_MOD as i128);
             let words = BB_REF * n as f64 / BB_MOD as f64 / div as f64;
             assert!((adc - words).abs() <= 1e-6, "{f}: reported {adc}, the words' {words}");
-            d.bus().log.clear();
+            d.bus.log.clear();
         }
     }
 
@@ -2630,23 +2637,23 @@ mod tests {
     /// bandwidth to the registers' 7.8125 kHz step (x 2).
     #[test]
     fn the_rx_read_back_is_what_was_set() {
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
-        let back = |d: &mut Ad9361<Mock>| { let r = &d.bus().regs; rx_from_registers(RX_REGS.map(|a| r[a.get() as usize])).unwrap() };
+        let mut d = Chip::init(Mock::settled()).unwrap();
+        let back = |d: &mut Chip| { let r = &d.bus.regs; rx_from_registers(RX_REGS.map(|a| r[a.get() as usize])).unwrap() };
         for f in [MIN_LO, 93.75e6, 433.92e6, 806e6, 1.5e9, 2.45e9, 3.611e9, 5.8e9, MAX_LO, 1_234_567_891.0] {
-            let lo = d.tune_lo(Dir::Rx, f).unwrap();
+            let lo = d.on().tune_lo(Dir::Rx, f).unwrap();
             assert_eq!(back(&mut d).lo_hz, lo, "{f}");
             // the tx synthesizer is another one: the rx read-back keeps
-            d.tune_lo(Dir::Tx, (f + 10e6).min(MAX_LO - 1e6)).unwrap();
+            d.on().tune_lo(Dir::Tx, (f + 10e6).min(MAX_LO - 1e6)).unwrap();
             assert_eq!(back(&mut d).lo_hz, lo, "{f} after a tx tune");
         }
         for (g0, g1) in [(0.0, 76.0), (60.0, 31.0)] {
-            d.uhd_set_gain(Dir::Rx, 0, g0).unwrap();
-            d.uhd_set_gain(Dir::Rx, 1, g1).unwrap();
+            d.on().uhd_set_gain(Dir::Rx, 0, g0).unwrap();
+            d.on().uhd_set_gain(Dir::Rx, 1, g1).unwrap();
             assert_eq!(back(&mut d).gain_db, [g0, g1]);
         }
-        d.uhd_set_rate(61.44e6).unwrap();
+        d.on().uhd_set_rate(61.44e6).unwrap();
         for bw in [1e6, 5e6, 20e6, 30.72e6, 56e6] {
-            let set = d.set_bandwidth(Dir::Rx, bw).unwrap();
+            let set = d.on().set_bandwidth(Dir::Rx, bw).unwrap();
             let got = back(&mut d).bandwidth_hz;
             assert!((got - set).abs() <= 2.0 * 7812.5, "{bw}: set {set}, read back {got}");
         }
@@ -2655,7 +2662,7 @@ mod tests {
 
     #[test]
     fn the_rate_read_back_is_the_rate_reached() {
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let mut d = Chip::init(Mock::settled()).unwrap();
         let edges = [MIN_RATE, MIN_ADC_CLK / 32.0, MIN_ADC_CLK / 16.0, MAX_DAC_CLK / 16.0, 23e6, MAX_ADC_CLK / 16.0, MAX_ADC_CLK / 12.0, MAX_RATE];
         let mut rates: Vec<f64> = (0..62).map(|k| MIN_RATE + k as f64 * 999_983.0).filter(|&r| r <= MAX_RATE).collect();
         for e in edges {
@@ -2663,11 +2670,11 @@ mod tests {
         }
         rates.extend([1_000_500.0, 7_654_321.0, 12_500_623.0, 30.72e6]);
         for &rate in &rates {
-            let reached = d.uhd_set_rate(rate).unwrap();
-            let r = &d.bus().regs;
+            let reached = d.on().uhd_set_rate(rate).unwrap();
+            let r = &d.bus.regs;
             let back = rate_from_registers(RATE_REGS.map(|a| r[a.get() as usize])).unwrap();
             assert!((back - reached).abs() <= 1e-15 * reached, "{rate}: reached {reached}, read back {back}");
-            d.bus().log.clear();
+            d.bus.log.clear();
         }
         assert!(rates.len() > 80, "{} rates", rates.len());
         assert_eq!(rate_from_registers([0; 7]), None, "a chip in reset");
@@ -2676,7 +2683,7 @@ mod tests {
     #[test]
     fn init_ends_in_fdd_at_maximum_attenuation() {
         let mut m = Mock::settled();
-        Ad9361::init(&mut m).unwrap();
+        Chip::init(&mut m).unwrap();
         assert_eq!(m.regs[0x014], TO_FDD);
         // 359 = 4 x 89.75, set before the FDD write
         assert_eq!([m.regs[0x073], m.regs[0x074], m.regs[0x075], m.regs[0x076]], [0x67, 0x01, 0x67, 0x01]);
@@ -2695,10 +2702,10 @@ mod tests {
         let mut m = Mock::settled();
         let before;
         {
-            let mut d = Ad9361::init(&mut m).unwrap();
-            d.uhd_set_rate(30.72e6).unwrap();
-            before = d.bus().log.len();
-            d.set_channels(Channels::BOTH, Channels::BOTH).unwrap();
+            let mut d = Chip::init(&mut m).unwrap();
+            d.on().uhd_set_rate(30.72e6).unwrap();
+            before = d.bus.log.len();
+            d.on().set_channels(Channels::BOTH, Channels::BOTH).unwrap();
         }
         let wrote: Vec<u8> = m.log[before..].iter().filter_map(|a| match a {
             Access::Write { reg: 0x169, value } => Some(*value),
@@ -2710,8 +2717,8 @@ mod tests {
         // and the explicit step does
         let mut m = Mock::settled();
         {
-            let mut d = Ad9361::init(&mut m).unwrap();
-            d.enable_rx_iq_tracking().unwrap();
+            let mut d = Chip::init(&mut m).unwrap();
+            d.on().enable_rx_iq_tracking().unwrap();
         }
         assert_eq!(m.regs[0x169], 0xCF);
     }
@@ -2778,22 +2785,22 @@ mod tests {
     #[test]
     fn tx_attenuation_changes_are_monotone_safe() {
         let mut m = Mock::settled();
-        let mut d = Ad9361::init(&mut m).unwrap();
+        let mut d = Chip::init(&mut m).unwrap();
         let mut tpc = Tpc::new();
-        for a in &d.bus().log {
+        for a in &d.bus.log {
             tpc.step(a);
         }
-        d.bus().log.clear();
+        d.bus.log.clear();
         let gain = |word: u16| MAX_TX_GAIN - word as f64 / 4.0;
         let mut now = tpc.applied;
         for channel in 0..2 {
             for old in 0..=359u16 {
                 for new in 0..=359u16 {
                     for to in [old, new] {
-                        d.uhd_set_gain(Dir::Tx, channel, gain(to)).unwrap();
+                        d.on().uhd_set_gain(Dir::Tx, channel, gain(to)).unwrap();
                         let mut want = now;
                         want[channel] = to;
-                        let log = std::mem::take(&mut d.bus().log);
+                        let log = std::mem::take(&mut d.bus.log);
                         for a in &log {
                             let applied = tpc.step(a);
                             for c in 0..2 {
@@ -2845,7 +2852,7 @@ mod tests {
     fn tx_quadrature_convergence_is_read_and_searched_for() {
         // converging at UHD's phase 0x15: one calibration per port
         let mut m = Mock::settled();
-        Ad9361::init(&mut m).unwrap();
+        Chip::init(&mut m).unwrap();
         assert_eq!(tx_quad_phases(&m.log), [0x15, 0x15]);
         let status_reads = m.log.iter().filter(|a| matches!(a, Access::Read { reg: 0x0A7 | 0x0A8, value: 0x03 })).count();
         assert_eq!(status_reads, 4, "both channels' status, after each port's calibration");
@@ -2853,12 +2860,12 @@ mod tests {
         // on port B (2.45 GHz): port A once (not in use), then port B:
         // UHD's phase, the 32, then the middle
         let on_port_b = |m: &mut Mock| {
-            let mut d = Ad9361::init(m).unwrap();
-            d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-            d.uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
-            d.bus().log.clear();
-            d.set_channels(Channels::CH0, Channels::CH0).unwrap();
-            tx_quad_phases(&d.bus().log)
+            let mut d = Chip::init(m).unwrap();
+            d.on().set_channels(Channels::CH0, Channels::NONE).unwrap();
+            d.on().uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
+            d.bus.log.clear();
+            d.on().set_channels(Channels::CH0, Channels::CH0).unwrap();
+            tx_quad_phases(&d.bus.log)
         };
         let mut m = converging_at(&[8, 9, 10, 11, 12]);
         let search: Vec<u8> = std::iter::once(0x15).chain(0..32).chain([10]).collect();
@@ -2894,16 +2901,16 @@ mod tests {
     #[test]
     fn a_calibration_nothing_transmits_with_is_reported_not_fatal() {
         let converges = std::rc::Rc::new(std::cell::Cell::new(false));
-        let mut d = Ad9361::init(converging_when(&converges)).expect("bring-up is not refused");
+        let mut d = Chip::init(converging_when(&converges)).expect("bring-up is not refused");
         let miss = TxQuadMiss { port: 'A', status: [0x02, 0x02], why: Unjudged::NothingTransmits };
         assert_eq!(d.tx_quadrature_miss(), Some(miss), "the first port that missed, recorded");
         // a receive-only configuration: no tx channel, its tx LO moved
-        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.uhd_set_lo(Dir::Tx, 2.45e9).expect("no tx channel on: reported");
+        d.on().set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.on().uhd_set_lo(Dir::Tx, 2.45e9).expect("no tx channel on: reported");
         assert_eq!(d.tx_quadrature_miss(), Some(miss));
         // a transmitting one whose calibration converges: nothing missed
         converges.set(true);
-        d.set_channels(Channels::CH0, Channels::CH0).unwrap();
+        d.on().set_channels(Channels::CH0, Channels::CH0).unwrap();
         assert_eq!(d.tx_quadrature_miss(), None);
     }
 
@@ -2930,24 +2937,24 @@ mod tests {
     #[test]
     fn only_the_port_and_channels_in_use_must_converge() {
         // as every plan: tx off, the LO, then the channels on
-        let mut d = Ad9361::init(converging_on(&['B'], &[0, 1])).unwrap();
-        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
-        d.set_channels(Channels::CH0, Channels::CH0).expect("port B is the one in use at 2.45 GHz");
+        let mut d = Chip::init(converging_on(&['B'], &[0, 1])).unwrap();
+        d.on().set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.on().uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
+        d.on().set_channels(Channels::CH0, Channels::CH0).expect("port B is the one in use at 2.45 GHz");
         assert_eq!(d.tx_quadrature_miss(), Some(TxQuadMiss { port: 'A', status: [0x02, 0x02], why: Unjudged::OtherPort }));
         // port A in use from 2.5 GHz: its miss is the error
-        let mut d = Ad9361::init(converging_on(&['B'], &[0, 1])).unwrap();
-        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.uhd_set_lo(Dir::Tx, 3.5e9).unwrap();
-        let e = d.set_channels(Channels::CH0, Channels::CH0).expect_err("port A in use, not converged, passed");
+        let mut d = Chip::init(converging_on(&['B'], &[0, 1])).unwrap();
+        d.on().set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.on().uhd_set_lo(Dir::Tx, 3.5e9).unwrap();
+        let e = d.on().set_channels(Channels::CH0, Channels::CH0).expect_err("port A in use, not converged, passed");
         assert!(matches!(e, Error::TxQuadCal { port: 'A', .. }), "{e:?}");
         // TX2 off: its miss does not count; on, it does
-        let mut d = Ad9361::init(converging_on(&['A', 'B'], &[0])).unwrap();
-        d.uhd_set_rate(30.72e6).unwrap(); // two channels
-        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
-        d.set_channels(Channels::CH0, Channels::CH0).expect("TX2 is off");
-        let e = d.set_channels(Channels::CH0, Channels::BOTH).expect_err("TX2 on, not converged, passed");
+        let mut d = Chip::init(converging_on(&['A', 'B'], &[0])).unwrap();
+        d.on().uhd_set_rate(30.72e6).unwrap(); // two channels
+        d.on().set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.on().uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
+        d.on().set_channels(Channels::CH0, Channels::CH0).expect("TX2 is off");
+        let e = d.on().set_channels(Channels::CH0, Channels::BOTH).expect_err("TX2 on, not converged, passed");
         assert!(matches!(e, Error::TxQuadCal { port: 'B', status: [0x03, 0x02] }), "{e:?}");
     }
 
@@ -2957,15 +2964,15 @@ mod tests {
     #[test]
     fn the_phase_search_is_for_the_port_in_use_only() {
         let mut m = converging_at(&[]);
-        let mut d = Ad9361::init(&mut m).unwrap();
-        assert_eq!(tx_quad_phases(&d.bus().log), [0x15, 0x15], "bring-up: one per port");
-        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
-        d.bus().log.clear();
-        assert!(d.set_channels(Channels::CH0, Channels::CH0).is_err());
+        let mut d = Chip::init(&mut m).unwrap();
+        assert_eq!(tx_quad_phases(&d.bus.log), [0x15, 0x15], "bring-up: one per port");
+        d.on().set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.on().uhd_set_lo(Dir::Tx, 2.45e9).unwrap();
+        d.bus.log.clear();
+        assert!(d.on().set_channels(Channels::CH0, Channels::CH0).is_err());
         let search: Vec<u8> = std::iter::once(0x15).chain(0..32).collect();
         // port A (not in use) once, then port B searched
-        assert_eq!(tx_quad_phases(&d.bus().log), [vec![0x15], search].concat());
+        assert_eq!(tx_quad_phases(&d.bus.log), [vec![0x15], search].concat());
     }
 
     /// A tx retune that changes the output port (2.5 GHz) with a tx channel
@@ -2973,16 +2980,16 @@ mod tests {
     /// one whose last calibration was not judged.
     #[test]
     fn a_tx_port_change_with_tx_on_recalibrates() {
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
-        d.set_channels(Channels::CH0, Channels::NONE).unwrap();
-        d.uhd_set_lo(Dir::Tx, 2.46e9).unwrap();
-        d.set_channels(Channels::CH0, Channels::CH0).unwrap();
-        d.bus().log.clear();
-        d.uhd_set_lo(Dir::Tx, 2.52e9).unwrap();
-        assert_eq!(tx_quad_phases(&d.bus().log).len(), 2, "60 MHz, across the port edge: both ports calibrated");
-        d.bus().log.clear();
-        d.uhd_set_lo(Dir::Tx, 2.56e9).unwrap();
-        assert!(tx_quad_phases(&d.bus().log).is_empty(), "40 MHz, same port: inside UHD's window");
+        let mut d = Chip::init(Mock::settled()).unwrap();
+        d.on().set_channels(Channels::CH0, Channels::NONE).unwrap();
+        d.on().uhd_set_lo(Dir::Tx, 2.46e9).unwrap();
+        d.on().set_channels(Channels::CH0, Channels::CH0).unwrap();
+        d.bus.log.clear();
+        d.on().uhd_set_lo(Dir::Tx, 2.52e9).unwrap();
+        assert_eq!(tx_quad_phases(&d.bus.log).len(), 2, "60 MHz, across the port edge: both ports calibrated");
+        d.bus.log.clear();
+        d.on().uhd_set_lo(Dir::Tx, 2.56e9).unwrap();
+        assert!(tx_quad_phases(&d.bus.log).is_empty(), "40 MHz, same port: inside UHD's window");
     }
 
     /// U65: a configuration that transmits needs its calibration to have
@@ -2991,15 +2998,15 @@ mod tests {
     #[test]
     fn a_transmitting_configurations_calibration_must_converge() {
         let converges = std::rc::Rc::new(std::cell::Cell::new(false));
-        let mut d = Ad9361::init(converging_when(&converges)).unwrap();
-        let e = d.set_channels(Channels::CH0, Channels::CH0).expect_err("tx on, not converged, passed");
+        let mut d = Chip::init(converging_when(&converges)).unwrap();
+        let e = d.on().set_channels(Channels::CH0, Channels::CH0).expect_err("tx on, not converged, passed");
         // the tx LO of bring-up, 850 MHz: port B in use
         assert!(matches!(e, Error::TxQuadCal { port: 'B', status: [0x02, 0x02] }), "{e:?}");
-        let mut d = Ad9361::init(converging_when(&converges)).unwrap();
+        let mut d = Chip::init(converging_when(&converges)).unwrap();
         converges.set(true);
-        d.set_channels(Channels::CH0, Channels::CH0).unwrap();
+        d.on().set_channels(Channels::CH0, Channels::CH0).unwrap();
         converges.set(false);
-        let e = d.uhd_set_lo(Dir::Tx, 2.45e9).expect_err("a tx retune with tx on, not converged, passed");
+        let e = d.on().uhd_set_lo(Dir::Tx, 2.45e9).expect_err("a tx retune with tx on, not converged, passed");
         assert!(matches!(e, Error::TxQuadCal { .. }), "{e:?}");
     }
 
@@ -3010,12 +3017,12 @@ mod tests {
     /// (port B -> A and table) left UHD's results from the other side.
     #[test]
     fn rf_dc_is_recalibrated_when_the_port_or_gain_table_changes() {
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
+        let mut d = Chip::init(Mock::settled()).unwrap();
         let mut rf_dc = |from: f64, to: f64| {
-            d.uhd_set_lo(Dir::Rx, from).unwrap();
-            d.bus().log.clear();
-            d.uhd_set_lo(Dir::Rx, to).unwrap();
-            d.bus().log.iter().filter(|a| **a == Access::Write { reg: CAL_CTRL, value: CAL_RF_DC }).count()
+            d.on().uhd_set_lo(Dir::Rx, from).unwrap();
+            d.bus.log.clear();
+            d.on().uhd_set_lo(Dir::Rx, to).unwrap();
+            d.bus.log.iter().filter(|a| **a == Access::Write { reg: CAL_CTRL, value: CAL_RF_DC }).count()
         };
         for (from, to) in [(1.2999e9, 1.3e9), (2.1999e9, 2.2e9), (3.9999e9, 4e9), (4e9, 3.95e9), (2.2e9, 2.15e9)] {
             assert_eq!(rf_dc(from, to), 1, "{from} -> {to}");
@@ -3040,53 +3047,53 @@ mod tests {
             }).collect()
         };
         let mut m = Mock::settled();
-        let mut d = Ad9361::init(&mut m).unwrap();
-        d.uhd_set_rate(61.44e6).unwrap();
-        let rate_words = adc_words(&d.bus().log);
-        d.bus().log.clear();
-        d.set_bandwidth(Dir::Rx, 1e6).unwrap();
-        let words = adc_words(&d.bus().log);
+        let mut d = Chip::init(&mut m).unwrap();
+        d.on().uhd_set_rate(61.44e6).unwrap();
+        let rate_words = adc_words(&d.bus.log);
+        d.bus.log.clear();
+        d.on().set_bandwidth(Dir::Rx, 1e6).unwrap();
+        let words = adc_words(&d.bus.log);
         assert_eq!(words.len(), 40, "the ADC set up again");
         assert_ne!(words, rate_words[rate_words.len() - 40..], "for the new filter");
         // they are the setup's for the filter now tuned
-        d.bus().log.clear();
-        d.setup_adc().unwrap();
-        d.bus().flush().unwrap();
-        assert_eq!(adc_words(&d.bus().log), words);
+        d.bus.log.clear();
+        d.on().setup_adc().unwrap();
+        d.bus.flush().unwrap();
+        assert_eq!(adc_words(&d.bus.log), words);
         // the tx filter is no input to it
-        d.bus().log.clear();
-        d.set_bandwidth(Dir::Tx, 2e6).unwrap();
-        assert!(adc_words(&d.bus().log).is_empty());
+        d.bus.log.clear();
+        d.on().set_bandwidth(Dir::Tx, 2e6).unwrap();
+        assert!(adc_words(&d.bus.log).is_empty());
     }
 
     #[test]
     fn range_errors() {
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
-        assert!(matches!(d.uhd_set_rate(MAX_RATE + 1.0), Err(Error::Range { .. })));
-        assert!(matches!(d.uhd_set_rate(MIN_RATE - 1.0), Err(Error::Range { .. })));
-        assert!(matches!(d.uhd_set_lo(Dir::Rx, 69e6), Err(Error::Range { .. })));
-        assert!(matches!(d.uhd_set_gain(Dir::Tx, 0, 90.0), Err(Error::Range { .. })));
-        assert!(matches!(d.uhd_set_gain(Dir::Rx, 2, 10.0), Err(Error::Range { .. })));
-        assert!(matches!(d.set_bandwidth(Dir::Rx, 57e6), Err(Error::Range { .. })));
+        let mut d = Chip::init(Mock::settled()).unwrap();
+        assert!(matches!(d.on().uhd_set_rate(MAX_RATE + 1.0), Err(Error::Range { .. })));
+        assert!(matches!(d.on().uhd_set_rate(MIN_RATE - 1.0), Err(Error::Range { .. })));
+        assert!(matches!(d.on().uhd_set_lo(Dir::Rx, 69e6), Err(Error::Range { .. })));
+        assert!(matches!(d.on().uhd_set_gain(Dir::Tx, 0, 90.0), Err(Error::Range { .. })));
+        assert!(matches!(d.on().uhd_set_gain(Dir::Rx, 2, 10.0), Err(Error::Range { .. })));
+        assert!(matches!(d.on().set_bandwidth(Dir::Rx, 57e6), Err(Error::Range { .. })));
         // two channels: at most 30.72 MS/s, from either side
-        d.uhd_set_rate(61.44e6).unwrap();
-        assert!(matches!(d.set_channels(Channels::BOTH, Channels::CH0), Err(Error::Range { .. })));
-        d.uhd_set_rate(30.72e6).unwrap();
-        d.set_channels(Channels::BOTH, Channels::BOTH).unwrap();
-        assert!(matches!(d.uhd_set_rate(40e6), Err(Error::Range { .. })));
+        d.on().uhd_set_rate(61.44e6).unwrap();
+        assert!(matches!(d.on().set_channels(Channels::BOTH, Channels::CH0), Err(Error::Range { .. })));
+        d.on().uhd_set_rate(30.72e6).unwrap();
+        d.on().set_channels(Channels::BOTH, Channels::BOTH).unwrap();
+        assert!(matches!(d.on().uhd_set_rate(40e6), Err(Error::Range { .. })));
     }
 
     /// U2: the test mode read back is the one set, for every mode, after
     /// every other.
     #[test]
     fn the_test_mode_read_back_is_the_one_set() {
-        let mut d = Ad9361::init(Mock::settled()).unwrap();
-        let read = |d: &mut Ad9361<Mock>| test_from_registers(TEST_REGS.map(|a| d.bus().regs[a.get() as usize]));
+        let mut d = Chip::init(Mock::settled()).unwrap();
+        let read = |d: &mut Chip| test_from_registers(TEST_REGS.map(|a| d.bus.regs[a.get() as usize]));
         assert_eq!(read(&mut d), Test::None, "after init");
         for a in [Test::Tone, Test::Prbs, Test::Loopback, Test::None] {
             for b in [Test::Tone, Test::Prbs, Test::Loopback, Test::None] {
-                d.set_test(a).unwrap();
-                d.set_test(b).unwrap();
+                d.on().set_test(a).unwrap();
+                d.on().set_test(b).unwrap();
                 assert_eq!(read(&mut d), b, "{a:?} then {b:?}");
             }
         }
@@ -3095,11 +3102,11 @@ mod tests {
     #[test]
     fn test_modes_write_only_changes() {
         let mut m = Mock::settled();
-        let mut d = Ad9361::init(&mut m).unwrap();
-        let writes = |d: &mut Ad9361<&mut Mock>, t| {
-            d.bus().log.clear();
-            d.set_test(t).unwrap();
-            d.bus().log.iter().filter_map(|a| if let Access::Write { reg, value } = *a { Some((reg, value)) } else { None }).collect::<Vec<_>>()
+        let mut d = Chip::init(&mut m).unwrap();
+        let writes = |d: &mut Chip<&mut Mock>, t| {
+            d.bus.log.clear();
+            d.on().set_test(t).unwrap();
+            d.bus.log.iter().filter_map(|a| if let Access::Write { reg, value } = *a { Some((reg, value)) } else { None }).collect::<Vec<_>>()
         };
         assert_eq!(writes(&mut d, Test::Tone), [(0x3F4, 0x1B)]);
         assert_eq!(writes(&mut d, Test::Tone), []);
@@ -3112,18 +3119,18 @@ mod tests {
     fn poll_timeouts_are_errors() {
         // a calibration that never finishes, a PLL that never locks, a wrong id
         let mut m = Mock::new(|reg, regs| if reg == CAL_CTRL { regs[CAL_CTRL as usize] } else { mock::settled(reg, regs) });
-        assert!(matches!(Ad9361::init(&mut m), Err(Error::Poll { reg: CAL_CTRL, .. })));
+        assert!(matches!(Chip::init(&mut m), Err(Error::Poll { reg: CAL_CTRL, .. })));
         let mut m = Mock::new(|reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) });
-        assert!(matches!(Ad9361::init(&mut m), Err(Error::Poll { reg: 0x247, mask: 0x02, want: 0x02, value: 0 })));
+        assert!(matches!(Chip::init(&mut m), Err(Error::Poll { reg: 0x247, mask: 0x02, want: 0x02, value: 0 })));
         let mut m = Mock::new(|reg, regs| if reg == 0x037 { 0x10 } else { mock::settled(reg, regs) });
-        assert!(matches!(Ad9361::init(&mut m), Err(Error::ProductId(0x10))));
+        assert!(matches!(Chip::init(&mut m), Err(Error::ProductId(0x10))));
     }
 
     #[test]
     fn batches_flush_only_for_reads() {
         // init: one round trip per value read back, plus the final flush
         let mut m = Mock::settled();
-        Ad9361::init(&mut m).unwrap();
+        Chip::init(&mut m).unwrap();
         let reads = m.log.iter().filter(|a| matches!(a, Access::Read { .. })).count();
         let polls = m.log.iter().filter(|a| matches!(a, Access::Poll { .. })).count();
         // reads that decide: id, 2 x 3 filter values, 4 x 0x0A3, ENSM state,
@@ -3144,24 +3151,24 @@ mod tests {
         let unlocked = Rc::new(Cell::new(false));
         let u = Rc::clone(&unlocked);
         let mut m = Mock::new(move |reg, regs| if reg == 0x247 && u.get() { 0 } else { mock::settled(reg, regs) });
-        let mut d = Ad9361::init(&mut m).unwrap();
+        let mut d = Chip::init(&mut m).unwrap();
         let synth = |log: &[Access]| log.iter().filter(|a| matches!(a, Access::Write { reg: 0x231, .. })).count();
         let lock_polls = |log: &[Access]| log.iter().filter(|a| matches!(a, Access::Read { reg: 0x247, .. })).count();
         unlocked.set(true);
-        assert!(matches!(d.uhd_set_lo(Dir::Rx, 2.4e9), Err(Error::Poll { reg: 0x247, .. })));
-        d.bus().log.clear();
-        let again = d.uhd_set_lo(Dir::Rx, 2.4e9);
+        assert!(matches!(d.on().uhd_set_lo(Dir::Rx, 2.4e9), Err(Error::Poll { reg: 0x247, .. })));
+        d.bus.log.clear();
+        let again = d.on().uhd_set_lo(Dir::Rx, 2.4e9);
         assert!(matches!(again, Err(Error::Poll { reg: 0x247, .. })), "the retry claimed {again:?} without tuning");
-        assert_eq!((synth(&d.bus().log), lock_polls(&d.bus().log)), (1, 1), "programmed and polled again");
+        assert_eq!((synth(&d.bus.log), lock_polls(&d.bus.log)), (1, 1), "programmed and polled again");
         unlocked.set(false);
-        d.bus().log.clear();
-        let lo = d.uhd_set_lo(Dir::Rx, 2.4e9).unwrap();
+        d.bus.log.clear();
+        let lo = d.on().uhd_set_lo(Dir::Rx, 2.4e9).unwrap();
         assert!((lo - 2.4e9).abs() < 10.0, "{lo}");
-        assert_eq!((synth(&d.bus().log), lock_polls(&d.bus().log)), (1, 1), "the retry that locks");
+        assert_eq!((synth(&d.bus.log), lock_polls(&d.bus.log)), (1, 1), "the retry that locks");
         // negative control: a confirmed request is remembered
-        d.bus().log.clear();
-        d.uhd_set_lo(Dir::Rx, 2.4e9).unwrap();
-        assert!(d.bus().log.is_empty(), "{:?}", d.bus().log);
+        d.bus.log.clear();
+        d.on().uhd_set_lo(Dir::Rx, 2.4e9).unwrap();
+        assert!(d.bus.log.is_empty(), "{:?}", d.bus.log);
     }
 
     /// H1 for the rate: a BBPLL that does not lock leaves the rate (and the
@@ -3173,20 +3180,20 @@ mod tests {
         let unlocked = Rc::new(Cell::new(false));
         let u = Rc::clone(&unlocked);
         let mut m = Mock::new(move |reg, regs| if reg == 0x05E && u.get() { 0 } else { mock::settled(reg, regs) });
-        let mut d = Ad9361::init(&mut m).unwrap();
+        let mut d = Chip::init(&mut m).unwrap();
         let bbpll_polls = |log: &[Access]| log.iter().filter(|a| matches!(a, Access::Read { reg: 0x05E, .. })).count();
         unlocked.set(true);
-        assert!(matches!(d.uhd_set_rate(20e6), Err(Error::Poll { reg: 0x05E, .. })));
-        d.bus().log.clear();
-        let again = d.uhd_set_rate(20e6);
+        assert!(matches!(d.on().uhd_set_rate(20e6), Err(Error::Poll { reg: 0x05E, .. })));
+        d.bus.log.clear();
+        let again = d.on().uhd_set_rate(20e6);
         assert!(matches!(again, Err(Error::Poll { reg: 0x05E, .. })), "the retry claimed {again:?} without the BBPLL");
-        assert_eq!(bbpll_polls(&d.bus().log), 1);
+        assert_eq!(bbpll_polls(&d.bus.log), 1);
         unlocked.set(false);
-        d.bus().log.clear();
-        d.uhd_set_rate(20e6).unwrap();
-        assert_eq!(bbpll_polls(&d.bus().log), 1, "the retry that locks");
-        d.bus().log.clear();
-        d.uhd_set_rate(20e6).unwrap();
-        assert!(d.bus().log.is_empty(), "a confirmed rate is remembered");
+        d.bus.log.clear();
+        d.on().uhd_set_rate(20e6).unwrap();
+        assert_eq!(bbpll_polls(&d.bus.log), 1, "the retry that locks");
+        d.bus.log.clear();
+        d.on().uhd_set_rate(20e6).unwrap();
+        assert!(d.bus.log.is_empty(), "a confirmed rate is remembered");
     }
 }

@@ -31,8 +31,8 @@
 //! scenarios with a moved band do differ, at that `rate` command; another
 //! read rule changes what the Rust driver writes.
 
-use b210::ad9361::mock::{self, Access, Mock};
-use b210::ad9361::{Ad9361, Dir, Test};
+use b210::ad9361::mock::{self, Access, Chip, Mock};
+use b210::ad9361::{Dir, Test};
 use b210::proto::Channels;
 use std::fmt;
 use std::path::PathBuf;
@@ -145,18 +145,18 @@ fn run(cmds: &[String], m: &mut Mock) -> Result<Vec<Line>, String> {
         return Err("the first command must be init".into());
     }
     let mut out = vec![Line::Cmd(cmds[0].clone())];
-    let mut d = Ad9361::init(m).map_err(|e| format!("init: {e}"))?;
-    drain(d.bus(), &mut out);
+    let mut d = Chip::init(m).map_err(|e| format!("init: {e}"))?;
+    drain(d.bus, &mut out);
     for cmd in &cmds[1..] {
         out.push(Line::Cmd(cmd.clone()));
         let w: Vec<&str> = cmd.split(' ').collect();
         let ret = match (w[0], w.len()) {
-            ("rate", 2) => d.uhd_set_rate(num(w[1])).map(Some),
-            ("channels", 3) => d.set_channels(channels(w[1]), channels(w[2])).map(|_| None),
-            ("freq", 3) => d.uhd_set_lo(dir(w[1]), num(w[2])).map(Some),
-            ("gain", 4) => d.uhd_set_gain(dir(w[1]), w[2].parse().unwrap(), num(w[3])).map(Some),
-            ("bandwidth", 3) => d.set_bandwidth(dir(w[1]), num(w[2])).map(Some),
-            ("delays", 3) => d.set_delays(byte(w[1]), byte(w[2])).map(|_| None),
+            ("rate", 2) => d.on().uhd_set_rate(num(w[1])).map(Some),
+            ("channels", 3) => d.on().set_channels(channels(w[1]), channels(w[2])).map(|_| None),
+            ("freq", 3) => d.on().uhd_set_lo(dir(w[1]), num(w[2])).map(Some),
+            ("gain", 4) => d.on().uhd_set_gain(dir(w[1]), w[2].parse().unwrap(), num(w[3])).map(Some),
+            ("bandwidth", 3) => d.on().set_bandwidth(dir(w[1]), num(w[2])).map(Some),
+            ("delays", 3) => d.on().set_delays(byte(w[1]), byte(w[2])).map(|_| None),
             ("test", 2) => {
                 let t = match w[1] {
                     "none" => Test::None,
@@ -165,12 +165,12 @@ fn run(cmds: &[String], m: &mut Mock) -> Result<Vec<Line>, String> {
                     "loopback" => Test::Loopback,
                     t => return Err(format!("test {t}")),
                 };
-                d.set_test(t).map(|_| None)
+                d.on().set_test(t).map(|_| None)
             }
             _ => return Err(format!("unknown command {cmd:?}")),
         }
         .map_err(|e| format!("{cmd}: {e}"))?;
-        drain(d.bus(), &mut out);
+        drain(d.bus, &mut out);
         out.extend(ret.map(Line::Ret));
     }
     Ok(out)

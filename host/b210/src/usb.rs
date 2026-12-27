@@ -231,6 +231,8 @@ pub enum Error {
     Protocol { image: u16, build: u16, commit: u32, host: u16 },
     #[error("command {sequence} returned {got} results for {want} operations")]
     ReplyCount { sequence: u16, got: usize, want: usize },
+    #[error("a transport returned {got} results for {want} operations")]
+    Replies { got: usize, want: usize },
     #[error("opcode {opcode} at {addr:#06x}: {status}")]
     Status { opcode: u8, addr: u16, status: Status },
     #[error("no result for command {0} within {1:?}")]

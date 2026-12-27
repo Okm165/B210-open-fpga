@@ -50,7 +50,7 @@
 //! the packet goes out, the values and the kept POLL timeout are dropped
 //! with it, and the error ([`Lost`]) names the operations lost.
 
-use crate::ad9361::{self, Ad9361, AdReg, Bus, Test};
+use crate::ad9361::{self, Ad9361, AdReg, Bus, Session, Test};
 use crate::config::{self, Change, Gain, RadioConfig};
 use crate::proto::{self, Op, Reply, Spi24, SpiDevice, Status};
 use crate::units::{Ch, Micros, PollMs, TxAtten};
@@ -74,20 +74,53 @@ pub const RESET_RECOVERY_US: u32 = 1_000;
 /// POLL's time limit is the operation's 8-bit `arg`, ms.
 const POLL_MAX_MS: u32 = 255;
 
+/// One command packet's results, one per operation, in order. Made only
+/// by `Replies::new`, which checks the count, so a reader zips and indexes
+/// them without a check of its own (TYP-C3): no transport can make
+/// `Spi::read` or `reset` run past the end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replies(Vec<Reply>);
+
+impl Replies {
+    /// `replies` as the results of `ops`; `usb::Error::Replies` unless
+    /// there is one per operation.
+    pub fn new(ops: &[Op], replies: Vec<Reply>) -> usb::Result<Replies> {
+        if replies.len() == ops.len() {
+            Ok(Replies(replies))
+        } else {
+            Err(usb::Error::Replies { got: replies.len(), want: ops.len() })
+        }
+    }
+
+    /// The results, for a transport that changes them (a test's).
+    pub fn into_vec(self) -> Vec<Reply> {
+        self.0
+    }
+}
+
+impl std::ops::Deref for Replies {
+    type Target = [Reply];
+
+    fn deref(&self) -> &[Reply] {
+        &self.0
+    }
+}
+
 /// The transport: one command packet of at most `proto::MAX_OPS`
-/// operations; its results in order (count checked, statuses not).
+/// operations; its results (statuses not checked).
 pub trait Exec {
-    fn exec(&mut self, ops: &[Op]) -> usb::Result<Vec<Reply>>;
+    fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies>;
 }
 
 impl<T: usb::Transport> Exec for usb::Ctrl<T> {
-    fn exec(&mut self, ops: &[Op]) -> usb::Result<Vec<Reply>> {
-        usb::Ctrl::exec(self, ops)
+    fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies> {
+        // the transport checks the count too (usb::Error::ReplyCount)
+        Replies::new(ops, usb::Ctrl::exec(self, ops)?)
     }
 }
 
 impl<E: Exec + ?Sized> Exec for &mut E {
-    fn exec(&mut self, ops: &[Op]) -> usb::Result<Vec<Reply>> {
+    fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies> {
         (**self).exec(ops)
     }
 }
@@ -414,18 +447,6 @@ fn held(reset: Option<&Error>) -> String {
     }
 }
 
-/// The chip: up (the driver, its state known up to `Device::config`), or
-/// down (only the bus: after an error, a reset held, or a failed bring-up),
-/// when the next `apply` brings it up again.
-enum Chip<E: Exec> {
-    /// Boxed: the driver's state is several times the bus's.
-    Up(Box<Ad9361<Spi<E>>>),
-    Down(Spi<E>),
-    /// Only inside `restart` and `poison`, between taking the bus and
-    /// putting it back; nothing between the two can fail or panic.
-    Moving,
-}
-
 /// What `Device::apply_with` shows its observer after each change: the
 /// bus's counts and polls, and the chip's registers by reading them (a
 /// read changes nothing the device remembers).
@@ -453,7 +474,13 @@ impl<E: Exec> Probe<'_, E> {
 /// public face; every state recorded here is recorded after the hardware
 /// confirmed it.
 pub(crate) struct Device<E: Exec> {
-    chip: Chip<E>,
+    /// The bus: the driver borrows it per call (`Ad9361::on`), so the
+    /// device always holds it, whatever failed (THT-11).
+    spi: Spi<E>,
+    /// The chip up: the driver's state, known up to `config`. None: down
+    /// (after an error, a reset held, or a failed bring-up), when the next
+    /// `apply` brings it up again.
+    chip: Option<Ad9361>,
     config: Option<RadioConfig>,
     /// What `regs::BANDS` was last set to (the band-select switches for
     /// the LOs the chip runs); None: not known, the next setting is written.
@@ -467,7 +494,7 @@ impl<E: Exec> Device<E> {
     /// initialize(): every calibration, FDD, TX1 on at maximum attenuation).
     /// On an error the transport comes back with it.
     pub fn bring_up(ctrl: E) -> Result<Self, (Error, E)> {
-        let mut d = Device { chip: Chip::Down(Spi::new(ctrl)), config: None, bands: None, radio: None };
+        let mut d = Device { spi: Spi::new(ctrl), chip: None, config: None, bands: None, radio: None };
         match d.restart() {
             Ok(()) => Ok(d),
             Err(e) => Err((e, d.into_ctrl())),
@@ -476,7 +503,7 @@ impl<E: Exec> Device<E> {
 
     /// The chip is down: the next `apply` resets it first.
     pub fn is_down(&self) -> bool {
-        !matches!(self.chip, Chip::Up(_))
+        self.chip.is_none()
     }
 
     /// Bring the chip up from whatever state: the reset, the id, the
@@ -484,41 +511,20 @@ impl<E: Exec> Device<E> {
     /// every open), init, the band switches for init's LOs (UHD sets them
     /// at open). Down on an error.
     pub fn restart(&mut self) -> Result<(), Error> {
-        self.config = None;
-        let mut spi = match std::mem::replace(&mut self.chip, Chip::Moving) {
-            Chip::Up(ad) => ad.into_bus(),
-            Chip::Down(spi) => spi,
-            Chip::Moving => unreachable!("Chip::Moving outside restart and poison"),
-        };
+        self.poison();
         // the reset writes RADIO twice; known again once it has answered
         self.radio = None;
         self.bands = None;
-        let id = match reset(spi.ctrl()) {
-            Ok(id) => id,
-            Err(e) => {
-                self.chip = Chip::Down(spi);
-                return Err(e.into());
-            }
-        };
+        let id = reset(self.spi.ctrl())?;
         self.radio = Some(RadioReg::RUN);
         if ad9361::ProductId::parse(id).is_err() {
-            self.chip = Chip::Down(spi);
             return Err(Error::ProductId(id));
         }
         // the reference before the chip calibrates against it
-        if let Err(e) = program_reference(spi.ctrl()) {
-            self.chip = Chip::Down(spi);
-            return Err(e.into());
-        }
-        match Ad9361::try_init(spi) {
-            Ok(ad) => self.chip = Chip::Up(Box::new(ad)),
-            Err((e, spi)) => {
-                self.chip = Chip::Down(spi);
-                return Err(e.into());
-            }
-        }
-        let Chip::Up(ad) = &self.chip else { unreachable!("just set") };
+        program_reference(self.spi.ctrl())?;
+        let ad = Ad9361::init(&mut self.spi)?;
         let bands = Bands { rx: ad.rx_band(), tx: ad.tx_band() };
+        self.chip = Some(ad);
         self.set_bands(bands).inspect_err(|_| self.poison())
     }
 
@@ -526,32 +532,22 @@ impl<E: Exec> Device<E> {
     /// longer known; the next `apply` brings the chip up again.
     fn poison(&mut self) {
         self.config = None;
-        if let Chip::Up(_) = self.chip {
-            let Chip::Up(ad) = std::mem::replace(&mut self.chip, Chip::Moving) else { unreachable!("matched above") };
-            self.chip = Chip::Down(ad.into_bus());
-        }
+        self.chip = None;
     }
 
     /// The chip's bus, up or down.
     fn spi(&mut self) -> &mut Spi<E> {
-        match &mut self.chip {
-            Chip::Up(ad) => ad.bus(),
-            Chip::Down(spi) => spi,
-            Chip::Moving => unreachable!("Chip::Moving outside restart and poison"),
-        }
+        &mut self.spi
     }
 
-    /// The driver, or `Error::Down`.
-    fn ad(&mut self) -> Result<&mut Ad9361<Spi<E>>, Error> {
-        match &mut self.chip {
-            Chip::Up(ad) => Ok(ad),
-            _ => Err(Error::Down),
-        }
+    /// The driver on the bus, or `Error::Down`.
+    fn ad(&mut self) -> Result<Session<'_, Spi<E>>, Error> {
+        Ok(self.chip.as_mut().ok_or(Error::Down)?.on(&mut self.spi))
     }
 
     /// Run `f` on the driver; any error leaves the chip down.
-    fn on_chip<T>(&mut self, f: impl FnOnce(&mut Ad9361<Spi<E>>) -> ad9361::Result<T>) -> Result<T, Error> {
-        let r = f(self.ad()?);
+    fn on_chip<T>(&mut self, f: impl FnOnce(&mut Session<'_, Spi<E>>) -> ad9361::Result<T>) -> Result<T, Error> {
+        let r = f(&mut self.ad()?);
         r.map_err(|e| {
             self.poison();
             e.into()
@@ -597,12 +593,8 @@ impl<E: Exec> Device<E> {
     }
 
     /// The transport back (every public call leaves nothing queued).
-    pub fn into_ctrl(mut self) -> E {
-        match std::mem::replace(&mut self.chip, Chip::Moving) {
-            Chip::Up(ad) => ad.into_bus().into_ctrl(),
-            Chip::Down(spi) => spi.into_ctrl(),
-            Chip::Moving => unreachable!("Chip::Moving outside restart and poison"),
-        }
+    pub fn into_ctrl(self) -> E {
+        self.spi.into_ctrl()
     }
 
     /// The configuration the chip holds, if known.
@@ -623,7 +615,7 @@ impl<E: Exec> Device<E> {
     /// `apply`, calling `after` with each change, its duration and a probe
     /// of the chip once it has run.
     pub fn apply_with(&mut self, new: &RadioConfig, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, E>)) -> Result<(), Error> {
-        if let Chip::Down(_) = self.chip {
+        if self.chip.is_none() {
             self.restart()?;
         }
         let plan = RadioConfig::changes(self.config.as_ref(), new);
@@ -642,7 +634,7 @@ impl<E: Exec> Device<E> {
     }
 
     fn change(&mut self, c: &Change) -> Result<(), Error> {
-        let ad = self.ad()?;
+        let mut ad = self.ad()?;
         Ok(match *c {
             // Internal, the only reference `validate` passes: the ADF4001 was
             // programmed for it (charge pump three-state, the TCXO free) by
@@ -663,7 +655,7 @@ impl<E: Exec> Device<E> {
             // too, unchanged by this tune: both are written.
             Change::Lo { direction, hz } => {
                 ad.set_lo(direction, hz)?;
-                let bands = Bands { rx: ad.rx_band(), tx: ad.tx_band() };
+                let bands = Bands { rx: ad.state().rx_band(), tx: ad.state().tx_band() };
                 return self.set_bands(bands);
             }
             Change::Chains(ch) => {
@@ -718,7 +710,7 @@ impl<E: Exec> Device<E> {
     /// nothing transmitting (`Ad9361::tx_quadrature_miss`): for the caller
     /// to report. None with the chip down.
     pub fn tx_quadrature_miss(&mut self) -> Option<ad9361::TxQuadMiss> {
-        self.ad().ok()?.tx_quadrature_miss()
+        self.chip.as_ref()?.tx_quadrature_miss()
     }
 
     /// Mute the transmitter: both tx gains to 0 dB, the maximum attenuation
@@ -729,7 +721,7 @@ impl<E: Exec> Device<E> {
     /// reset, and is reported as `Error::QuiesceFailed`: the transmitter
     /// ends muted or in reset, never neither, unless the reset fails too.
     pub fn quiesce(&mut self) -> Result<(), Error> {
-        if let Chip::Down(_) = self.chip {
+        if self.chip.is_none() {
             return self.hold_reset();
         }
         let Err(mute) = self.mute() else { return Ok(()) };
@@ -798,7 +790,7 @@ mod tests {
     }
 
     impl Exec for Fpga {
-        fn exec(&mut self, ops: &[Op]) -> usb::Result<Vec<Reply>> {
+        fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies> {
             assert!(ops.len() <= proto::MAX_OPS, "{} operations in one packet", ops.len());
             self.packets.push(ops.to_vec());
             let mut out = Vec::new();
@@ -832,7 +824,7 @@ mod tests {
                     _ => reply(0, Status::UnknownOp, 0),
                 });
             }
-            Ok(out)
+            Replies::new(ops, out)
         }
     }
 
@@ -906,21 +898,75 @@ mod tests {
         assert_eq!(f.sizes(), [126, 5]);
     }
 
+    /// After an error the chip is down (its state no longer known) and the
+    /// configuration forgotten; the next apply brings it up again. A failed
+    /// driver call and a failed restart alike.
+    #[test]
+    fn an_error_leaves_the_chip_down() {
+        struct Flaky {
+            fpga: Fpga,
+            fail: bool,
+        }
+        impl Exec for Flaky {
+            fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies> {
+                if std::mem::take(&mut self.fail) {
+                    return Err(usb::Error::Timeout(7, Duration::from_secs(1)));
+                }
+                self.fpga.exec(ops)
+            }
+        }
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
+        let Ok(mut d) = Device::bring_up(Flaky { fpga: Fpga::new(mock::settled), fail: false }) else { panic!("bring-up") };
+        d.apply(&example).unwrap();
+        d.ctrl().fail = true;
+        assert!(d.set_test(Test::Prbs).is_err());
+        assert!(d.is_down() && d.config().is_none(), "after a failed driver call");
+        d.apply(&example).unwrap();
+        assert!(!d.is_down() && d.config() == Some(&example));
+        d.ctrl().fail = true;
+        assert!(d.restart().is_err());
+        assert!(d.is_down() && d.config().is_none(), "after a failed restart");
+        d.apply(&example).unwrap();
+        assert!(!d.is_down());
+    }
+
+    /// TYP-C3: a transport that returns fewer or more results than
+    /// operations is an error (`Replies::new` checks the count), not a
+    /// panic in `reset` or `Spi::read` nor a misread.
+    #[test]
+    fn a_transport_with_the_wrong_count_is_an_error() {
+        struct Miscount(Fpga, bool);
+        impl Exec for Miscount {
+            fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies> {
+                let mut r = self.0.exec(ops)?.into_vec();
+                if self.1 { r.push(r[0]) } else { r.pop(); }
+                Replies::new(ops, r)
+            }
+        }
+        for more in [false, true] {
+            let mut m = Miscount(Fpga::new(mock::settled), more);
+            assert!(matches!(reset(&mut m), Err(usb::Error::Replies { .. })), "more {more}");
+            let e = Spi::new(&mut m).read([PRODUCT_ID]).unwrap_err();
+            assert!(e.to_string().contains("results for 1 operations"), "more {more}: {e}");
+            assert!(Device::bring_up(m).is_err(), "more {more}");
+        }
+    }
+
     #[test]
     fn a_chain_whose_early_polls_time_out_succeeds_by_its_last() {
         // the earlier POLLs' timeouts are "not yet": the fake answers
         // timeout for the first 3 POLLs of the chain, then ok
         struct Slow(Fpga, usize);
         impl Exec for Slow {
-            fn exec(&mut self, ops: &[Op]) -> usb::Result<Vec<Reply>> {
-                let mut r = self.0.exec(ops)?;
+            fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies> {
+                let mut r = self.0.exec(ops)?.into_vec();
                 for (op, reply) in ops.iter().zip(&mut r) {
                     if matches!(op, Op::Poll { .. }) && self.1 > 0 {
                         self.1 -= 1;
                         reply.status = Status::Timeout;
                     }
                 }
-                Ok(r)
+                Replies::new(ops, r)
             }
         }
         let mut b = Spi::new(Slow(Fpga::new(mock::settled), 3));
@@ -1461,7 +1507,7 @@ mod tests {
     fn a_killed_command_is_not_resent() {
         struct Killed { fpga: Fpga, kill_next: bool, killed: Vec<Vec<Op>> }
         impl Exec for Killed {
-            fn exec(&mut self, ops: &[Op]) -> usb::Result<Vec<Reply>> {
+            fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies> {
                 if std::mem::take(&mut self.kill_next) {
                     self.killed.push(ops.to_vec());
                     return Err(usb::Error::Timeout(7, std::time::Duration::from_secs(1)));

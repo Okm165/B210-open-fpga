@@ -9,7 +9,42 @@
 //! (tests/ad9361_golden/harness.cpp) answers UHD's reads with the same rule,
 //! so the same driver decisions follow on both sides.
 
-use super::{AdReg, Bus, Error, Result};
+use super::{Ad9361, AdReg, Bus, Error, Result, Session};
+
+/// A chip on a mock: the driver's state and the bus it borrows, kept
+/// together for tests (`on` lends the bus for a call; the driver's state
+/// reads through `Deref`).
+pub struct Chip<B: Bus = Mock> {
+    pub ad: Ad9361,
+    pub bus: B,
+}
+
+impl<B: Bus> Chip<B> {
+    /// `Ad9361::init` on `bus`.
+    pub fn init(mut bus: B) -> Result<Chip<B>> {
+        let ad = Ad9361::init(&mut bus)?;
+        Ok(Chip { ad, bus })
+    }
+
+    /// The driver on the bus.
+    pub fn on(&mut self) -> Session<'_, B> {
+        self.ad.on(&mut self.bus)
+    }
+}
+
+impl<B: Bus> std::ops::Deref for Chip<B> {
+    type Target = Ad9361;
+
+    fn deref(&self) -> &Ad9361 {
+        &self.ad
+    }
+}
+
+impl<B: Bus> std::ops::DerefMut for Chip<B> {
+    fn deref_mut(&mut self) -> &mut Ad9361 {
+        &mut self.ad
+    }
+}
 
 /// One bus access, as the driver issued it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
