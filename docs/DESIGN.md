@@ -6,10 +6,11 @@ owns everything with logic (AD9361 setup, configuration, streams). Thin
 binaries on the driver stream, check, capture and analyse. The wire
 between them is docs/PROTOCOL.md.
 
-Scope (definition of done): 2 RX + 2 TX at 2 x 30.72 MS/s and 1 x 61.44 MS/s,
-full duplex, lossless; every setting over USB through one configuration;
+Scope (definition of done): receive now: 2 RX at 2 x 30.72 MS/s and
+1 x 61.44 MS/s, lossless; every setting over USB through one configuration;
 clocks with measured margin; LEDs; stock FX3 firmware unchanged; no UHD,
-no Ettus RTL, no Python.
+no Ettus RTL, no Python. TX stays in the code and the image as an option,
+unexercised (PAs held off).
 
 This file is the record of *why* - decisions and the measurements that
 back them. It is not a manual: the code's module headers state each
