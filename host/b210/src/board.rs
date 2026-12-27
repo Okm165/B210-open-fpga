@@ -24,7 +24,7 @@
 //! stream or burst borrows it, nothing else can reach the board: a
 //! configuration cannot change under a running stream.
 
-use crate::ad9361::Test;
+use crate::ad9361::{self, Test};
 use crate::config::{Change, Config};
 use crate::device::{self, Device, PollRecord, Probe, Stats};
 use crate::proto::{Channels, Event, Header, Op};
@@ -309,7 +309,7 @@ impl<T: Transport> Radio<T> {
     }
 
     /// AD9361 registers, read over SPI (nothing remembered changes).
-    pub fn read<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N], device::Error> {
+    pub fn read<const N: usize>(&mut self, regs: [ad9361::AdReg; N]) -> Result<[u8; N], device::Error> {
         self.dev.read(regs)
     }
 
@@ -418,7 +418,7 @@ impl<T: Transport> Rx<'_, T> {
 }
 
 impl<T: Transport> Registers for Rx<'_, T> {
-    fn read_all(&mut self, addrs: &[u16]) -> usb::Result<Vec<u32>> {
+    fn read_all(&mut self, addrs: &[regs::FpgaReg]) -> usb::Result<Vec<u32>> {
         self.ctrl.read_all(addrs)
     }
 }
@@ -715,8 +715,8 @@ mod tests {
         let Ok(mut r) = b.bring_up() else { panic!("bring-up") };
         {
             let model = m(&h);
-            let reset = model.writes.iter().position(|&(a, d)| a == regs::RADIO && d & 1 == 0).expect("the reset");
-            assert!(model.writes[..reset].iter().any(|&(a, d)| a == regs::RX_CTRL && d & regs::rx::STOP != 0),
+            let reset = model.writes.iter().position(|&(a, d)| a == regs::RADIO.addr() && d & 1 == 0).expect("the reset");
+            assert!(model.writes[..reset].iter().any(|&(a, d)| a == regs::RX_CTRL.addr() && d & regs::rx::STOP != 0),
                     "no STOP before the reset");
             assert!(!model.sample_path_reset(), "the sample path is held in reset");
         }
@@ -737,8 +737,8 @@ mod tests {
     fn every_chip_reset_stops_a_stream_left_running_first() {
         let stopped_first = |h: &Handle| {
             let model = m(h);
-            let reset = model.writes.iter().rposition(|&(a, d)| a == regs::RADIO && d & 1 == 0).expect("the reset");
-            model.writes[..reset].iter().any(|&(a, d)| a == regs::RX_CTRL && d & regs::rx::STOP != 0)
+            let reset = model.writes.iter().rposition(|&(a, d)| a == regs::RADIO.addr() && d & 1 == 0).expect("the reset");
+            model.writes[..reset].iter().any(|&(a, d)| a == regs::RX_CTRL.addr() && d & regs::rx::STOP != 0)
         };
         let (link, h) = fake::link(Faults { ring: 8, ..Faults::default() }, DEPTH);
         let Ok(mut b) = Board::new(link) else { panic!() };

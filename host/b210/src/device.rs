@@ -50,9 +50,10 @@
 //! the packet goes out, the values and the kept POLL timeout are dropped
 //! with it, and the error ([`Lost`]) names the operations lost.
 
-use crate::ad9361::{self, Ad9361, Bus, Dir, Test};
+use crate::ad9361::{self, Ad9361, AdReg, Bus, Dir, Test};
 use crate::config::{self, Change, Config};
-use crate::proto::{self, Op, Reply, Status, SPI_AD9361};
+use crate::proto::{self, Op, Reply, Spi24, SpiDevice, Status};
+use crate::units::{Micros, PollMs};
 use crate::regs;
 use crate::usb;
 use std::time::{Duration, Instant};
@@ -71,7 +72,7 @@ pub const RUN: u32 = RESETB | TWO_R2T;
 /// The AD9361 product id register and the value this board reads and the
 /// driver's `mock::settled` rule answers: product 0x08 (bits 7:3),
 /// revision 2 (bits 2:0).
-pub const PRODUCT_ID: u16 = 0x037;
+pub const PRODUCT_ID: AdReg = AdReg::new(0x037);
 pub const PRODUCT_ID_VALUE: u8 = 0x0A;
 
 /// RESETB low time and the wait after its release, us: ADI's, low 1 ms,
@@ -113,7 +114,7 @@ enum Tag {
     /// A POLL before the last of its chain: its timeout is no outcome.
     PollMid,
     /// The last POLL of a chain: its status is the poll's outcome.
-    PollEnd { reg: u16, mask: u8, want: u8, ms: u32 },
+    PollEnd { reg: AdReg, mask: u8, want: u8, ms: u32 },
     /// An SPI read whose value `read` returns.
     Read,
 }
@@ -176,15 +177,15 @@ pub struct Lost {
 fn describe(ops: &[Op]) -> String {
     const NAMED: usize = 8;
     let mut names: Vec<String> = ops.iter().take(NAMED).map(|op| match *op {
-        Op::Spi { device: SPI_AD9361, word } if word & 0x80_0000 != 0 => {
-            format!("SPI write {:#05x} = {:#04x}", word >> 8 & 0x3FF, word & 0xFF)
+        Op::Spi { device: SpiDevice::Ad9361, word } if word.get() & 0x80_0000 != 0 => {
+            format!("SPI write {:#05x} = {:#04x}", word.get() >> 8 & 0x3FF, word.get() & 0xFF)
         }
-        Op::Spi { device: SPI_AD9361, word } => format!("SPI read {:#05x}", word >> 8 & 0x3FF),
-        Op::Spi { device, word } => format!("SPI {word:#08x} to device {device}"),
-        Op::Write { addr, data } => format!("WRITE {addr:#05x} = {data:#x}"),
-        Op::Read { addr } => format!("READ {addr:#05x}"),
-        Op::Wait { us } => format!("WAIT {us} us"),
-        Op::Poll { mask, value, ms } => format!("POLL & {mask:#x} == {value:#x} within {ms} ms"),
+        Op::Spi { device: SpiDevice::Ad9361, word } => format!("SPI read {:#05x}", word.get() >> 8 & 0x3FF),
+        Op::Spi { device, word } => format!("SPI {:#08x} to device {}", word.get(), device as u8),
+        Op::Write { addr, data } => format!("WRITE {:#05x} = {data:#x}", addr.addr()),
+        Op::Read { addr } => format!("READ {:#05x}", addr.addr()),
+        Op::Wait { us } => format!("WAIT {} us", us.0),
+        Op::Poll { mask, value, ms } => format!("POLL & {mask:#x} == {value:#x} within {} ms", ms.0),
     }).collect();
     if ops.len() > NAMED {
         names.push(format!("and {} more", ops.len() - NAMED));
@@ -245,9 +246,9 @@ impl<E: Exec> Spi<E> {
             match (tag, r.status) {
                 (Tag::PollEnd { reg, mask, want, ms }, s @ (Status::Ok | Status::Timeout)) => {
                     let (value, ok) = (r.data as u8, s == Status::Ok);
-                    self.polls.push(PollRecord { reg, mask, want, ms, value, ok });
+                    self.polls.push(PollRecord { reg: reg.get(), mask, want, ms, value, ok });
                     if !ok && self.failed.is_none() {
-                        self.failed = Some(ad9361::Error::Poll { reg, mask, want, value });
+                        self.failed = Some(ad9361::Error::Poll { reg: reg.get(), mask, want, value });
                     }
                 }
                 (Tag::PollMid, Status::Ok | Status::Timeout) | (Tag::Plain, Status::Ok) => {}
@@ -269,31 +270,31 @@ impl<E: Exec> Spi<E> {
 }
 
 impl<E: Exec> Bus for Spi<E> {
-    fn write(&mut self, reg: u16, value: u8) -> ad9361::Result<()> {
-        self.push(Op::Spi { device: SPI_AD9361, word: ad9361::spi_write(reg, value) }, Tag::Plain)
+    fn write(&mut self, reg: AdReg, value: u8) -> ad9361::Result<()> {
+        self.push(Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_write(reg, value) }, Tag::Plain)
     }
 
     fn wait(&mut self, us: u32) -> ad9361::Result<()> {
-        self.push(Op::Wait { us }, Tag::Plain)
+        self.push(Op::Wait { us: Micros(us) }, Tag::Plain)
     }
 
-    fn poll(&mut self, reg: u16, mask: u8, want: u8, ms: u32) -> ad9361::Result<()> {
-        self.push(Op::Spi { device: SPI_AD9361, word: ad9361::spi_read(reg) }, Tag::Plain)?;
+    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> ad9361::Result<()> {
+        self.push(Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_read(reg) }, Tag::Plain)?;
         // ms = 0: one POLL of one try; else ceil(ms / 255) POLLs
         let n = ms.div_ceil(POLL_MAX_MS).max(1);
         for k in 0..n {
             let this = (ms - k * POLL_MAX_MS).min(POLL_MAX_MS);
-            let op = Op::Poll { mask: mask as u16, value: want as u16, ms: this as u8 };
+            let op = Op::Poll { mask: mask as u16, value: want as u16, ms: PollMs(this as u8) };
             let tag = if k + 1 == n { Tag::PollEnd { reg, mask, want, ms } } else { Tag::PollMid };
             self.push(op, tag)?;
         }
         Ok(())
     }
 
-    fn read<const N: usize>(&mut self, regs: [u16; N]) -> ad9361::Result<[u8; N]> {
+    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> ad9361::Result<[u8; N]> {
         self.values.clear();
         for reg in regs {
-            self.push(Op::Spi { device: SPI_AD9361, word: ad9361::spi_read(reg) }, Tag::Read)?;
+            self.push(Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_read(reg) }, Tag::Read)?;
         }
         self.run_checked()?;
         // the reads are the last N `Read` results, whichever packets they rode
@@ -317,10 +318,10 @@ fn check_all(replies: &[Reply]) -> usb::Result<()> {
 pub fn reset<E: Exec>(ctrl: &mut E) -> usb::Result<u8> {
     let r = ctrl.exec(&[
         Op::Write { addr: regs::RADIO, data: 0 },
-        Op::Wait { us: RESET_LOW_US },
+        Op::Wait { us: Micros(RESET_LOW_US) },
         Op::Write { addr: regs::RADIO, data: RUN },
-        Op::Wait { us: RESET_RECOVERY_US },
-        Op::Spi { device: SPI_AD9361, word: ad9361::spi_read(PRODUCT_ID) },
+        Op::Wait { us: Micros(RESET_RECOVERY_US) },
+        Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_read(PRODUCT_ID) },
     ])?;
     check_all(&r)?;
     Ok(r[4].data as u8)
@@ -340,7 +341,7 @@ pub fn reset<E: Exec>(ctrl: &mut E) -> usb::Result<u8> {
 /// free, whatever state the ADF4001 held before (a measurement on one
 /// board found the clock error the same with and without these words: it
 /// is the TCXO's own, so this is state hygiene, not a frequency fix).
-pub const ADF4001_INTERNAL: [u32; 4] = {
+pub const ADF4001_INTERNAL: [Spi24; 4] = {
     const MUXOUT_DLD: u32 = 1 << 4;
     const PD_POSITIVE: u32 = 1 << 7;
     const CP_THREE_STATE: u32 = 1 << 8;
@@ -348,13 +349,20 @@ pub const ADF4001_INTERNAL: [u32; 4] = {
     const R: u32 = 1;
     const N: u32 = 4;
     let function = MUXOUT_DLD | PD_POSITIVE | CP_THREE_STATE | CP_CURRENTS;
-    [function | 3, function | 2, R << 2, N << 8 | 1]
+    let words = [function | 3, function | 2, R << 2, N << 8 | 1];
+    let mut out = [Spi24::MAX; 4];
+    let mut k = 0;
+    while k < 4 {
+        out[k] = Spi24::new(words[k]).expect("an ADF4001 latch is 24 bits");
+        k += 1;
+    }
+    out
 };
 
 /// Program the ADF4001 for the internal reference (`ADF4001_INTERNAL`), in
 /// one command packet (four 24-bit frames at 10 kHz: about 10 ms).
 pub fn program_reference<E: Exec>(ctrl: &mut E) -> usb::Result<()> {
-    let ops = ADF4001_INTERNAL.map(|word| Op::Spi { device: proto::SPI_ADF4001, word });
+    let ops = ADF4001_INTERNAL.map(|word| Op::Spi { device: SpiDevice::Adf4001, word });
     check_all(&ctrl.exec(&ops)?)
 }
 
@@ -452,7 +460,7 @@ impl<E: Exec> Probe<'_, E> {
     }
 
     /// AD9361 registers, read over SPI.
-    pub fn read<const N: usize>(&mut self, regs: [u16; N]) -> ad9361::Result<[u8; N]> {
+    pub fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> ad9361::Result<[u8; N]> {
         self.0.read(regs)
     }
 }
@@ -712,7 +720,7 @@ impl<E: Exec> Device<E> {
 
     /// AD9361 registers, read over SPI, up or down (a read changes nothing
     /// the device remembers): for diagnosis.
-    pub fn read<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N], Error> {
+    pub fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N], Error> {
         Ok(self.spi().read(regs)?)
     }
 
@@ -820,7 +828,8 @@ mod tests {
             for &op in ops {
                 let reply = |opcode, status, data| Reply { opcode, status, addr: 0, data };
                 out.push(match op {
-                    Op::Spi { device: 0, word } => {
+                    Op::Spi { device: SpiDevice::Ad9361, word } => {
+                        let word = word.get();
                         let reg = (word >> 8 & 0x3FF) as u16;
                         self.last_read = Some(reg);
                         if word & 0x80_0000 != 0 {
@@ -829,7 +838,7 @@ mod tests {
                         reply(3, Status::Ok, (self.rule)(reg, &self.regs) as u32)
                     }
                     // the ADF4001: shifted out, nothing read (PROTOCOL.md 4)
-                    Op::Spi { device: proto::SPI_ADF4001, .. } => reply(3, Status::Ok, 0),
+                    Op::Spi { device: SpiDevice::Adf4001, .. } => reply(3, Status::Ok, 0),
                     Op::Poll { mask, value, ms: _ } => {
                         let v = (self.rule)(self.last_read.expect("POLL after SPI"), &self.regs) as u16;
                         reply(5, if v & mask == value { Status::Ok } else { Status::Timeout }, v as u32)
@@ -858,15 +867,15 @@ mod tests {
     fn spi_words_and_operations() {
         let mut f = Fpga::new(mock::settled);
         let mut b = Spi::new(&mut f);
-        b.write(0x3F4, 0x1B).unwrap();
+        b.write(AdReg::new(0x3F4), 0x1B).unwrap();
         b.wait(20_000).unwrap();
-        b.poll(0x016, 0x80, 0x00, 0).unwrap();
+        b.poll(AdReg::new(0x016), 0x80, 0x00, 0).unwrap();
         b.flush().unwrap();
         assert_eq!(f.ops(), [
-            Op::Spi { device: 0, word: 0x80_0000 | 0x3F4 << 8 | 0x1B },
-            Op::Wait { us: 20_000 },
-            Op::Spi { device: 0, word: 0x00_1600 },
-            Op::Poll { mask: 0x80, value: 0x00, ms: 0 },
+            Op::Spi { device: SpiDevice::Ad9361, word: Spi24::new(0x80_0000 | 0x3F4 << 8 | 0x1B).unwrap() },
+            Op::Wait { us: Micros(20_000) },
+            Op::Spi { device: SpiDevice::Ad9361, word: Spi24::new(0x00_1600).unwrap() },
+            Op::Poll { mask: 0x80, value: 0x00, ms: PollMs(0) },
         ]);
     }
 
@@ -875,7 +884,7 @@ mod tests {
         let mut f = Fpga::new(mock::settled);
         let mut b = Spi::new(&mut f);
         for k in 0..300u16 {
-            b.write(0x200 + k % 40, k as u8).unwrap();
+            b.write(AdReg::new(0x200 + k % 40), k as u8).unwrap();
         }
         assert_eq!(b.stats.packets, 2); // 252 run, 48 queued
         b.flush().unwrap();
@@ -890,12 +899,12 @@ mod tests {
         let mut b = Spi::new(&mut f);
         // 10050 ms (UHD's RF DC limit) = 39 x 255 + 105; 255: one; 256: 255 + 1
         for ms in [10_050, 255, 256, 1] {
-            b.poll(0x016, 0x02, 0x00, ms).unwrap();
+            b.poll(AdReg::new(0x016), 0x02, 0x00, ms).unwrap();
         }
         b.flush().unwrap();
         assert_eq!(b.polls.iter().map(|p| (p.ms, p.ok)).collect::<Vec<_>>(), [(10_050, true), (255, true), (256, true), (1, true)]);
         let ops = f.ops();
-        let polls: Vec<u8> = ops.iter().filter_map(|o| if let Op::Poll { ms, .. } = *o { Some(ms) } else { None }).collect();
+        let polls: Vec<u8> = ops.iter().filter_map(|o| if let Op::Poll { ms, .. } = *o { Some(ms.0) } else { None }).collect();
         let mut want = vec![255; 39];
         want.extend([105, 255, 255, 1, 1]);
         assert_eq!(polls, want);
@@ -911,9 +920,9 @@ mod tests {
         let mut f = Fpga::new(cal_stuck);
         let mut b = Spi::new(&mut f);
         for _ in 0..120 {
-            b.write(0x000, 0).unwrap();
+            b.write(AdReg::new(0x000), 0).unwrap();
         }
-        b.poll(0x016, 0x02, 0x00, 10 * 255).unwrap();
+        b.poll(AdReg::new(0x016), 0x02, 0x00, 10 * 255).unwrap();
         let e = b.flush().unwrap_err();
         assert!(matches!(e, ad9361::Error::Poll { reg: 0x016, mask: 0x02, want: 0, value: 0x02 }), "{e}");
         assert_eq!(b.polls, [PollRecord { reg: 0x016, mask: 2, want: 0, ms: 2550, value: 2, ok: false }]);
@@ -938,7 +947,7 @@ mod tests {
             }
         }
         let mut b = Spi::new(Slow(Fpga::new(mock::settled), 3));
-        b.poll(0x05E, 0x80, 0x80, 2002).unwrap(); // 8 POLLs
+        b.poll(AdReg::new(0x05E), 0x80, 0x80, 2002).unwrap(); // 8 POLLs
         b.flush().unwrap();
         assert!(b.polls[0].ok);
         assert_eq!(b.into_ctrl().0.ops().len(), 1 + 8);
@@ -948,17 +957,17 @@ mod tests {
     fn reads_route_their_values_after_the_queue_and_a_split() {
         let mut f = Fpga::new(mock::settled);
         let mut b = Spi::new(&mut f);
-        b.write(0x1FB, 5).unwrap();
-        b.write(0x1FC, 0x83).unwrap();
-        b.poll(0x05E, 0x80, 0x80, 2002).unwrap();
+        b.write(AdReg::new(0x1FB), 5).unwrap();
+        b.write(AdReg::new(0x1FC), 0x83).unwrap();
+        b.poll(AdReg::new(0x05E), 0x80, 0x80, 2002).unwrap();
         // settled: 0x1EB = (5 x 3 + 1) & 0x3F, 0x1EC = 0x83 & 0x7F, 0x037 = 0x0A
-        assert_eq!(b.read([0x1EB, 0x1EC, 0x037]).unwrap(), [16, 0x03, 0x0A]);
+        assert_eq!(b.read([0x1EB, 0x1EC, 0x037].map(AdReg::new)).unwrap(), [16, 0x03, 0x0A]);
         assert_eq!(b.stats.packets, 1);
         // 125 writes + 3 reads: the first read in the full packet, two after
         for _ in 0..125 {
-            b.write(0x3F4, 0x77).unwrap();
+            b.write(AdReg::new(0x3F4), 0x77).unwrap();
         }
-        assert_eq!(b.read([0x3F4, 0x037, 0x0A3]).unwrap(), [0x77, 0x0A, 0x4A]);
+        assert_eq!(b.read([0x3F4, 0x037, 0x0A3].map(AdReg::new)).unwrap(), [0x77, 0x0A, 0x4A]);
         // 3 writes before: 2 + (1 + 8) + 3 = 14
         assert_eq!(f.sizes(), [14, 126, 2]);
     }
@@ -967,20 +976,20 @@ mod tests {
     fn poll_timeout_is_one_poll_error_reported_once() {
         let mut f = Fpga::new(|reg, regs| if reg == 0x247 { 0x00 } else { mock::settled(reg, regs) });
         let mut b = Spi::new(&mut f);
-        b.poll(0x247, 0x02, 0x02, 0).unwrap();
-        b.poll(0x287, 0x02, 0x02, 0).unwrap();
-        b.write(0x3F4, 1).unwrap(); // runs anyway, as on the FPGA
-        let e = b.read([0x3F4]).unwrap_err();
+        b.poll(AdReg::new(0x247), 0x02, 0x02, 0).unwrap();
+        b.poll(AdReg::new(0x287), 0x02, 0x02, 0).unwrap();
+        b.write(AdReg::new(0x3F4), 1).unwrap(); // runs anyway, as on the FPGA
+        let e = b.read([0x3F4].map(AdReg::new)).unwrap_err();
         assert!(matches!(e, ad9361::Error::Poll { reg: 0x247, mask: 2, want: 2, value: 0 }), "{e}");
         assert_eq!(b.polls.iter().map(|p| (p.reg, p.ok)).collect::<Vec<_>>(), [(0x247, false), (0x287, true)]);
-        assert_eq!(b.read([0x3F4]).unwrap(), [1]);
+        assert_eq!(b.read([0x3F4].map(AdReg::new)).unwrap(), [1]);
     }
 
     #[test]
     fn other_statuses_are_bus_errors() {
         let mut b = Spi::new(Fpga::new(mock::settled));
         // the fake answers a register read as an unknown opcode
-        b.push(Op::Read { addr: 0 }, Tag::Plain).unwrap();
+        b.push(Op::Read { addr: regs::ID }, Tag::Plain).unwrap();
         assert!(matches!(b.flush(), Err(ad9361::Error::Bus(_))));
     }
 
@@ -995,7 +1004,7 @@ mod tests {
     fn bring_up_programs_the_reference_pll_as_uhd_does() {
         let uhd = [0x1F_8193, 0x1F_8192, 0x00_0004, 0x00_0401];
         let adf = |ops: &[Op]| -> Vec<u32> {
-            ops.iter().filter_map(|op| if let Op::Spi { device: proto::SPI_ADF4001, word } = *op { Some(word) } else { None }).collect()
+            ops.iter().filter_map(|op| if let Op::Spi { device: SpiDevice::Adf4001, word } = *op { Some(word.get()) } else { None }).collect()
         };
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
@@ -1003,10 +1012,10 @@ mod tests {
         drop(d);
         assert_eq!(adf(&f.ops()), [uhd, uhd].concat(), "once per bring-up");
         // in its own packet, right after the reset and id
-        assert_eq!(f.packets[1], uhd.map(|word| Op::Spi { device: proto::SPI_ADF4001, word }));
+        assert_eq!(f.packets[1], uhd.map(|word| Op::Spi { device: SpiDevice::Adf4001, word: Spi24::new(word).unwrap() }));
         assert_eq!(f.packets[0][0], Op::Write { addr: regs::RADIO, data: 0 });
         // a wrong id stops the bring-up before it
-        let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID { 0x0B } else { mock::settled(reg, regs) });
+        let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID.get() { 0x0B } else { mock::settled(reg, regs) });
         assert!(Device::bring_up(&mut f).is_err());
         assert!(adf(&f.ops()).is_empty());
     }
@@ -1021,14 +1030,14 @@ mod tests {
         drop(d);
         assert_eq!(f.packets[0], [
             Op::Write { addr: regs::RADIO, data: 0 },
-            Op::Wait { us: RESET_LOW_US },
+            Op::Wait { us: Micros(RESET_LOW_US) },
             Op::Write { addr: regs::RADIO, data: RUN },
-            Op::Wait { us: RESET_RECOVERY_US },
-            Op::Spi { device: 0, word: 0x00_3700 },
+            Op::Wait { us: Micros(RESET_RECOVERY_US) },
+            Op::Spi { device: SpiDevice::Ad9361, word: Spi24::new(0x00_3700).unwrap() },
         ]);
         assert_eq!(f.radio, 0);
         assert_eq!(f.packets.last().unwrap(), &[Op::Write { addr: regs::RADIO, data: 0 }]);
-        let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID { 0x0B } else { mock::settled(reg, regs) });
+        let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID.get() { 0x0B } else { mock::settled(reg, regs) });
         assert!(matches!(Device::bring_up(&mut f), Err((Error::ProductId(0x0B), _))));
         assert_eq!(f.packets.len(), 1);
         // a calibration that never ends fails the bring-up as a poll error,
@@ -1044,7 +1053,7 @@ mod tests {
     fn spi_writes(ops: &[Op], reg: u16) -> Vec<u8> {
         ops.iter()
             .filter_map(|o| match *o {
-                Op::Spi { device: 0, word } if word & 0x80_0000 != 0 && (word >> 8 & 0x3FF) as u16 == reg => Some(word as u8),
+                Op::Spi { device: SpiDevice::Ad9361, word } if word.get() & 0x80_0000 != 0 && (word.get() >> 8 & 0x3FF) as u16 == reg => Some(word.get() as u8),
                 _ => None,
             })
             .collect()
@@ -1078,7 +1087,8 @@ mod tests {
         let mut regs = [0u8; 1024];
         let mut out = Vec::new();
         for op in ops {
-            let Op::Spi { device: 0, word } = *op else { continue };
+            let Op::Spi { device: SpiDevice::Ad9361, word } = *op else { continue };
+            let word = word.get();
             if word & 0x80_0000 == 0 {
                 continue;
             }
@@ -1130,7 +1140,7 @@ mod tests {
             }
         }
         let ops = f.ops();
-        let cals = ops.iter().filter(|op| matches!(op, Op::Spi { device: 0, word } if word >> 8 & 0x3FF == 0x016 && word & 0x80_0000 != 0)).count();
+        let cals = ops.iter().filter(|op| matches!(op, Op::Spi { device: SpiDevice::Ad9361, word } if word.get() >> 8 & 0x3FF == 0x016 && word.get() & 0x80_0000 != 0)).count();
         assert!(cals > 20, "{cals} calibrations: the sequence ran");
         let bad = calibrations_out_of_state(&ops);
         assert!(bad.is_empty(), "{} of {cals}:\n{}", bad.len(), bad.join("\n"));
@@ -1332,7 +1342,7 @@ mod tests {
         let mut steps = Vec::new();
         d.apply_with(&other, |c, _, _| steps.push(*c)).unwrap();
         assert_eq!(d.config(), Some(&other));
-        let reset = [Op::Write { addr: regs::RADIO, data: 0 }, Op::Wait { us: RESET_LOW_US }];
+        let reset = [Op::Write { addr: regs::RADIO, data: 0 }, Op::Wait { us: Micros(RESET_LOW_US) }];
         assert_eq!(d.spi().ctrl().packets[before][..2], reset, "the retry begins with the reset");
         assert_eq!(steps, Config::changes(None, &other), "the whole plan, from an unknown state");
         // negative control: without an error, the same configuration is no change
@@ -1410,19 +1420,19 @@ mod tests {
         let fpga = Fpga::new(|reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) });
         let mut b = Spi::new(Killed { fpga, kill_next: false, killed: Vec::new() });
         // a full packet whose lock poll times out, run when the next write is queued
-        b.poll(0x247, 0x02, 0x02, 0).unwrap();
+        b.poll(AdReg::new(0x247), 0x02, 0x02, 0).unwrap();
         for _ in 0..124 {
-            b.write(0x3F4, 1).unwrap();
+            b.write(AdReg::new(0x3F4), 1).unwrap();
         }
-        b.write(0x3F5, 2).unwrap();
+        b.write(AdReg::new(0x3F5), 2).unwrap();
         b.ctrl().kill_next = true;
         let e = b.flush().unwrap_err();
         assert!(e.to_string().contains("0x3f5"), "the error names the lost operation: {e}");
         // the next call runs only its own operations and reports only them
-        assert_eq!(b.read([0x3F4]).unwrap(), [1]);
+        assert_eq!(b.read([0x3F4].map(AdReg::new)).unwrap(), [1]);
         let k = b.into_ctrl();
-        assert_eq!(k.killed, [vec![Op::Spi { device: 0, word: ad9361::spi_write(0x3F5, 2) }]]);
+        assert_eq!(k.killed, [vec![Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_write(AdReg::new(0x3F5), 2) }]]);
         assert_eq!(k.fpga.packets.len(), 2);
-        assert_eq!(k.fpga.packets[1], [Op::Spi { device: 0, word: ad9361::spi_read(0x3F4) }], "nothing resent");
+        assert_eq!(k.fpga.packets[1], [Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_read(AdReg::new(0x3F4)) }], "nothing resent");
     }
 }

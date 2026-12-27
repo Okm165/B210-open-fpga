@@ -172,9 +172,9 @@ mod tests {
         assert!(register_arg(0x006, false).is_err(), "a gap in the map");
         assert!(register_arg(0x086 + 0x10, false).is_err());
         for a in [0x000, 0x003, 0x030, 0x080, 0x085, 0x08B, 0x0F0] {
-            assert_eq!(register_arg(a, false).unwrap(), a);
+            assert_eq!(register_arg(a, false).unwrap().addr(), a);
         }
-        assert_eq!(register_arg(0x003, true).unwrap(), 0x003);
+        assert_eq!(register_arg(0x003, true).unwrap(), regs::SCRATCH);
         let e = register_arg(0x000, true).unwrap_err().to_string();
         assert!(e.contains("id") && e.contains("read-only"), "{e}");
     }
@@ -298,7 +298,7 @@ struct StreamArgs {
     seconds: f64,
     /// sample format on the bus: sc12 (12-bit codes packed, 3 bytes per
     /// I/Q pair) or sc16 (each code in 16 bits, 4 bytes)
-    #[arg(long, value_enum, default_value_t = Format::Sc12)]
+    #[arg(long, default_value_t = Format::Sc12, value_parser = format_arg())]
     format: Format,
     /// 1 or 2 (one channel is channel 0) [default: what the data port
     /// carries, as the last configuration applied set it: 2 in 2R2T, 1 in
@@ -389,15 +389,24 @@ fn state(on_bus: OnBus, fx3: impl FnOnce() -> Result<u8>) -> Result<String> {
     })
 }
 
+/// `--format`: the wire formats by name (`proto::Format`'s text), each
+/// listed in the help.
+fn format_arg() -> impl clap::builder::TypedValueParser<Value = Format> {
+    use clap::builder::TypedValueParser;
+    const NAMES: [&str; 2] = ["sc16", "sc12"];
+    debug_assert_eq!(Format::ALL.map(|f| f.to_string()), NAMES);
+    clap::builder::PossibleValuesParser::new(NAMES).map(|s| s.parse::<Format>().expect("a listed format"))
+}
+
 /// The address `b210 read` (`write`: false) or `b210 write` takes: one in
 /// the register map (`regs::MAP`), writable for a write. The image reads 0
 /// at an address it does not decode, which would pass for a value.
-fn register_arg(addr: u16, write: bool) -> Result<u16> {
+fn register_arg(addr: u16, write: bool) -> Result<regs::FpgaReg> {
     match regs::register(addr) {
         None => bail!("no register at {addr:#06x}: the map (docs/PROTOCOL.md section 6) has {}",
                       regs::MAP.iter().map(|(a, n, _)| format!("{a:#05x} {n}")).collect::<Vec<_>>().join(", ")),
-        Some((name, regs::Access::Read)) if write => bail!("{name} ({addr:#05x}) is read-only: a write does nothing"),
-        Some(_) => Ok(addr),
+        Some((_, name, regs::Access::Read)) if write => bail!("{name} ({addr:#05x}) is read-only: a write does nothing"),
+        Some((reg, _, _)) => Ok(reg),
     }
 }
 

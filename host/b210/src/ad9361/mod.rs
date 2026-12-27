@@ -204,7 +204,7 @@ pub mod mock;
 use std::f64::consts::{LN_2, PI};
 use tables::GainTable;
 
-use crate::proto::Channels;
+use crate::proto::{Channels, Spi24};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -247,29 +247,29 @@ pub enum Error {
 /// - a queue reaching 126 operations (`proto::MAX_OPS`) is executed first.
 pub trait Bus {
     /// Queue a write of `value` to register `reg`.
-    fn write(&mut self, reg: u16, value: u8) -> Result<()>;
+    fn write(&mut self, reg: AdReg, value: u8) -> Result<()>;
     /// Queue a wait of `us` microseconds.
     fn wait(&mut self, us: u32) -> Result<()>;
     /// Queue a read of `reg` repeated until `value & mask == want`, for at
     /// most `ms` milliseconds (0: one read).
-    fn poll(&mut self, reg: u16, mask: u8, want: u8, ms: u32) -> Result<()>;
+    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> Result<()>;
     /// Run the queue, then read `regs` in order.
-    fn read<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N]>;
+    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N]>;
     /// Run the queue.
     fn flush(&mut self) -> Result<()>;
 }
 
 impl<B: Bus> Bus for &mut B {
-    fn write(&mut self, reg: u16, value: u8) -> Result<()> {
+    fn write(&mut self, reg: AdReg, value: u8) -> Result<()> {
         (**self).write(reg, value)
     }
     fn wait(&mut self, us: u32) -> Result<()> {
         (**self).wait(us)
     }
-    fn poll(&mut self, reg: u16, mask: u8, want: u8, ms: u32) -> Result<()> {
+    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> Result<()> {
         (**self).poll(reg, mask, want, ms)
     }
-    fn read<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N]> {
+    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N]> {
         (**self).read(regs)
     }
     fn flush(&mut self) -> Result<()> {
@@ -277,18 +277,55 @@ impl<B: Bus> Bus for &mut B {
     }
 }
 
+/// An AD9361 register address: 10 bits (the SPI word's bits 17:8). `new`
+/// is a `const fn`, so a constant out of range does not build; at run time
+/// it panics (a programming error), never masks: an address above 0x3FF
+/// used to be cut to its low 10 bits in release builds, a write to another
+/// register.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AdReg(u16);
+
+impl AdReg {
+    #[track_caller]
+    pub const fn new(reg: u16) -> AdReg {
+        assert!(reg < 0x400, "an AD9361 register address has 10 bits");
+        AdReg(reg)
+    }
+
+    /// `reg` if it is an address (below 0x400): for one a user typed.
+    pub const fn try_new(reg: u16) -> Option<AdReg> {
+        if reg < 0x400 { Some(AdReg(reg)) } else { None }
+    }
+
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+/// As the bare address, so that `{:#05x}` and `{:03x?}` print it as before.
+impl std::fmt::Debug for AdReg {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::fmt::LowerHex for AdReg {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        std::fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
 /// The 24-bit SPI word writing `value` to `reg` (MSB first): bit 23 write,
 /// bits 22:20 byte count - 1 = 0, bits 17:8 the 10-bit address, bits 7:0 the
 /// data (AD9361 SPI instruction word; UHD ad9361_ctrl.cpp).
-pub fn spi_write(reg: u16, value: u8) -> u32 {
-    1 << 23 | spi_read(reg) | value as u32
+pub fn spi_write(reg: AdReg, value: u8) -> Spi24 {
+    Spi24::new(1 << 23 | spi_read(reg).get() | value as u32).expect("24 bits")
 }
 
 /// The 24-bit SPI word reading `reg`: bit 23 clear; the chip returns the
 /// value in the last 8 bits shifted.
-pub fn spi_read(reg: u16) -> u32 {
-    debug_assert!(reg < 0x400);
-    (reg as u32 & 0x3FF) << 8
+pub fn spi_read(reg: AdReg) -> Spi24 {
+    Spi24::new((reg.0 as u32) << 8).expect("24 bits")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -523,7 +560,7 @@ const BIST_MINUS_6DB: u8 = 1 << 4;
 /// Data port loopback (register 0x3F5 bit 0): tx port onto rx port.
 const LOOPBACK: u16 = 0x3F5;
 /// The registers of the data-port test mode, for `test_from_registers`.
-pub const TEST_REGS: [u16; 2] = [BIST, LOOPBACK];
+pub const TEST_REGS: [AdReg; 2] = [AdReg::new(BIST), AdReg::new(LOOPBACK)];
 
 /// The test mode the values of `TEST_REGS` select at the receive data
 /// port, as `set_test` writes them; a BIST injected elsewhere (the tx
@@ -565,7 +602,7 @@ fn nearly_equal(a: f64, b: f64) -> bool {
 /// The registers that set the rx sample rate, for `rate_from_registers`:
 /// the rx filter stages (0x003), the BBPLL divider (0x00A bits 2:0), the
 /// BBPLL words (0x041-0x044) and its reference scaler (0x045).
-pub const RATE_REGS: [u16; 7] = [0x003, 0x00A, 0x041, 0x042, 0x043, 0x044, 0x045];
+pub const RATE_REGS: [AdReg; 7] = [AdReg(0x003), AdReg(0x00A), AdReg(0x041), AdReg(0x042), AdReg(0x043), AdReg(0x044), AdReg(0x045)];
 
 /// The rx sample rate the chip runs at, Hz, from the values of `RATE_REGS`
 /// read back: BB_REF (nint + nfrac / BB_MOD) / 2^k over the decimation, as
@@ -589,7 +626,10 @@ pub fn rate_from_registers(v: [u8; 7]) -> Option<f64> {
 /// What a recording says the rx side ran at, read back from the chip's
 /// registers (SigMF, `capture`): the registers, in this order, of
 /// `rx_from_registers`.
-pub const RX_REGS: [u16; 10] = [0x231, 0x232, 0x233, 0x234, 0x235, 0x005, 0x109, 0x10C, 0x1FB, 0x1FC];
+pub const RX_REGS: [AdReg; 10] = [
+    AdReg(0x231), AdReg(0x232), AdReg(0x233), AdReg(0x234), AdReg(0x235), AdReg(0x005), AdReg(0x109), AdReg(0x10C),
+    AdReg(0x1FB), AdReg(0x1FC),
+];
 
 /// The rx side as the chip holds it: the LO the RF PLL's words reach, each
 /// channel's gain, the bandwidth its baseband filter was calibrated to.
@@ -889,7 +929,15 @@ impl<B: Bus> Ad9361<B> {
     // -- the sequence -------------------------------------------------------------
 
     fn w(&mut self, reg: u16, value: u8) -> Result<()> {
-        self.bus.write(reg, value)
+        self.bus.write(AdReg::new(reg), value)
+    }
+
+    fn poll_reg(&mut self, reg: u16, mask: u8, want: u8, ms: u32) -> Result<()> {
+        self.bus.poll(AdReg::new(reg), mask, want, ms)
+    }
+
+    fn read_regs<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N]> {
+        self.bus.read(regs.map(AdReg::new))
     }
 
     fn writes(&mut self, list: &[(u16, u8)]) -> Result<()> {
@@ -902,17 +950,17 @@ impl<B: Bus> Ad9361<B> {
 
     /// Fail unless `reg & mask == want` now (a single-try POLL).
     fn check(&mut self, reg: u16, mask: u8, want: u8) -> Result<()> {
-        self.bus.poll(reg, mask, want, 0)
+        self.poll_reg(reg, mask, want, 0)
     }
 
     /// Start a calibration and wait for its bit in 0x016 to clear.
     fn calibrate(&mut self, bit: u8, limit_ms: u32) -> Result<()> {
         self.w(CAL_CTRL, bit)?;
-        self.bus.poll(CAL_CTRL, bit, 0, limit_ms)
+        self.poll_reg(CAL_CTRL, bit, 0, limit_ms)
     }
 
     fn ensm_state(&mut self) -> Result<u8> {
-        Ok(self.bus.read([ENSM_STATE])?[0] & 0x0F)
+        Ok(self.read_regs([ENSM_STATE])?[0] & 0x0F)
     }
 
     /// UHD initialize(), from the reset on.
@@ -926,7 +974,7 @@ impl<B: Bus> Ad9361<B> {
         // over the FPGA's SPI master)
         self.writes(&[(0x000, 0x01), (0x000, 0x00)])?;
         self.wait_ms(20)?;
-        let id = self.bus.read([0x037])?[0] & 0xF8;
+        let id = self.read_regs([0x037])?[0] & 0xF8;
         if id != 0x08 {
             return Err(Error::ProductId(id));
         }
@@ -1075,7 +1123,7 @@ impl<B: Bus> Ad9361<B> {
             // UHD waits without a limit; the flush takes six ADC_CLK / 64
             // periods (UG-570 as UHD's ad936x_manager quotes it), under 40 us
             // at the slowest ADC clock (10.56 MHz)
-            self.bus.poll(ENSM_STATE, 0x0F, STATE_ALERT, 1)?;
+            self.poll_reg(ENSM_STATE, 0x0F, STATE_ALERT, 1)?;
         }
         self.w(0x002, self.txfilt)?;
         self.w(0x003, self.rxfilt)?;
@@ -1246,7 +1294,7 @@ impl<B: Bus> Ad9361<B> {
         // calibrate (0x03F bit 2 starts it), raise the KV and phase margin,
         // wait for lock (0x05E bit 7): UHD checks 1001 times, 2 ms apart
         self.writes(&[(0x03F, 0x05), (0x03F, 0x01), (0x04C, 0x86), (0x04D, 0x01), (0x04D, 0x05)])?;
-        self.bus.poll(0x05E, 0x80, 0x80, uhd_limit(1001, 2))?;
+        self.poll_reg(0x05E, 0x80, 0x80, uhd_limit(1001, 2))?;
         self.bbpll = self.bbpll & 0xF8 | k as u8;
         self.bbpll_freq = actual;
         self.adc_freq = actual / (1 << k) as f64;
@@ -1342,7 +1390,7 @@ impl<B: Bus> Ad9361<B> {
         ])?;
         // 2 ms to lock (UHD), then the lock bit (0x247 bit 1), polled (ADI)
         self.wait_ms(2)?;
-        self.bus.poll(0x247 + o, 0x02, 0x02, PLL_LOCK_MS)?;
+        self.poll_reg(0x247 + o, 0x02, 0x02, PLL_LOCK_MS)?;
         self.lo[dir as usize] = lo;
         Ok(lo)
     }
@@ -1373,7 +1421,7 @@ impl<B: Bus> Ad9361<B> {
         self.check(ENSM_STATE, 0x0F, STATE_ALERT)?;
         for o in [0, 0x40] {
             self.w(0x23D + o, 0x04)?;
-            self.bus.poll(0x244 + o, 0x80, 0x80, uhd_limit(6, 1))?;
+            self.poll_reg(0x244 + o, 0x80, 0x80, uhd_limit(6, 1))?;
             self.w(0x23D + o, 0x00)?;
         }
         Ok(())
@@ -1474,7 +1522,7 @@ impl<B: Bus> Ad9361<B> {
     /// filter's R and C, so that its corner is at 2.5 bbbw where the filter's
     /// is at 1.4 bbbw; bbbw in [400 kHz, 28 MHz] (1 .. 70 MHz / 2.5).
     fn calibrate_rx_tia(&mut self, rf_bw: f64) -> Result<()> {
-        let [c3_msb, c3_lsb, r2346] = self.bus.read([0x1EB, 0x1EC, 0x1E6])?;
+        let [c3_msb, c3_lsb, r2346] = self.read_regs([0x1EB, 0x1EC, 0x1E6])?;
         let bbbw = self.bbbw(rf_bw, RX_TIA_BBBW);
         let ceil_mhz = (bbbw / 1e6).ceil();
         // filter C in fF: 160 fF x msb + 10 fF x lsb + 140 fF; R in ohms: 18.3 k x code
@@ -1553,7 +1601,7 @@ impl<B: Bus> Ad9361<B> {
     fn setup_adc(&mut self) -> Result<()> {
         // the rx filter's bandwidth as tuned: f_bbpll / div x ln 2 / (1.4 x 2 pi), MHz
         let bbbw_mhz = ((self.bbpll_freq / 1e6) / self.rx_tune_div as f64 * LN_2 / (1.4 * 2.0 * PI)).clamp(0.20, 28.0);
-        let [c3_msb, c3_lsb, r2346] = self.bus.read([0x1EB, 0x1EC, 0x1E6])?;
+        let [c3_msb, c3_lsb, r2346] = self.read_regs([0x1EB, 0x1EC, 0x1E6])?;
         let (c3_msb, c3_lsb, r2346) = ((c3_msb & 0x3F) as f64, (c3_lsb & 0x7F) as f64, r2346 & 0x07);
         let fsadc = self.adc_freq / 1e6;
         // 1 / (2 pi x 1.4 bbbw x R x C), the filter's RC against the corner,
@@ -1721,11 +1769,11 @@ impl<B: Bus> Ad9361<B> {
     /// converged ADI's search over the RX NCO phase (module header,
     /// changes from UHD). The status of the last calibration run.
     fn tx_quadrature_routine(&mut self, on: Channels, judged: bool) -> Result<[u8; 2]> {
-        let nco = self.bus.read([0x0A3])?[0] & 0xC0;
+        let nco = self.read_regs([0x0A3])?[0] & 0xC0;
         // 0x0A0: rx NCO frequency bits 6:5, phase offset bits 4:0
         let phase_word = |phase: u8| phase | nco >> 1;
         self.w(0x0A0, phase_word(TX_QUAD_PHASE))?;
-        let reg0a3 = self.bus.read([0x0A3])?[0];
+        let reg0a3 = self.read_regs([0x0A3])?[0];
         self.w(0x0A3, reg0a3 & 0x3F | nco)?;
         // tone = rate x FIR factor x (NCO + 1) / 32 x 2; the rx filter
         // passes rate / 2, within [200 kHz, 28 MHz]
@@ -1775,7 +1823,7 @@ impl<B: Bus> Ad9361<B> {
     /// TX1_LO_CONV, TX1_SSB_CONV). Both channels are on while it runs
     /// (`with_chains_on`), so both are read, as ADI does with two.
     fn tx_quadrature_status(&mut self) -> Result<[u8; 2]> {
-        self.bus.read([0x0A7, 0x0A8])
+        self.read_regs([0x0A7, 0x0A8])
     }
 }
 
@@ -1912,8 +1960,18 @@ mod tests {
     #[test]
     fn spi_words_are_uhds() {
         // UHD: write 0x800000 | reg << 8 & 0x3FFF00 | value; read reg << 8
-        assert_eq!(spi_write(0x3F4, 0x1B), 0x80_0000 | 0x3F4 << 8 | 0x1B);
-        assert_eq!(spi_read(0x037), 0x00_3700);
+        assert_eq!(spi_write(AdReg::new(0x3F4), 0x1B).get(), 0x80_0000 | 0x3F4 << 8 | 0x1B);
+        assert_eq!(spi_read(AdReg::new(0x037)).get(), 0x00_3700);
+        assert_eq!(spi_write(AdReg::new(0x3FF), 0xFF).get(), 0x83_FFFF);
+    }
+
+    /// TYP-B3 (row 7 of h6-design.md 2.3): an address above 0x3FF was cut to
+    /// its low 10 bits in a release build (`reg & 0x3FF`): 0x400 wrote 0x000.
+    #[test]
+    fn an_address_has_ten_bits() {
+        assert_eq!(AdReg::try_new(0x3FF).map(AdReg::get), Some(0x3FF));
+        assert_eq!(AdReg::try_new(0x400), None);
+        assert!(std::panic::catch_unwind(|| AdReg::new(0x400)).is_err());
     }
 
     /// Every band edge, and next to it.
@@ -2217,7 +2275,7 @@ mod tests {
     #[test]
     fn the_rx_read_back_is_what_was_set() {
         let mut d = Ad9361::init(Mock::settled()).unwrap();
-        let back = |d: &mut Ad9361<Mock>| { let r = &d.bus().regs; rx_from_registers(RX_REGS.map(|a| r[a as usize])).unwrap() };
+        let back = |d: &mut Ad9361<Mock>| { let r = &d.bus().regs; rx_from_registers(RX_REGS.map(|a| r[a.get() as usize])).unwrap() };
         for f in [MIN_LO, 93.75e6, 433.92e6, 806e6, 1.5e9, 2.45e9, 3.611e9, 5.8e9, MAX_LO, 1_234_567_891.0] {
             let lo = d.tune_lo(Dir::Rx, f).unwrap();
             assert_eq!(back(&mut d).lo_hz, lo, "{f}");
@@ -2251,7 +2309,7 @@ mod tests {
         for &rate in &rates {
             let reached = d.set_rate(rate).unwrap();
             let r = &d.bus().regs;
-            let back = rate_from_registers(RATE_REGS.map(|a| r[a as usize])).unwrap();
+            let back = rate_from_registers(RATE_REGS.map(|a| r[a.get() as usize])).unwrap();
             assert!((back - reached).abs() <= 1e-15 * reached, "{rate}: reached {reached}, read back {back}");
             d.bus().log.clear();
         }
@@ -2667,7 +2725,7 @@ mod tests {
     #[test]
     fn the_test_mode_read_back_is_the_one_set() {
         let mut d = Ad9361::init(Mock::settled()).unwrap();
-        let read = |d: &mut Ad9361<Mock>| test_from_registers(TEST_REGS.map(|a| d.bus().regs[a as usize]));
+        let read = |d: &mut Ad9361<Mock>| test_from_registers(TEST_REGS.map(|a| d.bus().regs[a.get() as usize]));
         assert_eq!(read(&mut d), Test::None, "after init");
         for a in [Test::Tone, Test::Prbs, Test::Loopback, Test::None] {
             for b in [Test::Tone, Test::Prbs, Test::Loopback, Test::None] {

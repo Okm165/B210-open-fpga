@@ -9,46 +9,78 @@
 //! are here so the map matches the RTL and PROTOCOL.md; none is a hint that
 //! the CLI has a timed mode.
 
-pub const ID: u16 = 0x000;
-pub const VERSION: u16 = 0x001;
-pub const BUILD: u16 = 0x002;
-pub const SCRATCH: u16 = 0x003;
-pub const STATUS: u16 = 0x004;
+/// An FPGA register: one of `MAP`'s addresses, the only ones the image
+/// decodes (an address not in it reads 0 and takes no write). The
+/// constructor is private: a register is a constant below or
+/// `FpgaReg::mapped`, so an operation never names an address the image
+/// ignores (h6-design.md 1.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FpgaReg(u16);
+
+impl FpgaReg {
+    /// The register at `addr`, if the map has one there.
+    pub fn mapped(addr: u16) -> Option<FpgaReg> {
+        MAP.iter().find(|(r, _, _)| r.0 == addr).map(|(r, _, _)| *r)
+    }
+
+    /// Its address (PROTOCOL.md 6).
+    pub const fn addr(self) -> u16 {
+        self.0
+    }
+
+    /// Its name and access, as `MAP` lists them.
+    pub fn row(self) -> (&'static str, Access) {
+        MAP.iter().find(|(r, _, _)| *r == self).map(|(_, n, x)| (*n, *x)).expect("every FpgaReg is in MAP")
+    }
+}
+
+impl std::fmt::LowerHex for FpgaReg {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        std::fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+pub const ID: FpgaReg = FpgaReg(0x000);
+pub const VERSION: FpgaReg = FpgaReg(0x001);
+pub const BUILD: FpgaReg = FpgaReg(0x002);
+pub const SCRATCH: FpgaReg = FpgaReg(0x003);
+pub const STATUS: FpgaReg = FpgaReg(0x004);
 /// Sample strobes counted in the last 1 ms of the bus clock: the sample
 /// rate in kS/s.
-pub const SAMPLE_RATE: u16 = 0x005;
-pub const TIME_LO: u16 = 0x010;
-pub const TIME_HI: u16 = 0x011;
-pub const TIME_SET_LO: u16 = 0x012;
-pub const TIME_SET_HI: u16 = 0x013;
-pub const TIME_CTRL: u16 = 0x014;
-pub const RX_CTRL: u16 = 0x020;
-pub const RX_COUNT: u16 = 0x021;
-pub const RX_AT_LO: u16 = 0x022;
-pub const RX_AT_HI: u16 = 0x023;
-pub const RX_SPP: u16 = 0x024;
+pub const SAMPLE_RATE: FpgaReg = FpgaReg(0x005);
+pub const TIME_LO: FpgaReg = FpgaReg(0x010);
+pub const TIME_HI: FpgaReg = FpgaReg(0x011);
+pub const TIME_SET_LO: FpgaReg = FpgaReg(0x012);
+pub const TIME_SET_HI: FpgaReg = FpgaReg(0x013);
+pub const TIME_CTRL: FpgaReg = FpgaReg(0x014);
+pub const RX_CTRL: FpgaReg = FpgaReg(0x020);
+pub const RX_COUNT: FpgaReg = FpgaReg(0x021);
+pub const RX_AT_LO: FpgaReg = FpgaReg(0x022);
+pub const RX_AT_HI: FpgaReg = FpgaReg(0x023);
+pub const RX_SPP: FpgaReg = FpgaReg(0x024);
 /// Radio control: bit 0 drives the AD9361 RESETB pin, 0 = held in reset
 /// (the value after the FPGA loads), 1 = released.
-pub const RADIO: u16 = 0x030;
+pub const RADIO: FpgaReg = FpgaReg(0x030);
 /// The front end's band-select switches (`bands`). Not in FPGA images up
 /// to build 8, which ignore a write to it and read 0.
-pub const BANDS: u16 = 0x031;
-/// Event counter of code k (PROTOCOL.md 5) at EVENTS + k - 1.
-pub const EVENTS: u16 = 0x080;
+pub const BANDS: FpgaReg = FpgaReg(0x031);
+/// The event counters of codes 1 .. 6 (PROTOCOL.md 5), 0x080 .. 0x085:
+/// code k at index k - 1.
+pub const EVENTS: [FpgaReg; 6] = [FpgaReg(0x080), FpgaReg(0x081), FpgaReg(0x082), FpgaReg(0x083), FpgaReg(0x084), FpgaReg(0x085)];
 /// Sample times lost crossing from the sample clock to the bus clock (a
 /// design error if ever nonzero); also counted in event 1, OVERFLOW.
-pub const RX_CDC_LOST: u16 = 0x086;
-pub const CMD_DROPPED: u16 = 0x087;
+pub const RX_CDC_LOST: FpgaReg = FpgaReg(0x086);
+pub const CMD_DROPPED: FpgaReg = FpgaReg(0x087);
 /// Words (4 bytes) in the rx ring now, and the most since the last clear
 /// (write any value). Depth 2^17 words = 512 KiB.
-pub const RX_USED: u16 = 0x088;
-pub const RX_HWM: u16 = 0x089;
+pub const RX_USED: FpgaReg = FpgaReg(0x088);
+pub const RX_HWM: FpgaReg = FpgaReg(0x089);
 /// The same for the tx ring, depth 2^16 words = 256 KiB.
-pub const TX_USED: u16 = 0x08A;
-pub const TX_HWM: u16 = 0x08B;
+pub const TX_USED: FpgaReg = FpgaReg(0x08A);
+pub const TX_HWM: FpgaReg = FpgaReg(0x08B);
 pub const RX_RING_WORDS: u32 = 1 << 17;
 pub const TX_RING_WORDS: u32 = 1 << 16;
-pub const RX_SOURCE: u16 = 0x0F0;
+pub const RX_SOURCE: FpgaReg = FpgaReg(0x0F0);
 
 /// Whether the host may read and write a register (PROTOCOL.md 6,
 /// Access: r, rw; time_ctrl's "w / r" is both).
@@ -62,7 +94,7 @@ pub enum Access {
 /// PROTOCOL.md section 6 lists them (tests/protocol_tables.rs holds the
 /// two equal). The one table: an address not in it reads 0 and takes no
 /// write on the image, so `b210 read/write` refuse it.
-pub const MAP: [(u16, &str, Access); 31] = {
+pub const MAP: [(FpgaReg, &str, Access); 31] = {
     use Access::{Read as R, ReadWrite as RW};
     [
         (ID, "id", R), (VERSION, "version", R), (BUILD, "build", R), (SCRATCH, "scratch", RW),
@@ -71,16 +103,16 @@ pub const MAP: [(u16, &str, Access); 31] = {
         (TIME_SET_HI, "time_set_hi", RW), (TIME_CTRL, "time_ctrl", RW),
         (RX_CTRL, "rx_ctrl", RW), (RX_COUNT, "rx_count", RW), (RX_AT_LO, "rx_at_lo", RW), (RX_AT_HI, "rx_at_hi", RW),
         (RX_SPP, "rx_spp", RW), (RADIO, "radio", RW), (BANDS, "bands", RW),
-        (EVENTS, "events 1", R), (EVENTS + 1, "events 2", R), (EVENTS + 2, "events 3", R),
-        (EVENTS + 3, "events 4", R), (EVENTS + 4, "events 5", R), (EVENTS + 5, "events 6", R),
+        (EVENTS[0], "events 1", R), (EVENTS[1], "events 2", R), (EVENTS[2], "events 3", R),
+        (EVENTS[3], "events 4", R), (EVENTS[4], "events 5", R), (EVENTS[5], "events 6", R),
         (RX_CDC_LOST, "rx_cdc_lost", R), (CMD_DROPPED, "cmd_dropped", R), (RX_USED, "rx_used", R),
         (RX_HWM, "rx_hwm", RW), (TX_USED, "tx_used", R), (TX_HWM, "tx_hwm", RW), (RX_SOURCE, "rx_source", RW),
     ]
 };
 
-/// The row of `MAP` at `addr`: its name and access.
-pub fn register(addr: u16) -> Option<(&'static str, Access)> {
-    MAP.iter().find(|(a, _, _)| *a == addr).map(|(_, n, x)| (*n, *x))
+/// The row of `MAP` at `addr`: its register, name and access.
+pub fn register(addr: u16) -> Option<(FpgaReg, &'static str, Access)> {
+    FpgaReg::mapped(addr).map(|r| (r, r.row().0, r.row().1))
 }
 
 /// `id`: "B210".
@@ -216,19 +248,19 @@ use crate::usb::{Ctrl, Error, Result, Transport};
 /// board, which may read the FPGA's registers but writes only its own.
 pub trait Registers {
     /// Registers in one command packet, so they describe the same moment.
-    fn read_all(&mut self, addrs: &[u16]) -> Result<Vec<u32>>;
+    fn read_all(&mut self, addrs: &[FpgaReg]) -> Result<Vec<u32>>;
 
-    fn read(&mut self, addr: u16) -> Result<u32> {
+    fn read(&mut self, addr: FpgaReg) -> Result<u32> {
         Ok(self.read_all(&[addr])?[0])
     }
 }
 
 impl<T: Transport> Registers for Ctrl<T> {
-    fn read_all(&mut self, addrs: &[u16]) -> Result<Vec<u32>> {
+    fn read_all(&mut self, addrs: &[FpgaReg]) -> Result<Vec<u32>> {
         Ctrl::read_all(self, addrs)
     }
 
-    fn read(&mut self, addr: u16) -> Result<u32> {
+    fn read(&mut self, addr: FpgaReg) -> Result<u32> {
         Ctrl::read(self, addr)
     }
 }
@@ -236,7 +268,7 @@ impl<T: Transport> Registers for Ctrl<T> {
 /// The event counters by code 1 .. 6 (index code - 1), then rx_cdc_lost.
 pub type Counters = [u32; 7];
 /// The counters' addresses, in `Counters` order.
-pub const COUNTER_ADDRS: [u16; 7] = [EVENTS, EVENTS + 1, EVENTS + 2, EVENTS + 3, EVENTS + 4, EVENTS + 5, RX_CDC_LOST];
+pub const COUNTER_ADDRS: [FpgaReg; 7] = [EVENTS[0], EVENTS[1], EVENTS[2], EVENTS[3], EVENTS[4], EVENTS[5], RX_CDC_LOST];
 pub const COUNTER_NAMES: [&str; 7] = ["OVERFLOW", "UNDERFLOW", "LATE", "SEQ_ERROR", "BURST_ACK", "BAD_PACKET", "rx_cdc_lost"];
 
 /// The time now (reading time_lo latches time_hi: both in one command).
@@ -348,7 +380,7 @@ pub struct Health {
 
 pub fn health(ctrl: &mut impl Registers) -> Result<Health> {
     let r = ctrl.read_all(&[
-        STATUS, RX_CTRL, SAMPLE_RATE, EVENTS, EVENTS + 1, EVENTS + 2, EVENTS + 3, EVENTS + 4, EVENTS + 5, RX_CDC_LOST,
+        STATUS, RX_CTRL, SAMPLE_RATE, EVENTS[0], EVENTS[1], EVENTS[2], EVENTS[3], EVENTS[4], EVENTS[5], RX_CDC_LOST,
         CMD_DROPPED, RX_USED, RX_HWM, TX_USED, TX_HWM, TIME_LO, TIME_HI,
     ])?;
     Ok(Health {

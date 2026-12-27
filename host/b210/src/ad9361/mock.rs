@@ -9,7 +9,7 @@
 //! (tests/ad9361_golden/harness.cpp) answers UHD's reads with the same rule,
 //! so the same driver decisions follow on both sides.
 
-use super::{Bus, Error, Result};
+use super::{AdReg, Bus, Error, Result};
 
 /// One bus access, as the driver issued it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +65,8 @@ impl Mock {
 }
 
 impl Bus for Mock {
-    fn write(&mut self, reg: u16, value: u8) -> Result<()> {
+    fn write(&mut self, reg: AdReg, value: u8) -> Result<()> {
+        let reg = reg.get();
         self.queued += 1;
         self.regs[reg as usize] = value;
         self.log.push(Access::Write { reg, value });
@@ -78,7 +79,8 @@ impl Bus for Mock {
         Ok(())
     }
 
-    fn poll(&mut self, reg: u16, mask: u8, want: u8, ms: u32) -> Result<()> {
+    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> Result<()> {
+        let reg = reg.get();
         self.queued += 1;
         let value = self.value(reg);
         let ok = value & mask == want;
@@ -89,10 +91,10 @@ impl Bus for Mock {
         Ok(())
     }
 
-    fn read<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N]> {
+    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N]> {
         self.queued += 1;
         self.run()?;
-        Ok(regs.map(|reg| self.value(reg)))
+        Ok(regs.map(|reg| self.value(reg.get())))
     }
 
     fn flush(&mut self) -> Result<()> {

@@ -358,6 +358,6 @@ fn register_rows() -> Vec<(u16, String, b210::regs::Access)> {
 #[test]
 fn protocol_md_section_6_is_regs_map() {
     let doc = register_rows();
-    let map: Vec<(u16, String, b210::regs::Access)> = b210::regs::MAP.iter().map(|(a, n, x)| (*a, n.to_string(), *x)).collect();
+    let map: Vec<(u16, String, b210::regs::Access)> = b210::regs::MAP.iter().map(|(a, n, x)| (a.addr(), n.to_string(), *x)).collect();
     assert_eq!(map, doc);
 }

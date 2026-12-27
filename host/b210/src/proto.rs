@@ -16,6 +16,8 @@
 //! PROTOCOL.md section 2 and fpga/rtl/protocol.vh.
 
 use std::ops::{BitAnd, BitOr, BitOrAssign, Range};
+use crate::regs::FpgaReg;
+use crate::units::{Micros, PollMs};
 
 /// FX3 DMA buffer of a data endpoint (EP2, EP6), bytes.
 pub const DATA_BUFFER: usize = 16_384;
@@ -63,8 +65,9 @@ impl Kind {
 
 /// Samples on the wire (section 3); a header's format 0 (no samples) is
 /// `Header::format == None`. A stream's setting, chosen on the command
-/// line: "sc16", "sc12" (`--format`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+/// line: "sc16", "sc12" (`--format`; its text is `Display` and `FromStr`,
+/// the binaries' parser is theirs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     /// Each value c << 4 in 16 bits: 4 bytes per complex sample.
     Sc16 = 1,
@@ -81,7 +84,18 @@ impl std::fmt::Display for Format {
     }
 }
 
+impl std::str::FromStr for Format {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Format, String> {
+        Format::ALL.into_iter().find(|f| f.to_string() == s).ok_or_else(|| format!("{s:?}: expected sc16 or sc12"))
+    }
+}
+
 impl Format {
+    /// Every format, in code order.
+    pub const ALL: [Format; 2] = [Format::Sc16, Format::Sc12];
+
     /// The format of code `code` (word 0 [23:20]); None for 0 (no samples:
     /// `Header::format == None`) and for a code PROTOCOL.md does not define.
     pub fn from_code(code: u8) -> Option<Format> {
@@ -356,6 +370,9 @@ pub enum Error {
     /// A value that is no 12-bit code: the first, and its index.
     #[error("value {value} at index {index} is no 12-bit code, expected {} to {}", CODES.start(), CODES.end())]
     NotACode { index: usize, value: i16 },
+    /// An event record whose channel byte is no channel mask (bits above 1).
+    #[error("event record channel byte {0:#04x}, expected a channel mask (0 to 3)")]
+    EventChannels(u8),
 }
 
 impl Header {
@@ -586,40 +603,95 @@ pub fn tx_packet(mut h: Header, values: &[i16], out: &mut [u8; DATA_BUFFER]) -> 
 
 // -- commands, results, events --------------------------------------------------
 
-/// SPI device numbers of the SPI operation.
-pub const SPI_AD9361: u8 = 0;
-pub const SPI_ADF4001: u8 = 1;
+/// The SPI operation's device (its `arg`, PROTOCOL.md 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SpiDevice {
+    /// The AD9361: 24-bit frames, the last 8 bits read back.
+    Ad9361 = 0,
+    /// The ADF4001 reference PLL: shifted out, nothing read (0).
+    Adf4001 = 1,
+}
 
+impl SpiDevice {
+    pub fn from_code(code: u8) -> Option<SpiDevice> {
+        match code {
+            0 => Some(SpiDevice::Ad9361),
+            1 => Some(SpiDevice::Adf4001),
+            _ => None,
+        }
+    }
+}
+
+/// A 24-bit SPI frame: the SPI operation shifts out bits 23:0, MSB first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Spi24(u32);
+
+impl Spi24 {
+    pub const MAX: Spi24 = Spi24((1 << 24) - 1);
+
+    /// `word` if it fits 24 bits (no silent truncation).
+    pub const fn new(word: u32) -> Option<Spi24> {
+        if word <= Self::MAX.0 { Some(Spi24(word)) } else { None }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// One control operation (PROTOCOL.md 4). Every field is its wire field's
+/// type: an FPGA register is one of the map's (`regs::FpgaReg`), a frame
+/// fits 24 bits, a device is one the image drives, a POLL's limit is its
+/// 8-bit argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// Register `addr` := `data`.
-    Write { addr: u16, data: u32 },
+    Write { addr: FpgaReg, data: u32 },
     /// Value of register `addr`.
-    Read { addr: u16 },
-    /// Shift `word[23:0]` out to `device`, MSB first; result: 8 bits read back.
-    Spi { device: u8, word: u32 },
+    Read { addr: FpgaReg },
+    /// Shift `word` out to `device`, MSB first; result: 8 bits read back.
+    Spi { device: SpiDevice, word: Spi24 },
     /// Wait `us` microseconds.
-    Wait { us: u32 },
+    Wait { us: Micros },
     /// Repeat the last Read or Spi the FPGA executed (in this packet or an
     /// earlier one) until `(result[15:0] & mask) == value`, for at most `ms`
     /// milliseconds (0: one try).
-    Poll { mask: u16, value: u16, ms: u8 },
+    Poll { mask: u16, value: u16, ms: PollMs },
 }
 
 impl Op {
-    fn encode(&self) -> [u8; 8] {
+    /// The operation's 8 bytes: word 0 = opcode << 24 | arg << 16 | addr,
+    /// word 1 = data, little-endian.
+    pub fn encode(&self) -> [u8; 8] {
         let (opcode, arg, addr, data): (u32, u32, u32, u32) = match *self {
-            Op::Write { addr, data } => (1, 0, addr as u32, data),
-            Op::Read { addr } => (2, 0, addr as u32, 0),
-            Op::Spi { device, word } => (3, device as u32, 0, word & 0xFF_FFFF),
-            Op::Wait { us } => (4, 0, 0, us),
-            Op::Poll { mask, value, ms } => (5, ms as u32, 0, (mask as u32) << 16 | value as u32),
+            Op::Write { addr, data } => (1, 0, addr.addr() as u32, data),
+            Op::Read { addr } => (2, 0, addr.addr() as u32, 0),
+            Op::Spi { device, word } => (3, device as u32, 0, word.get()),
+            Op::Wait { us } => (4, 0, 0, us.0),
+            Op::Poll { mask, value, ms } => (5, ms.0 as u32, 0, (mask as u32) << 16 | value as u32),
         };
         let a = opcode << 24 | arg << 16 | addr;
         let mut b = [0; 8];
         b[0..4].copy_from_slice(&a.to_le_bytes());
         b[4..8].copy_from_slice(&data.to_le_bytes());
         b
+    }
+
+    /// The operation of 8 bytes, None for anything `encode` does not
+    /// write: an unknown opcode, an unmapped register, an unknown device, a
+    /// frame above 24 bits, or a field the opcode does not use set.
+    pub fn decode(b: &[u8; 8]) -> Option<Op> {
+        let a = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let data = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let (opcode, arg, addr) = ((a >> 24) as u8, (a >> 16) as u8, a as u16);
+        match (opcode, arg, addr) {
+            (1, 0, _) => Some(Op::Write { addr: FpgaReg::mapped(addr)?, data }),
+            (2, 0, _) if data == 0 => Some(Op::Read { addr: FpgaReg::mapped(addr)? }),
+            (3, _, 0) => Some(Op::Spi { device: SpiDevice::from_code(arg)?, word: Spi24::new(data)? }),
+            (4, 0, 0) => Some(Op::Wait { us: Micros(data) }),
+            (5, ms, 0) => Some(Op::Poll { mask: (data >> 16) as u16, value: data as u16, ms: PollMs(ms) }),
+            _ => None,
+        }
     }
 }
 
@@ -738,20 +810,22 @@ impl std::fmt::Display for EventCode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
     pub code: EventCode,
-    /// The record's channel byte as received (section 5: 0 in this build).
-    pub mask: u8,
+    /// The record's channels (section 5: none in this build).
+    pub mask: Channels,
     /// Samples dropped, bursts or packets, by code.
     pub count: u32,
     pub time: u64,
 }
 
-/// The events in an event packet's payload.
-pub fn events(payload: &[u8]) -> Vec<Event> {
+/// The events in an event packet's payload; a record whose channel byte is
+/// no channel mask makes the packet an error (it is not what section 5
+/// sends).
+pub fn events(payload: &[u8]) -> Result<Vec<Event>, Error> {
     payload
         .as_chunks::<16>()
         .0
         .iter()
-        .map(|b| Event {
+        .map(|b| Ok(Event {
             code: match b[0] {
                 1 => EventCode::Overflow,
                 2 => EventCode::Underflow,
@@ -761,16 +835,17 @@ pub fn events(payload: &[u8]) -> Vec<Event> {
                 6 => EventCode::BadPacket,
                 c => EventCode::Other(c),
             },
-            mask: b[1],
+            mask: Channels::new(b[1]).ok_or(Error::EventChannels(b[1]))?,
             count: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
             time: u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
-        })
+        }))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::regs;
 
     #[test]
     fn payload_holds_whole_sample_times() {
@@ -802,7 +877,7 @@ mod tests {
             }
         }
         // bit flips of a valid stream: the header's fields are all checked
-        let valid = command(7, &[Op::Spi { device: SPI_AD9361, word: 0x80_37_00 }, Op::Read { addr: 3 }]).unwrap();
+        let valid = command(7, &[Op::Spi { device: SpiDevice::Ad9361, word: Spi24::new(0x80_37_00).unwrap() }, Op::Read { addr: regs::SCRATCH }]).unwrap();
         for i in 0..valid.len() * 8 {
             let mut b = valid.clone();
             b[i / 8] ^= 1 << (i % 8);
@@ -1032,11 +1107,63 @@ mod tests {
             let b = op.encode();
             (u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()))
         };
-        assert_eq!(words(Op::Write { addr: 0x3FF, data: 0xDEAD_BEEF }), (0x0100_03FF, 0xDEAD_BEEF));
-        assert_eq!(words(Op::Read { addr: 0x086 }), (0x0200_0086, 0));
-        assert_eq!(words(Op::Spi { device: SPI_ADF4001, word: 0xFF12_3456 }), (0x0301_0000, 0x12_3456));
-        assert_eq!(words(Op::Wait { us: 20_000 }), (0x0400_0000, 20_000));
-        assert_eq!(words(Op::Poll { mask: 0x80, value: 0x40, ms: 255 }), (0x05FF_0000, 0x0080_0040));
+        assert_eq!(words(Op::Write { addr: regs::RX_SOURCE, data: 0xDEAD_BEEF }), (0x0100_00F0, 0xDEAD_BEEF));
+        assert_eq!(words(Op::Read { addr: regs::RX_CDC_LOST }), (0x0200_0086, 0));
+        assert_eq!(words(Op::Spi { device: SpiDevice::Adf4001, word: Spi24::new(0x12_3456).unwrap() }), (0x0301_0000, 0x12_3456));
+        assert_eq!(words(Op::Spi { device: SpiDevice::Ad9361, word: Spi24::MAX }), (0x0300_0000, 0xFF_FFFF));
+        assert_eq!(words(Op::Wait { us: Micros(20_000) }), (0x0400_0000, 20_000));
+        assert_eq!(words(Op::Poll { mask: 0x80, value: 0x40, ms: PollMs(255) }), (0x05FF_0000, 0x0080_0040));
+    }
+
+    /// TFo-R3a: a frame above 24 bits was truncated silently (`word &
+    /// 0xFF_FFFF`) and any device 0 .. 255 was taken; neither can be
+    /// written now, and the decoder refuses both.
+    #[test]
+    fn spi_frames_and_devices_are_what_the_wire_carries() {
+        assert_eq!(Spi24::new(0xFF_FFFF), Some(Spi24::MAX));
+        assert_eq!(Spi24::new(0x100_0000), None);
+        assert_eq!(Spi24::new(0xFF12_3456), None);
+        assert_eq!((SpiDevice::from_code(0), SpiDevice::from_code(1)), (Some(SpiDevice::Ad9361), Some(SpiDevice::Adf4001)));
+        assert!((2..=u8::MAX).all(|c| SpiDevice::from_code(c).is_none()));
+        let spi = |arg: u32, data: u32| {
+            let mut b = [0; 8];
+            b[0..4].copy_from_slice(&(3 << 24 | arg << 16).to_le_bytes());
+            b[4..8].copy_from_slice(&data.to_le_bytes());
+            Op::decode(&b)
+        };
+        assert_eq!(spi(1, 0xFF_FFFF), Some(Op::Spi { device: SpiDevice::Adf4001, word: Spi24::MAX }));
+        assert_eq!(spi(1, 0x100_0000), None);
+        assert_eq!(spi(2, 0), None);
+    }
+
+    /// Every operation decodes to itself (law L6 on the edges; C12 adds the
+    /// generated law), and what encode never writes does not decode.
+    #[test]
+    fn operations_round_trip_and_nothing_else_decodes() {
+        let mut ops = vec![
+            Op::Spi { device: SpiDevice::Ad9361, word: Spi24::MAX },
+            Op::Spi { device: SpiDevice::Adf4001, word: Spi24::new(0).unwrap() },
+            Op::Wait { us: Micros(0) }, Op::Wait { us: Micros(u32::MAX) },
+            Op::Poll { mask: 0xFFFF, value: 0, ms: PollMs(0) }, Op::Poll { mask: 0, value: 0xFFFF, ms: PollMs(255) },
+        ];
+        for (reg, _, _) in regs::MAP {
+            ops.push(Op::Read { addr: reg });
+            ops.push(Op::Write { addr: reg, data: u32::MAX });
+        }
+        for op in ops {
+            assert_eq!(Op::decode(&op.encode()), Some(op), "{op:?}");
+        }
+        let raw = |a: u32, data: u32| {
+            let mut b = [0; 8];
+            b[0..4].copy_from_slice(&a.to_le_bytes());
+            b[4..8].copy_from_slice(&data.to_le_bytes());
+            Op::decode(&b)
+        };
+        assert_eq!(raw(0x0100_03FF, 0), None, "an unmapped register");
+        assert_eq!(raw(0x0100_0100, 0), None, "an unmapped register whose low byte is id's");
+        assert_eq!(raw(0x0600_0000, 0), None, "an unknown opcode");
+        assert_eq!(raw(0x0201_0003, 0), None, "a read with an argument");
+        assert_eq!(raw(0x0400_0001, 0), None, "a wait with an address");
     }
 
     #[test]
@@ -1048,14 +1175,17 @@ mod tests {
             payload.extend_from_slice(&count.to_le_bytes());
             payload.extend_from_slice(&(0x1_0000_0000u64 + code as u64).to_le_bytes());
         }
-        let e = events(&payload);
+        let e = events(&payload).unwrap();
         let codes: Vec<EventCode> = e.iter().map(|e| e.code).collect();
         assert_eq!(codes, [EventCode::Overflow, EventCode::Underflow, EventCode::Late, EventCode::SeqError,
                            EventCode::BurstAck, EventCode::BadPacket, EventCode::Other(9)]);
-        assert_eq!(e[0], Event { code: EventCode::Overflow, mask: 0b10, count: 7, time: 0x1_0000_0001 });
+        assert_eq!(e[0], Event { code: EventCode::Overflow, mask: Channels::CH1, count: 7, time: 0x1_0000_0001 });
         assert_eq!(e[5].count, 9);
         // a trailing partial record is not an event
-        assert_eq!(events(&payload[..16 + 15]).len(), 1);
+        assert_eq!(events(&payload[..16 + 15]).unwrap().len(), 1);
+        // HDR-2: a channel byte that is no mask was kept raw; it is an error
+        payload[1] = 0x04;
+        assert_eq!(events(&payload), Err(Error::EventChannels(0x04)));
     }
 
     #[test]
@@ -1104,10 +1234,10 @@ mod tests {
 
     #[test]
     fn command_packets_fit_one_control_buffer() {
-        let ops = vec![Op::Read { addr: 3 }; MAX_OPS];
+        let ops = vec![Op::Read { addr: regs::SCRATCH }; MAX_OPS];
         assert_eq!(command(1, &ops).unwrap().len(), CONTROL_BUFFER);
-        assert_eq!(command(1, &[Op::Read { addr: 3 }; MAX_OPS + 1]), Err(Error::TooManyOps(MAX_OPS + 1)));
-        let p = command(7, &[Op::Spi { device: SPI_AD9361, word: 0x80_37_00 }]).unwrap();
+        assert_eq!(command(1, &[Op::Read { addr: regs::SCRATCH }; MAX_OPS + 1]), Err(Error::TooManyOps(MAX_OPS + 1)));
+        let p = command(7, &[Op::Spi { device: SpiDevice::Ad9361, word: Spi24::new(0x80_37_00).unwrap() }]).unwrap();
         let h = Header::decode(&p).unwrap();
         assert_eq!((h.kind, h.sequence, h.length.get()), (Kind::Command, 7, 24));
         assert_eq!(&p[16..24], &[0x00, 0x00, 0x00, 0x03, 0x00, 0x37, 0x80, 0x00]);
@@ -1358,7 +1488,7 @@ mod tests {
         assert_eq!(e.to_string(), "4 bytes of sc12 are not whole values, expected a multiple of 3");
         assert!(v.is_empty());
         assert!(unpack(Format::Sc16, &[0; 3], &mut v).is_err());
-        assert!(command(0, &[Op::Read { addr: 0 }; MAX_OPS + 1]).is_err());
+        assert!(command(0, &[Op::Read { addr: regs::ID }; MAX_OPS + 1]).is_err());
         // negative control: whole input packs and unpacks
         assert!(tx_packet(h, &[0; 8], &mut out).is_ok());
         unpack(Format::Sc12, &[0; 6], &mut v).unwrap();

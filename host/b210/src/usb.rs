@@ -39,6 +39,7 @@
 //!   its bus state machine only on that request.
 
 use crate::proto::{self, Event, Header, Kind, Op, Reply, Status};
+use crate::regs::FpgaReg;
 use nusb::transfer::{
     Buffer, Bulk, Completion, ControlIn, ControlOut, ControlType, EndpointDirection, In, Out, Recipient, TransferError,
 };
@@ -570,7 +571,7 @@ impl<T: Transport> Ctrl<T> {
     /// Event records met on EP8 since the last call, after collecting the
     /// transfers that have already completed. Losing an event record is never
     /// a correctness problem: the event counters are registers
-    /// (`regs::EVENTS + k`) and the FPGA adds increases to them until they
+    /// (`regs::EVENTS`) and the FPGA adds increases to them until they
     /// can be reported, so the registers, not this list, are the
     /// authoritative count.
     pub fn drain_events(&mut self) -> Vec<Event> {
@@ -646,8 +647,8 @@ impl<T: Transport> Ctrl<T> {
         let extra: Duration = ops
             .iter()
             .map(|op| match *op {
-                Op::Wait { us } => Duration::from_micros(us as u64),
-                Op::Poll { ms, .. } => Duration::from_millis(ms as u64),
+                Op::Wait { us } => Duration::from_micros(us.0 as u64),
+                Op::Poll { ms, .. } => Duration::from_millis(ms.0 as u64),
                 Op::Write { .. } | Op::Read { .. } | Op::Spi { .. } => Duration::ZERO,
             })
             .sum();
@@ -724,19 +725,19 @@ impl<T: Transport> Ctrl<T> {
         r.map(Some).map_err(Error::Proto)
     }
 
-    pub fn write(&mut self, addr: u16, data: u32) -> Result<()> {
+    pub fn write(&mut self, addr: FpgaReg, data: u32) -> Result<()> {
         let r = self.exec(&[Op::Write { addr, data }])?;
         check_reply(r[0]).map(|_| ())
     }
 
-    pub fn read(&mut self, addr: u16) -> Result<u32> {
+    pub fn read(&mut self, addr: FpgaReg) -> Result<u32> {
         let r = self.exec(&[Op::Read { addr }])?;
         Ok(check_reply(r[0])?.data)
     }
 
     /// Read registers in one command packet, so that they describe the same
     /// moment (a read takes about 100 ns on the FPGA).
-    pub fn read_all(&mut self, addrs: &[u16]) -> Result<Vec<u32>> {
+    pub fn read_all(&mut self, addrs: &[FpgaReg]) -> Result<Vec<u32>> {
         let ops: Vec<Op> = addrs.iter().map(|&addr| Op::Read { addr }).collect();
         self.exec(&ops)?.into_iter().map(|r| check_reply(r).map(|r| r.data)).collect()
     }
@@ -766,7 +767,7 @@ fn take(transfer: &[u8], sequence: Option<u16>, events: &mut Vec<Event>) -> std:
             Kind::Result if Some(h.sequence) == sequence => found = Some(proto::replies(body)),
             Kind::Event => {
                 let room = EVENT_LIMIT.saturating_sub(events.len());
-                events.extend(proto::events(body).into_iter().take(room));
+                events.extend(proto::events(body)?.into_iter().take(room));
             }
             Kind::Result | Kind::Rx | Kind::Tx | Kind::Command => {}
         }

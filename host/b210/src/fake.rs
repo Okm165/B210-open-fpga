@@ -675,25 +675,29 @@ impl Model {
             let a = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
             let data = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
             let (opcode, arg, addr) = ((a >> 24) as u8, (a >> 16 & 0xFF) as u8, a as u16);
-            let (op, status, value) = match opcode {
+            // the record of what came: the crate's decoder, which refuses
+            // what the host cannot write (an unmapped register, a frame
+            // above 24 bits); the fake executes the raw fields itself
+            let op = proto::Op::decode(w);
+            let (status, value) = match opcode {
                 1 => {
                     self.write(addr, data);
-                    (proto::Op::Write { addr, data }, 0, 0)
+                    (0, 0)
                 }
                 2 => {
                     self.last_read = Some(Source::Reg(addr));
-                    (proto::Op::Read { addr }, 0, self.read(addr))
+                    (0, self.read(addr))
                 }
-                3 if arg == proto::SPI_AD9361 => {
+                3 if arg == 0 => {
                     self.last_read = Some(Source::Ad((data >> 8 & 0x3FF) as u16));
-                    (proto::Op::Spi { device: arg, word: data }, 0, self.spi(data) as u32)
+                    (0, self.spi(data) as u32)
                 }
                 // the ADF4001 has no output: 0 read (PROTOCOL.md 4)
-                3 if arg == proto::SPI_ADF4001 => {
+                3 if arg == 1 => {
                     self.adf4001.push(data & 0xFF_FFFF);
-                    (proto::Op::Spi { device: arg, word: data }, 0, 0)
+                    (0, 0)
                 }
-                4 => (proto::Op::Wait { us: data }, 0, 0),
+                4 => (0, 0),
                 5 => {
                     let v = match self.last_read {
                         Some(Source::Reg(a)) => self.read(a),
@@ -701,14 +705,14 @@ impl Model {
                         None => self.read(0),
                     } & 0xFFFF;
                     let (mask, value) = (data >> 16, data & 0xFFFF);
-                    (proto::Op::Poll { mask: mask as u16, value: value as u16, ms: arg }, if v & mask == value { 0 } else { 1 }, v)
+                    (if v & mask == value { 0 } else { 1 }, v)
                 }
-                _ => (proto::Op::Read { addr }, 3, 0),
+                _ => (3, 0),
             };
-            ops.push(op);
+            ops.push(op.unwrap_or_else(|| panic!("the host sent an operation it cannot write: {w:02x?}")));
             results.push(((opcode as u32) << 24 | status << 16 | addr as u32, value));
         }
-        let started_here = ops.iter().any(|op| matches!(op, proto::Op::Write { addr: map::RX_CTRL, data } if data & map::START != 0));
+        let started_here = ops.iter().any(|op| matches!(op, proto::Op::Write { addr, data } if addr.addr() == map::RX_CTRL && data & map::START != 0));
         self.commands.push(ops);
         // time passes: idle, 1000 ticks (33 us at 30.72 MS/s, a command's
         // round trip); a running stream makes a packet instead, so that its

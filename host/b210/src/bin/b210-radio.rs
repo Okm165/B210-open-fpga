@@ -5,7 +5,7 @@
 //! step with each step's time, the driver's polls and the PLL lock bits.
 
 use anyhow::{Context, Result, bail};
-use b210::ad9361::{self, Bus, Test};
+use b210::ad9361::{self, AdReg, Bus, Test};
 use b210::board::{Board, Radio};
 use b210::config::Config;
 use b210::device::{self, PollRecord, Spi};
@@ -78,7 +78,7 @@ enum Cmd {
 enum Job {
     Id,
     Reset,
-    Peek(Vec<u16>),
+    Peek(Vec<AdReg>),
     Apply { new: Config, old: Option<Config>, verbose: bool },
     Scan { cfg: Config, shape: Shape, seconds: f64 },
     Test { cfg: Config, test: Test, mode: String },
@@ -91,8 +91,8 @@ fn prepare(cmd: Cmd) -> Result<Job> {
         Cmd::Id => Job::Id,
         Cmd::Reset => Job::Reset,
         Cmd::Peek { regs } => Job::Peek(regs.iter()
-            .map(|r| u16::from_str_radix(r.trim_start_matches("0x"), 16)
-                .with_context(|| format!("register {r}: a hexadecimal AD9361 register address")))
+            .map(|r| u16::from_str_radix(r.trim_start_matches("0x"), 16).ok().and_then(AdReg::try_new)
+                .with_context(|| format!("register {r}: a hexadecimal AD9361 register address (0 to 0x3ff)")))
             .collect::<Result<_>>()?),
         Cmd::Apply { config, from, verbose } =>
             Job::Apply { new: load(&config)?, old: from.as_deref().map(load).transpose()?, verbose },
@@ -219,7 +219,7 @@ fn ms(t: Instant) -> f64 {
 
 /// BBPLL lock (0x05E bit 7), rx and tx RF PLL lock (0x247, 0x287 bit 1),
 /// ENSM state (0x017 bits 3:0), calibrations running (0x016).
-const STATUS_REGS: [u16; 5] = [0x05E, 0x247, 0x287, 0x017, 0x016];
+const STATUS_REGS: [AdReg; 5] = [AdReg::new(0x05E), AdReg::new(0x247), AdReg::new(0x287), AdReg::new(0x017), AdReg::new(0x016)];
 
 /// The chip as it is after an error (its registers as read), for
 /// diagnosis.
@@ -418,6 +418,8 @@ mod tests {
             Cmd::Test { config: bad.clone(), mode: "tone".into() },
             Cmd::Scan { config: bad.clone(), seconds: 0.1 },
             Cmd::Peek { regs: vec!["0x37".into(), "zz".into()] },
+            // TYP-B3: 0x400 has 11 bits; the SPI word kept its low 10 (0x000) in release builds
+            Cmd::Peek { regs: vec!["0x400".into()] },
         ];
         for cmd in cases {
             assert!(prepare(cmd).is_err());
