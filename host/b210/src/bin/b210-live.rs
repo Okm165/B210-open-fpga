@@ -35,7 +35,8 @@
 
 use anyhow::{Context, Result, bail};
 use b210::ad9361::{MAX_LO, MAX_RX_BANDWIDTH, MAX_RX_GAIN, MIN_LO, MIN_RX_BANDWIDTH};
-use b210::config::{Config, RxChannel};
+use b210::config::RadioConfig;
+use b210::units::{Ch, LoHz, RateHz, RxBandwidthHz, RxGainIndex};
 use b210::board::{self, Board};
 use b210::dsp;
 use b210::proto::Format;
@@ -111,7 +112,7 @@ struct Cli {
 #[derive(Clone)]
 struct View {
     id: u64,
-    cfg: Config,
+    cfg: RadioConfig,
     channel: usize,
     center: f64,
     span: f64,
@@ -122,7 +123,17 @@ struct View {
 
 impl View {
     fn lo(&self) -> f64 {
-        self.cfg.rx.as_ref().map_or(0.0, |r| r.lo_hz)
+        self.cfg.rx().map_or(0.0, |r| r.lo().as_f64())
+    }
+
+    /// The sample rate, Hz.
+    fn rate(&self) -> f64 {
+        self.cfg.rate().as_f64()
+    }
+
+    /// The rx filter setting, Hz (the rate without an `[rx]`).
+    fn filter(&self) -> f64 {
+        self.cfg.rx().map_or(self.rate(), |r| r.bandwidth().as_f64())
     }
 
     /// The view lies within `band` Hz around the LO (1 Hz: rounding).
@@ -136,8 +147,7 @@ impl View {
     /// strongest signal there).
     fn to(&mut self, hz: f64) {
         self.center = hz.round().clamp(MIN_LO, MAX_LO);
-        let rate = self.cfg.rate_hz;
-        let filter = self.cfg.rx.as_ref().map_or(rate, |r| r.bandwidth_hz);
+        let (rate, filter) = (self.rate(), self.filter());
         let band = if self.span <= filter { filter } else { rate };
         if !self.within(band) {
             // a quarter of the room left: off the view's centre, inside the
@@ -146,14 +156,19 @@ impl View {
             // put the LO on its centre (it then reaches past the band's edge
             // by as much)
             let aside = ((band - self.span) / 4.0).max(self.span / 8.0);
-            let lo = (self.center - aside).clamp(MIN_LO, MAX_LO);
-            if let Some(rx) = &mut self.cfg.rx { rx.lo_hz = lo.round(); }
+            let lo = LoHz::new((self.center - aside).clamp(MIN_LO, MAX_LO).round() as u64).expect("clamped to the LO range");
+            if let Ok(c) = self.cfg.with_rx_lo(lo) { self.cfg = c; }
         }
     }
 
-    fn gain(&mut self) -> Option<&mut RxChannel> {
-        let rx = self.cfg.rx.as_mut()?;
-        if self.channel == 0 { rx.ch0.as_mut() } else { rx.ch1.as_mut() }
+    /// The viewed channel.
+    fn ch(&self) -> Ch {
+        Ch::ALL[self.channel]
+    }
+
+    /// The viewed channel's gain.
+    fn gain(&self) -> Option<RxGainIndex> {
+        self.cfg.rx()?.chans().get(self.ch()).copied()
     }
 
     /// The view after `key`; None: the key does nothing here.
@@ -162,30 +177,37 @@ impl View {
         match key {
             Key::Tune(d) => v.to(self.center + d * self.span / 10.0),
             Key::Gain(d) => {
-                let g = v.gain()?;
-                g.gain_db = (g.gain_db + d).clamp(0.0, MAX_RX_GAIN);
+                let g = RxGainIndex::from_gain_db((v.gain()?.gain_db() + d).clamp(0.0, MAX_RX_GAIN)).ok()?;
+                v.cfg = v.cfg.with_rx_gain(v.ch(), g).ok()?;
             }
             // 2^10 steps of zoom: 60 kHz at 61.44 MS/s
             Key::Zoom(f) => {
-                v.span = (v.span * f).clamp(v.cfg.rate_hz / 1024.0, v.cfg.rate_hz);
+                v.span = (v.span * f).clamp(v.rate() / 1024.0, v.rate());
                 // wider: slide back inside the band rather than retune
-                let room = (v.cfg.rate_hz - v.span) / 2.0;
+                let room = (v.rate() - v.span) / 2.0;
                 v.center = v.center.clamp(v.lo() - room, v.lo() + room);
             }
             Key::Fft(d) => v.finer += d,
             Key::Peak => return None, // the screen knows the peak: `show`
             Key::Filter(f) => {
-                let rx = v.cfg.rx.as_mut()?;
-                rx.bandwidth_hz = (rx.bandwidth_hz * f).clamp(MIN_RX_BANDWIDTH, MAX_RX_BANDWIDTH.min(v.cfg.rate_hz));
+                let hz = (v.filter() * f).clamp(MIN_RX_BANDWIDTH, MAX_RX_BANDWIDTH.min(v.rate())).round();
+                v.cfg = v.cfg.with_rx_bandwidth(RxBandwidthHz::new(hz as u64).ok()?).ok()?;
             }
             // a step beyond the limits does nothing, so the rates stay the
             // configured one's halves and doubles
             Key::Rate(f) => {
-                let rate = v.cfg.rate_hz * f;
-                if rate < MIN_RX_BANDWIDTH || rate > v.cfg.chains().max_rate_hz() { return None }
-                v.span = if v.span == v.cfg.rate_hz { rate } else { v.span.clamp(rate / 1024.0, rate) };
-                v.cfg.rate_hz = rate;
-                v.cfg.rx.as_mut()?.bandwidth_hz = MAX_RX_BANDWIDTH.min(rate);
+                let hz = (v.rate() * f).round();
+                if hz < MIN_RX_BANDWIDTH || hz > v.cfg.chains().max_rate().as_f64() { return None }
+                let rate = RateHz::new(hz as u64).ok()?;
+                let filter = RxBandwidthHz::new(MAX_RX_BANDWIDTH.min(hz) as u64).ok()?;
+                v.span = if v.span == v.rate() { hz } else { v.span.clamp(hz / 1024.0, hz) };
+                // the filter at most the rate at every step: down, the
+                // filter first; up, the rate first
+                v.cfg = if rate < v.cfg.rate() {
+                    v.cfg.with_rx_bandwidth(filter).ok()?.with_rate(rate).ok()?
+                } else {
+                    v.cfg.with_rate(rate).ok()?.with_rx_bandwidth(filter).ok()?
+                };
                 v.to(v.center);
             }
             Key::Channel => v.channel = (v.channel + 1) % v.cfg.chains().rx_count(),
@@ -204,7 +226,7 @@ impl View {
     /// The FFT: `chosen` by --fft or by the zoom, and `finer`, within the
     /// limits (`finer` too, so that a key back acts at once).
     fn set_fft(&mut self, chosen: Option<usize>, columns: usize) {
-        let base = chosen.unwrap_or_else(|| auto_fft(self.cfg.rate_hz, self.span, columns));
+        let base = chosen.unwrap_or_else(|| auto_fft(self.rate(), self.span, columns));
         let log = |n: usize| n.trailing_zeros() as i32;
         let want = (log(base) + self.finer).clamp(log(*FFT.start()), log(*FFT.end()));
         self.finer = want - log(base);
@@ -267,10 +289,9 @@ struct Shared {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let text = std::fs::read_to_string(&cli.config).with_context(|| cli.config.display().to_string())?;
-    let mut cfg = Config::parse(&text).with_context(|| cli.config.display().to_string())?;
-    cfg.tx = None;
+    let cfg = RadioConfig::parse(&text).with_context(|| cli.config.display().to_string())?.receive_only();
     let channels = cfg.chains().rx_count();
-    let span = cli.span_hz.unwrap_or(cfg.rate_hz);
+    let span = cli.span_hz.unwrap_or(cfg.rate().as_f64());
     let tty = io::stdout().is_terminal() && io::stdin().is_terminal();
     if channels == 0 {
         bail!("{}: no [rx] section", cli.config.display());
@@ -278,8 +299,9 @@ fn main() -> Result<()> {
     if cli.channel >= channels {
         bail!("--channel {}: the configuration enables {channels} rx channel(s)", cli.channel);
     }
-    if !(span >= cfg.rate_hz / 1024.0 && span <= cfg.rate_hz) {
-        bail!("--span-hz {span}: from {} to {} at this rate", b210::units::hz(cfg.rate_hz / 1024.0), b210::units::hz(cfg.rate_hz));
+    let rate = cfg.rate().as_f64();
+    if !(span >= rate / 1024.0 && span <= rate) {
+        bail!("--span-hz {span}: from {} to {} at this rate", b210::units::hz(rate / 1024.0), b210::units::hz(rate));
     }
     if cli.fft.is_some_and(|n| !n.is_power_of_two() || !FFT.contains(&n)) {
         bail!("--fft: a power of two from {} to {}", FFT.start(), FFT.end());
@@ -302,10 +324,10 @@ fn main() -> Result<()> {
         eprintln!("b210: warning: {w}");
     }
     let start = cfg.clone();
-    let center = cli.center_hz.unwrap_or(start.rx.as_ref().map_or(0.0, |r| r.lo_hz));
+    let center = cli.center_hz.unwrap_or(start.rx().map_or(0.0, |r| r.lo().as_f64()));
     let mut first = View { id: 1, cfg, channel: cli.channel, center, span, finer: 0, fft: 0 };
-    if !first.within(first.cfg.rate_hz) {
-        bail!("--center-hz {center}, {span} Hz wide: outside the {} Hz received around the LO, {} Hz", first.cfg.rate_hz, first.lo());
+    if !first.within(first.rate()) {
+        bail!("--center-hz {center}, {span} Hz wide: outside the {} Hz received around the LO, {} Hz", first.rate(), first.lo());
     }
     first.set_fft(cli.fft, columns(size().0));
     let began = (center, span);
@@ -355,11 +377,9 @@ fn main() -> Result<()> {
         println!("this view again: --center-hz {} --span-hz {}", view.center, view.span);
     }
     if view.cfg != start {
-        let rx = view.cfg.rx.as_ref().expect("checked above");
-        println!("the configuration as you left it:\n\nrate_hz = {}\n[rx]\nlo_hz = {}\nbandwidth_hz = {}", view.cfg.rate_hz, rx.lo_hz, rx.bandwidth_hz);
-        for (c, ch) in rx.channels().into_iter().enumerate() {
-            if let Some(ch) = ch { println!("ch{c} = {{ gain_db = {} }}", ch.gain_db); }
-        }
+        // written by the configuration itself (TYP-B9): `reference` included,
+        // and `b210-radio apply` takes it back unchanged
+        print!("the configuration as you left it:\n\n{}", view.cfg.to_toml());
     }
     if lost > 0 || !counters.is_empty() {
         bail!("the stream was not clean");
@@ -416,12 +436,12 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
         let cfg = view.lock().expect("the view").cfg.clone();
         radio.apply(&cfg)?;
         let mut rx = radio.rx();
-        board::settled_rate(&mut rx, cfg.rate_hz)?;
+        board::settled_rate(&mut rx, cfg.rate().as_f64())?;
         // a valid config's rx channels (checked above: there is an [rx])
         let rx_channels = StreamChannels::of(cfg.chains().rx).expect("checked above: there is an [rx], ch0 or both");
         let shape = Shape::new(Format::Sc12, rx_channels);
         let channels = shape.count();
-        shape.check_bus(cfg.rate_hz)?;
+        shape.check_bus(cfg.rate().as_f64())?;
         // the counters around each stream (read as it starts), never across
         // an apply: while the AD9361 relocks, its clock moves rx_cdc_lost
         // with no stream running (measured)
@@ -446,8 +466,8 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
                     // still precede: they are not that view's
                     if v.cfg != cfg { break }
                     let mut values = spare.try_recv().unwrap_or_default();
-                    values.reserve_exact(2 * channels * block_len(cfg.rate_hz, v.fft));
-                    block = Some(Block { view: v.id, fft: v.fft, rate: cfg.rate_hz, channel: v.channel, channels, values });
+                    values.reserve_exact(2 * channels * block_len(cfg.rate().as_f64(), v.fft));
+                    block = Some(Block { view: v.id, fft: v.fft, rate: cfg.rate().as_f64(), channel: v.channel, channels, values });
                 }
                 let Some(b) = &mut block else { break };
                 let full = 2 * channels * block_len(b.rate, b.fft);
@@ -461,16 +481,16 @@ fn radio(cli: &Cli, board: Board, view: &Mutex<View>, shared: &Shared, send: Syn
                     shared.skipped.fetch_add((full / 2 / channels) as u64, Relaxed);
                 }
             }
-            Ok(shared.retune.load(Relaxed) || stop() || budget.up(c.sample_times, cfg.rate_hz))
+            Ok(shared.retune.load(Relaxed) || stop() || budget.up(c.sample_times, cfg.rate().as_f64()))
         });
         seconds += run?;
         if let Some(w) = check.not_realtime.take() {
             *shared.not_realtime.lock().expect("the refusal") = Some(w);
         }
-        if let Some(t) = check.loss_timing(cfg.rate_hz) {
+        if let Some(t) = check.loss_timing(cfg.rate().as_f64()) {
             shared.loss_timing.lock().expect("the loss timing").push(t);
         }
-        budget.add(check.sample_times, cfg.rate_hz);
+        budget.add(check.sample_times, cfg.rate().as_f64());
         bad_headers += check.bad_headers;
         bad_transfers += check.bad_transfers;
         let after = board::counters(&mut rx)?;
@@ -695,7 +715,7 @@ impl Picture {
         }
         let n = sum.power.len();
         let mean = |p: f64| dsp::dbfs(p / sum.blocks as f64);
-        let df = v.cfg.rate_hz / n as f64;
+        let df = v.rate() / n as f64;
         // bin k is at (k - n/2) df from the LO; `edge(c)`: the first bin at or
         // above column c's lower frequency
         let at = |c: f64| (n / 2) as f64 + (v.center - v.lo() + (c / columns as f64 - 0.5) * v.span) / df;
@@ -732,7 +752,7 @@ impl Picture {
             format!("no signal outside the LO's own DC ({top:.1})")
         };
         // the whole band against its floor, by the report's rule
-        let band = dsp::Spectrum { power: sum.power.iter().map(|p| p / sum.blocks as f64).collect(), rate: v.cfg.rate_hz,
+        let band = dsp::Spectrum { power: sum.power.iter().map(|p| p / sum.blocks as f64).collect(), rate: v.rate(),
                                    segments: sum.segment_power.len(), segment_power: sum.segment_power.clone() };
         let noise_only = sum.clipped == 0 && quality::Band::of(&band).is_some_and(|b| b.noise_only());
         self.numbers = format!(
@@ -759,15 +779,14 @@ impl Picture {
     fn draw(&self, v: &View, shared: &Shared, (width, height): (usize, usize), color: bool, cut: bool) -> String {
         let keep = if cut { width } else { usize::MAX };
         let columns = columns(width);
-        let rx = v.cfg.rx.as_ref();
-        let gain = v.clone().gain().map_or(0.0, |g| g.gain_db);
+        let gain = v.gain().map_or(0.0, |g| g.gain_db());
         let [streamed, lost, skipped] = [&shared.streamed, &shared.lost, &shared.skipped].map(|a| a.load(Relaxed));
         let mut s = String::new();
         let mut line = |text: &str| { s.extend(text.chars().take(keep)); s.push('\n'); };
         line(&format!(
             "{:.4} MHz   span {}   ch{} {gain:.0} dB   lost {lost}   {:.0}% analysed   {:.2} MS/s x{} 12 bit   filter {}",
             v.center / 1e6, hz(v.span), v.channel, 100.0 * (1.0 - skipped as f64 / streamed.max(1) as f64),
-            v.cfg.rate_hz / 1e6, v.cfg.chains().rx_count(), hz(rx.map_or(0.0, |r| r.bandwidth_hz))
+            v.rate() / 1e6, v.cfg.chains().rx_count(), hz(v.filter())
         ));
         line(if self.rows.is_empty() { "starting ..." } else { &self.numbers });
 
@@ -871,8 +890,8 @@ mod tests {
     use super::*;
 
     fn view(text: &str) -> View {
-        let cfg = Config::parse(text).unwrap();
-        View { id: 1, center: cfg.rx.as_ref().unwrap().lo_hz, span: cfg.rate_hz, cfg, channel: 0, finer: 0, fft: 1 << 14 }
+        let cfg = RadioConfig::parse(text).unwrap();
+        View { id: 1, center: cfg.rx().unwrap().lo().as_f64(), span: cfg.rate().as_f64(), cfg, channel: 0, finer: 0, fft: 1 << 14 }
     }
 
     const TWO: &str = "rate_hz = 30.72e6\n[rx]\nlo_hz = 145e6\nbandwidth_hz = 20e6\n\
@@ -885,9 +904,9 @@ mod tests {
     /// One block of a tone at +1 MHz on channel 0 and -1 MHz on channel 1,
     /// through the worker's path, as the picture of `v`.
     fn picture(v: &View, columns: usize) -> Picture {
-        let tone = dsp::TestTone::new(1e6, v.cfg.rate_hz, -6.0);
+        let tone = dsp::TestTone::new(1e6, v.rate(), -6.0);
         let values = (0..BLOCK as u64).flat_map(|i| (0..4).map(move |k| (i, k))).map(|(i, k)| tone.value(i, k)).collect();
-        let b = Block { view: v.id, fft: v.fft, rate: v.cfg.rate_hz, channel: v.channel, channels: 2, values };
+        let b = Block { view: v.id, fft: v.fft, rate: v.rate(), channel: v.channel, channels: 2, values };
         let (s, clipped, values) = transform(&dsp::Plan::new(b.fft), &b);
         let mut sum = Sum::default();
         // two equal blocks: the mean is one block's, not twice it
@@ -911,7 +930,7 @@ mod tests {
             let (r, a) = ((-2.0 * u().ln()).sqrt() * 20.0, 2.0 * std::f64::consts::PI * u());
             [(r * a.cos()).round() as i16, (r * a.sin()).round() as i16]
         }).collect();
-        let b = Block { view: v.id, fft: v.fft, rate: v.cfg.rate_hz, channel: 0, channels: 2, values };
+        let b = Block { view: v.id, fft: v.fft, rate: v.rate(), channel: 0, channels: 2, values };
         let mut sum = Sum::default();
         let t = transform(&dsp::Plan::new(b.fft), &b);
         sum.add(b.view, &t.0.power, &t.0.segment_power, t.1, t.2);
@@ -936,7 +955,7 @@ mod tests {
                 let want = -6.0 + dsp::peak_bin_db();
                 assert!(row[at] <= want + 0.1 && row[at] >= want - 1.0, "{} vs {want}", row[at]);
                 // the tone's exact frequency (snapped to rate / 2^16) to 0.05 bin
-                let exact = 145e6 + f.signum() * dsp::TestTone::new(1e6, v.cfg.rate_hz, -6.0).freq(v.cfg.rate_hz);
+                let exact = 145e6 + f.signum() * dsp::TestTone::new(1e6, v.rate(), -6.0).freq(v.rate());
                 assert!((p.peak - exact).abs() < 0.05 * 1875.0, "{} vs {exact}", p.peak);
                 assert!(p.numbers.contains("rms -6.0 dBFS"), "{}", p.numbers);
             }
@@ -963,20 +982,19 @@ mod tests {
         // off the new centre 148.072 MHz (U22: not on it)
         let step = v.key(Key::Tune(1.0)).unwrap();
         assert_eq!((step.center, step.lo()), (148.072e6, 148.072e6 - 30.72e6 / 8.0));
-        assert_eq!(v.key(Key::Gain(-1.0)).unwrap().gain().unwrap().gain_db, 34.0);
+        assert_eq!(v.key(Key::Gain(-1.0)).unwrap().gain().unwrap().gain_db(), 34.0);
         assert!(v.key(Key::Zoom(2.0)).is_none(), "the rate is the widest span");
-        let mut ch1 = v.key(Key::Channel).unwrap();
-        assert_eq!((ch1.channel, ch1.gain().unwrap().gain_db), (1, 76.0));
+        let ch1 = v.key(Key::Channel).unwrap();
+        assert_eq!((ch1.channel, ch1.gain().unwrap().gain_db()), (1, 76.0));
         assert!(ch1.key(Key::Gain(1.0)).is_none(), "76 dB is the most");
         assert_eq!(keys(b"[]<>"), [Key::Filter(0.5), Key::Filter(2.0), Key::Rate(0.5), Key::Rate(2.0)]);
         assert!(v.key(Key::Rate(2.0)).is_none(), "two channels: 30.72 MS/s is the most");
         let half = v.key(Key::Rate(0.5)).unwrap();
-        assert_eq!((half.cfg.rate_hz, half.span, half.cfg.rx.as_ref().unwrap().bandwidth_hz), (15.36e6, 15.36e6, 15.36e6));
+        assert_eq!((half.rate(), half.span, half.filter()), (15.36e6, 15.36e6, 15.36e6));
         for key in [Key::Tune(-1.0), Key::Tune(1.0), Key::Gain(-1.0), Key::Zoom(0.5), Key::Filter(0.5), Key::Filter(2.0), Key::Rate(0.5)] {
             let mut v = v.clone();
             for _ in 0..3000 {
                 let Some(new) = v.key(key) else { break };
-                new.cfg.validate().unwrap();
                 v = new;
             }
             assert!(v.key(key).is_none(), "{key:?} reaches a limit");
@@ -988,7 +1006,7 @@ mod tests {
         // one bin of power, at every place in the view: drawn in the column its
         // frequency lies in, and in no other
         let mut v = view(TWO);
-        let df = v.cfg.rate_hz / 1024.0;
+        let df = v.rate() / 1024.0;
         for (offset, span) in [(0.0, 30.72e6), (5e6, 4e6), (-9.1e6, 7.68e6)] {
             (v.center, v.span) = (145e6 + offset, span);
             for k in 1..1023 {
@@ -1017,7 +1035,8 @@ mod tests {
         // needs no second retune
         for (filter, span) in [(20e6, 2e6), (2e6, 1e6), (800e3, 100e3)] {
             let mut v = v.clone();
-            (v.cfg.rx.as_mut().unwrap().bandwidth_hz, v.span) = (filter, span);
+            v.cfg = v.cfg.with_rx_bandwidth(RxBandwidthHz::new(filter as u64).unwrap()).unwrap();
+            v.span = span;
             v.to(433e6);
             assert!(v.within(filter) && v.center != v.lo(), "{filter} {span}");
             for d in [-1.0, 1.0] { assert_eq!(v.key(Key::Tune(d)).unwrap().lo(), v.lo(), "{filter} {span} {d}"); }
@@ -1040,8 +1059,8 @@ mod tests {
     #[test]
     fn the_lo_never_lands_on_the_centre_of_the_view() {
         let v = view(TWO);
-        let filter = v.cfg.rx.as_ref().unwrap().bandwidth_hz;
-        for span in [v.cfg.rate_hz, filter, filter / 2.0, 2e6] {
+        let filter = v.filter();
+        for span in [v.rate(), filter, filter / 2.0, 2e6] {
             let mut w = v.clone();
             w.span = span;
             let peak = v.lo() + span / 2.0 + 915.0; // past the band's edge for the widest
@@ -1092,7 +1111,7 @@ mod tests {
     fn the_los_own_dc_is_not_the_peak() {
         let v = view(TWO);
         let n = 1 << 14;
-        let df = v.cfg.rate_hz / n as f64;
+        let df = v.rate() / n as f64;
         let mut power = vec![1e-3; n];
         power[n / 2] = 1e3;
         power[n / 2 + 1] = 1e2;
@@ -1128,7 +1147,7 @@ mod tests {
         for (w, h) in [(80, 24), (200, 60), (40, 12)] {
             let mut v = view(TWO);
             for zoom in [1.0, 8.0, 1024.0] {
-                v.span = v.cfg.rate_hz / zoom;
+                v.span = v.rate() / zoom;
                 let text = picture(&v, columns(w)).draw(&v, &Shared::default(), (w, h), false, true);
                 assert_eq!(text.lines().count(), h);
                 assert!(text.lines().all(|l| l.chars().count() <= w), "{text}");

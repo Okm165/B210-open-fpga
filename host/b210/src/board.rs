@@ -25,7 +25,7 @@
 //! configuration cannot change under a running stream.
 
 use crate::ad9361::{self, Test};
-use crate::config::{Change, Config};
+use crate::config::{Change, RadioConfig};
 use crate::device::{self, Device, PollRecord, Probe, Stats};
 use crate::proto::{Event, Header, Op};
 use crate::regs::{self, PortMode, RadioReg, RxSource};
@@ -380,9 +380,9 @@ impl std::fmt::Display for TxQuadRetry {
 
 impl<T: Transport> Radio<T> {
     /// Take the chip from the configuration it holds to `cfg`, writing only
-    /// the differences (`Config::changes`). After an earlier error the chip
+    /// the differences (`RadioConfig::changes`). After an earlier error the chip
     /// is down and this brings it up first. Any error leaves it down.
-    pub fn apply(&mut self, cfg: &Config) -> Result<(), device::Error> {
+    pub fn apply(&mut self, cfg: &RadioConfig) -> Result<(), device::Error> {
         self.apply_with(cfg, |_, _, _| {})
     }
 
@@ -396,7 +396,7 @@ impl<T: Transport> Radio<T> {
     /// On the board such a miss came about 1 apply in 30, on the old host
     /// too, and the next fresh bring-up converged; a second miss is the
     /// error. `after` sees the second plan's changes after the first's.
-    pub fn apply_with(&mut self, cfg: &Config, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, Ctrl<T>>))
+    pub fn apply_with(&mut self, cfg: &RadioConfig, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, Ctrl<T>>))
         -> Result<(), device::Error> {
         self.tx_quad_retry = None;
         if self.dev.is_down() {
@@ -415,7 +415,7 @@ impl<T: Transport> Radio<T> {
     }
 
     /// The configuration the chip holds, if known.
-    pub fn config(&self) -> Option<&Config> {
+    pub fn config(&self) -> Option<&RadioConfig> {
         self.dev.config()
     }
 
@@ -576,7 +576,7 @@ impl<T: Transport> Tx<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::RadioConfig;
     use crate::fake::{self, Fake, Faults, Handle, Model};
     use crate::proto::{self, Flags, Format, Kind, Op};
     use crate::usb::Pipe;
@@ -853,7 +853,7 @@ mod tests {
                     "no STOP before the reset");
             assert!(!model.sample_path_reset(), "the sample path is held in reset");
         }
-        r.apply(&Config::parse(RX_ONLY).unwrap()).unwrap();
+        r.apply(&RadioConfig::parse(RX_ONLY).unwrap()).unwrap();
         let mut rx = r.rx();
         assert_eq!(settled_rate(&mut rx, 30.72e6).unwrap(), 30.72e6);
         let mut n = 0;
@@ -1007,13 +1007,12 @@ mod tests {
     #[test]
     fn a_failed_lock_is_tuned_again_and_reported_truthfully() {
         let (mut r, h) = radio(Faults::default());
-        let cfg = Config::parse(RX_ONLY).unwrap();
+        let cfg = RadioConfig::parse(RX_ONLY).unwrap();
         r.apply(&cfg).unwrap();
         // every tune from now on fails to lock
         let base = m(&h).tunes;
         m(&h).faults.locks = Box::new(move |n| n <= base);
-        let mut other = cfg.clone();
-        other.rx.as_mut().unwrap().lo_hz = 2.4e9;
+        let other = cfg.with_rx_lo(crate::units::LoHz::new(2_400_000_000).unwrap()).unwrap();
         let e = r.apply(&other).unwrap_err();
         assert!(matches!(e, device::Error::Ad9361(crate::ad9361::Error::Poll { reg: 0x247, .. })), "{e}");
         assert_eq!(r.config(), None);
@@ -1050,7 +1049,7 @@ mod tests {
         m(&h).faults.stuck.clear();
         let Ok(mut r) = b.bring_up() else { panic!("bring-up once the BBPLL locks") };
         // a calibration that never finishes during an apply
-        let cfg = Config::parse(RX_ONLY).unwrap();
+        let cfg = RadioConfig::parse(RX_ONLY).unwrap();
         m(&h).faults.stuck = vec![0x016];
         let e = r.apply(&cfg).unwrap_err();
         assert!(matches!(e, device::Error::Ad9361(crate::ad9361::Error::Poll { reg: 0x016, .. })), "{e}");
@@ -1066,7 +1065,7 @@ mod tests {
     #[test]
     fn a_command_without_a_result_is_not_resent() {
         let (mut r, h) = radio(Faults::default());
-        let cfg = Config::parse(RX_ONLY).unwrap();
+        let cfg = RadioConfig::parse(RX_ONLY).unwrap();
         let n = m(&h).commands.len();
         m(&h).faults.drop_results = vec![n + 3];
         let e = r.apply(&cfg).unwrap_err();
@@ -1116,7 +1115,7 @@ mod tests {
         assert_eq!(b.rx().port_channels().unwrap(), StreamChannels::Ch0, "1R1T");
         // as an apply of one channel a direction leaves it
         let (mut r, _h) = radio(Faults::default());
-        r.apply(&Config::parse("rate_hz = 61.44e6\n[rx]\nlo_hz = 915e6\nbandwidth_hz = 20e6\nch0 = { gain_db = 40 }\n").unwrap()).unwrap();
+        r.apply(&RadioConfig::parse("rate_hz = 61.44e6\n[rx]\nlo_hz = 915e6\nbandwidth_hz = 20e6\nch0 = { gain_db = 40 }\n").unwrap()).unwrap();
         assert_eq!(r.rx().port_channels().unwrap(), StreamChannels::Ch0);
     }
 
@@ -1134,7 +1133,7 @@ mod tests {
         for rate in [1_000_500.0, 7_654_321.0, 12.5e6 + 0.5e3 + 123.0, 30.72e6, 20e6] {
             let (mut r, _h) = radio(Faults::default());
             let cfg = format!("rate_hz = {rate}\n[rx]\nlo_hz = 915e6\nbandwidth_hz = 0.8e6\nch0 = {{ gain_db = 40 }}\n");
-            r.apply(&Config::parse(&cfg).unwrap()).unwrap();
+            r.apply(&RadioConfig::parse(&cfg).unwrap()).unwrap();
             let got = r.configured_rate().unwrap();
             if ((got - rate) / rate).abs() > 1.4e-8 {
                 bad.push(format!("configured {rate} Hz, recorded {got} Hz ({:+.0} ppm)", (got / rate - 1.0) * 1e6));
@@ -1153,7 +1152,7 @@ mod tests {
     /// channel 1 stays at its configured gain unless RESETB is held low.
     #[test]
     fn a_mute_that_fails_on_drop_holds_the_chip_in_reset() {
-        let cfg = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let cfg = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
         let (mut r, h) = radio(Faults::default());
         r.apply(&cfg).unwrap();
         let n = m(&h).commands.len();
@@ -1205,7 +1204,7 @@ mod tests {
 
     #[test]
     fn dropping_the_radio_mutes_the_transmitter() {
-        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
         let (mut r, h) = radio(Faults::default());
         r.apply(&example).unwrap();
         // the example transmits at 60 and 55.5 dB: attenuation 119 and 137
@@ -1234,7 +1233,7 @@ mod tests {
     /// apply's report; a second miss is the error.
     #[test]
     fn a_tx_calibration_miss_is_retried_once_after_a_reset() {
-        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
         // the bring-up's reset is the first: its calibrations miss, the
         // next reset's converge
         let (mut r, h) = radio(Faults { quad_missed: vec![1], ..Faults::default() });
@@ -1249,8 +1248,7 @@ mod tests {
         assert!(retry.to_string().contains("missed at every phase") && retry.to_string().ends_with("recalibrated after a reset: converged"),
                 "{retry}");
         // the next apply says only what happened in it
-        let mut other = example.clone();
-        other.rx.as_mut().unwrap().ch0.as_mut().unwrap().gain_db = 50.0;
+        let other = example.with_rx_gain(crate::units::Ch::Ch0, crate::units::RxGainIndex::new(50).unwrap()).unwrap();
         r.apply(&other).unwrap();
         assert_eq!(r.tx_quadrature_retry(), None);
         // a second miss is the error, after one retry only
@@ -1275,7 +1273,7 @@ mod tests {
     #[test]
     fn each_burst_is_acknowledged_when_it_has_played() {
         const BURST_ACK: usize = 4;
-        let cfg = Config::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 2.45e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n\
+        let cfg = RadioConfig::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 2.45e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n\
                                  [tx]\nlo_hz = 2.45e9\nbandwidth_hz = 10e6\nch0 = { gain_db = 60 }\n").unwrap();
         let s = Shape::new(Format::Sc12, StreamChannels::Ch0);
         let (mut r, h) = radio(Faults::default());

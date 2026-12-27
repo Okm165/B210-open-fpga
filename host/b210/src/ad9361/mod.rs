@@ -328,7 +328,7 @@ pub fn spi_read(reg: AdReg) -> Spi24 {
     Spi24::new((reg.0 as u32) << 8).expect("24 bits")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dir {
     Rx = 0,
     Tx = 1,

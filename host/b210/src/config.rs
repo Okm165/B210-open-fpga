@@ -2,21 +2,23 @@
 
 //! The radio's configuration: one declarative TOML file holding the whole
 //! radio state (docs/DESIGN.md: applied whole, only differences written),
-//! its validation against the hardware's limits, and the minimal ordered
-//! list of operations that takes the radio from one state to another.
+//! parsed once into a `RadioConfig` that keeps the hardware's limits (its
+//! fields private: there is no other way to make one), and the minimal
+//! ordered list of operations that takes the radio from one state to
+//! another.
 //! Example, every key used: host/b210/examples/config.toml.
 //!
 //! # Schema
 //!
 //! | Key | Unit, range | Meaning |
 //! | --- | --- | --- |
-//! | `rate_hz` | Hz, 520834 ..= 61.44e6 (30.72e6 with 2 channels in a direction) | sample rate of every channel |
+//! | `rate_hz` | whole Hz, 520834 ..= 61.44e6 (30.72e6 with 2 channels in a direction) | sample rate of every channel |
 //! | `reference` | `"internal"` (default); `"external"` is rejected: not built yet | the 40 MHz TCXO free-running (external: locked by the ADF4001 to 10 MHz at REF) |
 //! | `[rx]`, `[tx]` | present = in use | a direction; absent = both its channels off |
-//! | `lo_hz` | Hz, 70e6 ..= 6e9 | the direction's one synthesizer |
-//! | `bandwidth_hz` | Hz, rx 800e3 ..= 56e6, tx 1.08e6 ..= 40e6, and <= `rate_hz` | the direction's one analog filter setting |
+//! | `lo_hz` | whole Hz, 70e6 ..= 6e9 | the direction's one synthesizer |
+//! | `bandwidth_hz` | whole Hz, rx 800e3 ..= 56e6, tx 1.08e6 ..= 40e6, and <= `rate_hz` | the direction's one analog filter setting |
 //! | `ch0`, `ch1` | present = enabled | a channel (bit c of PROTOCOL.md's channel mask); rx and tx may differ; one channel of a direction is `ch0` |
-//! | `rx.chC.gain_db` | dB, 0 ..= 76 in 1 dB steps | rx gain index of the AD9361 gain table |
+//! | `rx.chC.gain_db` | index, 0 ..= 76, whole | the AD9361's gain-table index (`RxGainIndex`), not dB: one step is about 1 dB, and index i is about i - 3 dB below 1.3 GHz, i - 5 dB for 1.3 .. 4 GHz, i - 14 dB above 4 GHz (the table follows the rx LO). The key keeps UHD's name (`set_gain`) |
 //! | `tx.chC.gain_db` | dB, 0 ..= 89.75 in 0.25 dB steps | attenuation = 89.75 dB - gain_db |
 //!
 //! # Shape, and why
@@ -70,9 +72,11 @@
 //!   _calibrate_baseband_rx_analog_filter). Together: an rx section needs
 //!   rate_hz >= 800e3, a tx section rate_hz >= 1.08e6; below that no filter
 //!   setting would be what the file says.
+//! - Every frequency a whole number of hertz (`units::Hz`): what the chip
+//!   is asked for exactly; a fraction would be truncated unseen.
 //! - rx gain_db in 0 ..= 76, integral: the gain table index (UHD
 //!   get_gain_range: step 1.0; set_gain truncates to an integer index),
-//!   about 1 dB a step. The chip's own output floor (-62 dBFS rms) hides
+//!   about 1 dB a step; its dB at index 0 depends on the band (schema). The chip's own output floor (-62 dBFS rms) hides
 //!   everything below about 45: a lower index buys headroom, not
 //!   sensitivity (DESIGN.md, Configuration). No gain protects the
 //!   receiver: the RX inputs' absolute maximum is +2.5 dBm peak (AD9361
@@ -83,7 +87,7 @@
 //!
 //! # The plan
 //!
-//! `Config::changes(old, new)` returns the operations (`Change`) that take
+//! `RadioConfig::changes(old, new)` returns the operations (`Change`) that take
 //! a radio configured as `old` (or in an unknown state: `None`) to `new`;
 //! `board::Radio::apply` runs them on the chip. The radio state a configuration
 //! means is `State::of`: every value it sets, a tx chain that is off at
@@ -144,31 +148,65 @@
 //!
 //! An rx bandwidth change only recalibrates rx filters and does not mute.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::ad9361::{
-    Dir, MAX_LO, MAX_RATE, MAX_RATE_2CH, MAX_RX_BANDWIDTH, MAX_RX_GAIN, MAX_TX_BANDWIDTH, MAX_TX_GAIN, MIN_LO, MIN_RATE,
-    MIN_RX_BANDWIDTH, MIN_TX_BANDWIDTH, RX_GAIN_STEP, TX_GAIN_STEP,
-};
+use crate::ad9361::Dir;
 use crate::proto::Channels;
-use crate::units;
+use crate::regs::PortMode;
+use crate::units::{self, Ch, Chans, ChansError, LoHz, RateHz, RxBandwidthHz, RxGainIndex, TxAtten, TxBandwidthHz, UnitError};
 
-// -- the file ---------------------------------------------------------------
+// -- the file, as written (private) -------------------------------------------
 
-/// The whole radio state; module doc for every key.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// The file as TOML has it, before any rule: what serde reads and writes.
+/// Only `RadioConfig::try_from` turns it into a configuration.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
-    /// Sample rate of every channel, Hz.
-    pub rate_hz: f64,
+struct RawConfig {
+    rate_hz: f64,
     #[serde(default)]
-    pub reference: Reference,
-    pub rx: Option<Rx>,
-    pub tx: Option<Tx>,
+    reference: Reference,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rx: Option<Rx>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tx: Option<Tx>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Rx {
+    lo_hz: f64,
+    bandwidth_hz: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ch0: Option<RxChannel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ch1: Option<RxChannel>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RxChannel {
+    gain_db: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Tx {
+    lo_hz: f64,
+    bandwidth_hz: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ch0: Option<TxChannel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ch1: Option<TxChannel>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TxChannel {
+    gain_db: f64,
 }
 
 /// The source of the AD9361's 40 MHz reference.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reference {
     /// The 40 MHz TCXO, free-running: every bring-up programs the ADF4001 with
@@ -180,61 +218,65 @@ pub enum Reference {
     Internal,
     /// The TCXO locked by the ADF4001 to 10 MHz at the REF input
     /// (R = 1, N = 4, charge pump normal: UHD adf4001_ctrl.cpp). Not built
-    /// yet: rejected by `validate` (module doc, "Shape, and why": the lock
-    /// output is not read by this FPGA image).
+    /// yet: refused by `RadioConfig::try_from` (module doc, "Shape, and
+    /// why": the lock output is not read by this FPGA image).
     External,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rx {
-    /// The rx synthesizer, both channels, Hz.
-    pub lo_hz: f64,
-    /// The rx analog filter, both channels, Hz.
-    pub bandwidth_hz: f64,
-    pub ch0: Option<RxChannel>,
-    pub ch1: Option<RxChannel>,
+// -- the configuration ----------------------------------------------------------
+
+/// The whole radio state, parsed and checked: every value in its range and
+/// every rule between values kept (module doc). Its fields are private: it
+/// is made only by `parse` (through `try_from`) and the edits, which go
+/// through the same function, so no half-valid configuration exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadioConfig {
+    rate: RateHz,
+    reference: Reference,
+    rx: Option<RxDirection>,
+    tx: Option<TxDirection>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RxChannel {
-    /// Gain table index, dB.
-    pub gain_db: f64,
+/// A direction in use: its one synthesizer, its one analog filter setting,
+/// and its channels (channel 0, or both) each with its gain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Direction<B, G> {
+    lo: LoHz,
+    bandwidth: B,
+    chans: Chans<G>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tx {
-    /// The tx synthesizer, both channels, Hz.
-    pub lo_hz: f64,
-    /// The tx analog filter, both channels, Hz.
-    pub bandwidth_hz: f64,
-    pub ch0: Option<TxChannel>,
-    pub ch1: Option<TxChannel>,
-}
+/// The receiver: rx gains are gain-table indices (`RxGainIndex`, written
+/// `gain_db`).
+pub type RxDirection = Direction<RxBandwidthHz, RxGainIndex>;
+/// The transmitter: tx gains are attenuation words (`TxAtten`, written as
+/// the gain 89.75 dB minus the attenuation).
+pub type TxDirection = Direction<TxBandwidthHz, TxAtten>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TxChannel {
-    /// 89.75 dB minus the attenuation, dB.
-    pub gain_db: f64,
-}
-
-impl Rx {
-    pub fn channels(&self) -> [Option<&RxChannel>; 2] {
-        [self.ch0.as_ref(), self.ch1.as_ref()]
+impl<B: Copy, G: Copy> Direction<B, G> {
+    pub fn lo(&self) -> LoHz {
+        self.lo
     }
-}
 
-impl Tx {
-    pub fn channels(&self) -> [Option<&TxChannel>; 2] {
-        [self.ch0.as_ref(), self.ch1.as_ref()]
+    pub fn bandwidth(&self) -> B {
+        self.bandwidth
+    }
+
+    pub fn chans(&self) -> &Chans<G> {
+        &self.chans
+    }
+
+    /// The channels in use, as the wire's mask.
+    pub fn channels(&self) -> Channels {
+        match self.chans {
+            Chans::One(_) => Channels::CH0,
+            Chans::Both(_) => Channels::BOTH,
+        }
     }
 }
 
 /// Which chains are on: the channels of each direction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Chains {
     pub rx: Channels,
     pub tx: Channels,
@@ -265,19 +307,24 @@ impl Chains {
         self.rx_count() == 2 || self.tx_count() == 2
     }
 
-    /// The highest sample rate these chains allow, Hz.
-    pub fn max_rate_hz(self) -> f64 {
-        if self.dual() { MAX_RATE_2CH } else { MAX_RATE }
+    /// The data port's mode these chains need: 2R2T iff a direction has two.
+    pub fn port_mode(self) -> PortMode {
+        PortMode::for_channels(self.dual())
+    }
+
+    /// The highest sample rate these chains allow.
+    pub fn max_rate(self) -> RateHz {
+        if self.dual() { RateHz::MAX_2CH } else { RateHz::MAX }
     }
 }
 
 /// The present channels.
-fn present<T>(channels: [Option<&T>; 2]) -> Channels {
-    let one = |c: usize, ch: Channels| if channels[c].is_some() { ch } else { Channels::NONE };
-    one(0, Channels::CH0) | one(1, Channels::CH1)
+fn present(ch0: bool, ch1: bool) -> Channels {
+    let one = |on: bool, ch: Channels| if on { ch } else { Channels::NONE };
+    one(ch0, Channels::CH0) | one(ch1, Channels::CH1)
 }
 
-// -- validation ---------------------------------------------------------------
+// -- the rules ----------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum Error {
@@ -291,6 +338,10 @@ pub enum Error {
     /// `key` = `value` dB is not a multiple of `step` dB.
     #[error("{key} = {value}: not a multiple of {step} dB")]
     Step { key: String, value: f64, step: f64 },
+    /// `key` = `value` is not a whole number of hertz (every frequency the
+    /// chip is asked for is: a fraction would be truncated unseen).
+    #[error("{key} = {value}: not a whole number of hertz")]
+    NotWholeHz { key: String, value: f64 },
     /// rate_hz above what `channels` channels in a direction allow.
     #[error(
         "rate_hz = {rate_hz}: above {max_hz} Hz, the most with two channels in a direction \
@@ -306,101 +357,214 @@ pub enum Error {
     /// ch1 alone: a one-channel direction carries channel 0.
     #[error("[{0}] enables only ch1, but a one-channel direction carries channel 0: use ch0, or ch0 and ch1")]
     OnlyChannel1(&'static str),
+    /// An edit of a channel or section the configuration does not have.
+    #[error("{0}: not in the configuration")]
+    NotInConfig(String),
     /// `key` = `value` names something this FPGA image cannot do yet.
     #[error("{key} = \"{value}\": not built yet ({why})")]
     NotBuilt { key: &'static str, value: &'static str, why: &'static str },
 }
 
-fn range(key: &str, value: f64, min: f64, max: f64, unit: &'static str) -> Result<(), Error> {
-    // written so that NaN fails
-    if min <= value && value <= max {
-        Ok(())
-    } else {
-        Err(Error::Range { key: key.into(), value, min, max, unit })
-    }
+/// A unit's refusal, under the key that holds the value.
+fn field<T>(key: &str, r: Result<T, UnitError>) -> Result<T, Error> {
+    r.map_err(|e| match e {
+        UnitError::Range { value, min, max, unit } => Error::Range { key: key.into(), value, min, max, unit },
+        UnitError::Step { value, step, .. } => Error::Step { key: key.into(), value, step },
+        UnitError::NotWholeHz(value) => Error::NotWholeHz { key: key.into(), value },
+    })
 }
 
-fn step(key: &str, value: f64, step: f64) -> Result<(), Error> {
-    // exact: every multiple of 0.25 below 2^50 is an f64, so is value / step
-    if (value / step).fract() == 0.0 { Ok(()) } else { Err(Error::Step { key: key.into(), value, step }) }
+/// A direction's channels from the file's two keys: channel 0 alone or
+/// both, each gain through `gain`; the shape is judged before the gains.
+fn chans<G>(dir: &'static str, ch: [Option<f64>; 2], gain: impl Fn(f64) -> Result<G, UnitError>)
+    -> Result<impl FnOnce() -> Result<Chans<G>, Error>, Error> {
+    let shape = Chans::from_options(ch[0], ch[1]).map_err(|e| match e {
+        ChansError::NoChannel => Error::NoChannel(dir),
+        ChansError::OnlyChannel1 => Error::OnlyChannel1(dir),
+    })?;
+    Ok(move || {
+        let g = |c: Ch, db: f64| field(&format!("{dir}.{c}.gain_db"), gain(db));
+        Ok(match shape {
+            Chans::One(a) => Chans::One(g(Ch::Ch0, a)?),
+            Chans::Both([a, b]) => Chans::Both([g(Ch::Ch0, a)?, g(Ch::Ch1, b)?]),
+        })
+    })
 }
 
-impl Config {
-    /// A configuration from TOML text, validated.
-    pub fn parse(text: &str) -> Result<Config, Error> {
-        let c: Config = toml::from_str(text).map_err(|e| Error::Toml(e.to_string()))?;
-        c.validate()?;
-        Ok(c)
-    }
+/// The one place the rules are checked, in the module doc's order; the
+/// first one broken. `parse` and every edit come through here.
+impl TryFrom<RawConfig> for RadioConfig {
+    type Error = Error;
 
-    /// The limits of the module doc; the first one broken.
-    pub fn validate(&self) -> Result<(), Error> {
-        range("rate_hz", self.rate_hz, MIN_RATE, MAX_RATE, "Hz")?;
-        if self.reference == Reference::External {
+    fn try_from(r: RawConfig) -> Result<RadioConfig, Error> {
+        let rate = field("rate_hz", RateHz::from_f64(r.rate_hz))?;
+        if r.reference == Reference::External {
             return Err(Error::NotBuilt {
                 key: "reference",
                 value: "external",
                 why: "the ADF4001's lock output reaches no FPGA input in this image, so a lock to REF cannot be confirmed; the host does not yet write its charge pump to normal mode",
             });
         }
-        let chains = self.chains();
-        if self.rate_hz > chains.max_rate_hz() {
-            return Err(Error::RateForChannels { rate_hz: self.rate_hz, max_hz: chains.max_rate_hz() });
+        let on = |ch0: Option<f64>, ch1: Option<f64>| present(ch0.is_some(), ch1.is_some());
+        let chains = Chains {
+            rx: r.rx.as_ref().map_or(Channels::NONE, |d| on(d.ch0.map(|c| c.gain_db), d.ch1.map(|c| c.gain_db))),
+            tx: r.tx.as_ref().map_or(Channels::NONE, |d| on(d.ch0.map(|c| c.gain_db), d.ch1.map(|c| c.gain_db))),
+        };
+        if rate > chains.max_rate() {
+            return Err(Error::RateForChannels { rate_hz: rate.as_f64(), max_hz: chains.max_rate().as_f64() });
         }
-        let bandwidth = |key: &'static str, hz: f64, (min, max): (f64, f64)| {
-            range(key, hz, min, max, "Hz")?;
-            if hz > self.rate_hz {
-                return Err(Error::BandwidthAboveRate { key, bandwidth_hz: hz, rate_hz: self.rate_hz });
+        let below_rate = |key: &'static str, hz: u64| {
+            if hz > rate.get() {
+                return Err(Error::BandwidthAboveRate { key, bandwidth_hz: hz as f64, rate_hz: rate.as_f64() });
             }
             Ok(())
         };
-        if let Some(rx) = &self.rx {
-            if chains.rx_count() == 0 {
-                return Err(Error::NoChannel("rx"));
+        let rx = match r.rx {
+            None => None,
+            Some(d) => {
+                let gains = chans("rx", [d.ch0.map(|c| c.gain_db), d.ch1.map(|c| c.gain_db)], RxGainIndex::from_gain_db)?;
+                let lo = field("rx.lo_hz", LoHz::from_f64(d.lo_hz))?;
+                let bandwidth = field("rx.bandwidth_hz", RxBandwidthHz::from_f64(d.bandwidth_hz))?;
+                below_rate("rx.bandwidth_hz", bandwidth.get())?;
+                Some(Direction { lo, bandwidth, chans: gains()? })
             }
-            if rx.ch0.is_none() && rx.ch1.is_some() {
-                return Err(Error::OnlyChannel1("rx"));
+        };
+        let tx = match r.tx {
+            None => None,
+            Some(d) => {
+                let gains = chans("tx", [d.ch0.map(|c| c.gain_db), d.ch1.map(|c| c.gain_db)], TxAtten::from_gain_db)?;
+                let lo = field("tx.lo_hz", LoHz::from_f64(d.lo_hz))?;
+                let bandwidth = field("tx.bandwidth_hz", TxBandwidthHz::from_f64(d.bandwidth_hz))?;
+                below_rate("tx.bandwidth_hz", bandwidth.get())?;
+                Some(Direction { lo, bandwidth, chans: gains()? })
             }
-            range("rx.lo_hz", rx.lo_hz, MIN_LO, MAX_LO, "Hz")?;
-            bandwidth("rx.bandwidth_hz", rx.bandwidth_hz, (MIN_RX_BANDWIDTH, MAX_RX_BANDWIDTH))?;
-            for (c, ch) in rx.channels().into_iter().enumerate() {
-                if let Some(ch) = ch {
-                    let key = format!("rx.ch{c}.gain_db");
-                    range(&key, ch.gain_db, 0.0, MAX_RX_GAIN, "dB")?;
-                    step(&key, ch.gain_db, RX_GAIN_STEP)?;
-                }
-            }
+        };
+        Ok(RadioConfig { rate, reference: r.reference, rx, tx })
+    }
+}
+
+/// The file a configuration is written as: `parse` of it gives the same
+/// configuration (every value exact in f64).
+impl From<&RadioConfig> for RawConfig {
+    fn from(c: &RadioConfig) -> RawConfig {
+        let [rx0, rx1] = c.rx.as_ref().map_or([None; 2], |d| d.chans.to_options().map(|g| g.map(|g| RxChannel { gain_db: g.gain_db() })));
+        let [tx0, tx1] = c.tx.as_ref().map_or([None; 2], |d| d.chans.to_options().map(|g| g.map(|g| TxChannel { gain_db: g.gain_db() })));
+        RawConfig {
+            rate_hz: c.rate.as_f64(),
+            reference: c.reference,
+            rx: c.rx.map(|d| Rx { lo_hz: d.lo.as_f64(), bandwidth_hz: d.bandwidth.as_f64(), ch0: rx0, ch1: rx1 }),
+            tx: c.tx.map(|d| Tx { lo_hz: d.lo.as_f64(), bandwidth_hz: d.bandwidth.as_f64(), ch0: tx0, ch1: tx1 }),
         }
-        if let Some(tx) = &self.tx {
-            if chains.tx_count() == 0 {
-                return Err(Error::NoChannel("tx"));
-            }
-            if tx.ch0.is_none() && tx.ch1.is_some() {
-                return Err(Error::OnlyChannel1("tx"));
-            }
-            range("tx.lo_hz", tx.lo_hz, MIN_LO, MAX_LO, "Hz")?;
-            bandwidth("tx.bandwidth_hz", tx.bandwidth_hz, (MIN_TX_BANDWIDTH, MAX_TX_BANDWIDTH))?;
-            for (c, ch) in tx.channels().into_iter().enumerate() {
-                if let Some(ch) = ch {
-                    let key = format!("tx.ch{c}.gain_db");
-                    range(&key, ch.gain_db, 0.0, MAX_TX_GAIN, "dB")?;
-                    step(&key, ch.gain_db, TX_GAIN_STEP)?;
-                }
-            }
-        }
-        Ok(())
+    }
+}
+
+impl RadioConfig {
+    /// A configuration from TOML text: the file's shape (serde), then the
+    /// rules (`try_from`).
+    pub fn parse(text: &str) -> Result<RadioConfig, Error> {
+        let raw: RawConfig = toml::from_str(text).map_err(|e| Error::Toml(e.to_string()))?;
+        RadioConfig::try_from(raw)
+    }
+
+    /// The configuration as a file (TYP-B9): `parse(&c.to_toml()) == Ok(c)`.
+    pub fn to_toml(&self) -> String {
+        toml::to_string(&RawConfig::from(self)).expect("a configuration's file has only numbers, strings and tables")
+    }
+
+    pub fn rate(&self) -> RateHz {
+        self.rate
+    }
+
+    pub fn reference(&self) -> Reference {
+        self.reference
+    }
+
+    pub fn rx(&self) -> Option<&RxDirection> {
+        self.rx.as_ref()
+    }
+
+    pub fn tx(&self) -> Option<&TxDirection> {
+        self.tx.as_ref()
     }
 
     pub fn chains(&self) -> Chains {
-        let rx = self.rx.as_ref().map_or(Channels::NONE, |r| present(r.channels()));
-        let tx = self.tx.as_ref().map_or(Channels::NONE, |t| present(t.channels()));
-        Chains { rx, tx }
+        Chains {
+            rx: self.rx.as_ref().map_or(Channels::NONE, Direction::channels),
+            tx: self.tx.as_ref().map_or(Channels::NONE, Direction::channels),
+        }
+    }
+
+    /// The data port's mode (replaces `Chains::dual` at its users).
+    pub fn port_mode(&self) -> PortMode {
+        self.chains().port_mode()
+    }
+
+    /// An edit of the file, through the rules again.
+    fn edit(&self, f: impl FnOnce(&mut RawConfig) -> Result<(), Error>) -> Result<RadioConfig, Error> {
+        let mut raw = RawConfig::from(self);
+        f(&mut raw)?;
+        RadioConfig::try_from(raw)
+    }
+
+    /// Another rate: refused when the channels or a bandwidth do not allow it.
+    pub fn with_rate(&self, rate: RateHz) -> Result<RadioConfig, Error> {
+        self.edit(|r| {
+            r.rate_hz = rate.as_f64();
+            Ok(())
+        })
+    }
+
+    /// Another rx LO; an error without an `[rx]`.
+    pub fn with_rx_lo(&self, lo: LoHz) -> Result<RadioConfig, Error> {
+        self.edit(|r| {
+            r.rx.as_mut().ok_or_else(|| Error::NotInConfig("[rx]".into()))?.lo_hz = lo.as_f64();
+            Ok(())
+        })
+    }
+
+    /// Another rx filter setting: refused above the rate.
+    pub fn with_rx_bandwidth(&self, bandwidth: RxBandwidthHz) -> Result<RadioConfig, Error> {
+        self.edit(|r| {
+            r.rx.as_mut().ok_or_else(|| Error::NotInConfig("[rx]".into()))?.bandwidth_hz = bandwidth.as_f64();
+            Ok(())
+        })
+    }
+
+    /// Another gain of rx channel `c`; an error for a channel not in use.
+    pub fn with_rx_gain(&self, c: Ch, gain: RxGainIndex) -> Result<RadioConfig, Error> {
+        self.edit(|r| {
+            let rx = r.rx.as_mut().ok_or_else(|| Error::NotInConfig("[rx]".into()))?;
+            let ch = match c { Ch::Ch0 => &mut rx.ch0, Ch::Ch1 => &mut rx.ch1 };
+            ch.as_mut().ok_or_else(|| Error::NotInConfig(format!("rx.{c}")))?.gain_db = gain.gain_db();
+            Ok(())
+        })
+    }
+
+    /// The receiver alone: no `[tx]`, both tx chains off.
+    pub fn receive_only(&self) -> RadioConfig {
+        RadioConfig { tx: None, ..self.clone() }
+    }
+
+    /// Each direction on channel 0 alone (channel 1 off): fewer channels
+    /// break no rule (the rate limit only rises), so this edit is total.
+    pub fn ch0_only(&self) -> RadioConfig {
+        fn first<B: Copy, G: Copy>(d: Direction<B, G>) -> Direction<B, G> {
+            let g = match d.chans { Chans::One(g) | Chans::Both([g, _]) => g };
+            Direction { chans: Chans::One(g), ..d }
+        }
+        RadioConfig { rx: self.rx.map(first), tx: self.tx.map(first), ..self.clone() }
+    }
+
+    /// Every tx channel at the most attenuation (`TxAtten::MUTE`, gain 0 dB):
+    /// the transmitter's state after bring-up.
+    pub fn muted(&self) -> RadioConfig {
+        let tx = self.tx.map(|d| Direction { chans: d.chans.map(|_| TxAtten::MUTE), ..d });
+        RadioConfig { tx, ..self.clone() }
     }
 
     /// The operations that take a radio configured as `old` (None: in an
-    /// unknown state) to `new`, in the order of the module doc. Both must
-    /// be valid.
-    pub fn changes(old: Option<&Config>, new: &Config) -> Vec<Change> {
+    /// unknown state) to `new`, in the order of the module doc.
+    pub fn changes(old: Option<&RadioConfig>, new: &RadioConfig) -> Vec<Change> {
         let want = State::of(new);
         let mut p = Plan { now: old.map_or_else(State::default, State::of), changes: Vec::new() };
         let new_chains = new.chains();
@@ -417,16 +581,16 @@ impl Config {
         // to 2 rx + 1 tx passes through 1 + 1); a chains change with a tx
         // chain on runs the tx quadrature calibration
         let could_transmit = differs(p.now.reference, want.reference).is_some()
-            || differs(p.now.rate_hz, want.rate_hz).is_some()
-            || differs(p.now.bandwidth_hz[Dir::Tx as usize], want.bandwidth_hz[Dir::Tx as usize]).is_some()
-            || (0..2).any(|d| differs(p.now.lo_hz[d], want.lo_hz[d]).is_some())
+            || differs(p.now.rate, want.rate).is_some()
+            || differs(p.now.tx_bandwidth, want.tx_bandwidth).is_some()
+            || (0..2).any(|d| differs(p.now.lo[d], want.lo[d]).is_some())
             || (chains_off && !kept.tx.is_empty())
             || (chains_on && !new_chains.tx.is_empty())
             || now_chains.is_none_or(|n| n.dual() != kept.dual() || kept.dual() != new_chains.dual());
-        for c in 0..2 {
-            let switched_off = on(now_chains, c) && !new_chains.tx_on(c);
-            if (could_transmit || switched_off) && p.now.tx_gain_db[c] != Some(0.0) {
-                p.emit(Change::Gain { direction: Dir::Tx, channel: c, db: 0.0 });
+        for c in Ch::ALL {
+            let switched_off = on(now_chains, c.index()) && !new_chains.tx_on(c.index());
+            if (could_transmit || switched_off) && p.now.tx_atten[c.index()] != Some(TxAtten::MUTE) {
+                p.emit(Change::Gain(Gain::Tx(c, TxAtten::MUTE)));
             }
         }
         // 2. chains off
@@ -437,17 +601,18 @@ impl Config {
         if let Some(r) = differs(p.now.reference, want.reference) {
             p.emit(Change::Reference(r));
         }
-        if let Some(hz) = differs(p.now.rate_hz, want.rate_hz) {
-            p.emit(Change::Rate { hz });
+        if let Some(rate) = differs(p.now.rate, want.rate) {
+            p.emit(Change::Rate(rate));
         }
         // 5, 6. bandwidth, LO
-        for direction in [Dir::Rx, Dir::Tx] {
-            if let Some(hz) = differs(p.now.bandwidth_hz[direction as usize], want.bandwidth_hz[direction as usize]) {
-                p.emit(Change::Bandwidth { direction, hz });
-            }
+        if let Some(b) = differs(p.now.rx_bandwidth, want.rx_bandwidth) {
+            p.emit(Change::Bandwidth(Bandwidth::Rx(b)));
+        }
+        if let Some(b) = differs(p.now.tx_bandwidth, want.tx_bandwidth) {
+            p.emit(Change::Bandwidth(Bandwidth::Tx(b)));
         }
         for direction in [Dir::Rx, Dir::Tx] {
-            if let Some(hz) = differs(p.now.lo_hz[direction as usize], want.lo_hz[direction as usize]) {
+            if let Some(hz) = differs(p.now.lo[direction as usize], want.lo[direction as usize]) {
                 p.emit(Change::Lo { direction, hz });
             }
         }
@@ -456,14 +621,14 @@ impl Config {
             p.emit(Change::Chains(new_chains));
         }
         // 8. gains, tx last
-        for channel in 0..2 {
-            if let Some(db) = differs(p.now.rx_gain_db[channel], want.rx_gain_db[channel]) {
-                p.emit(Change::Gain { direction: Dir::Rx, channel, db });
+        for c in Ch::ALL {
+            if let Some(g) = differs(p.now.rx_gain[c.index()], want.rx_gain[c.index()]) {
+                p.emit(Change::Gain(Gain::Rx(c, g)));
             }
         }
-        for channel in 0..2 {
-            if let Some(db) = differs(p.now.tx_gain_db[channel], want.tx_gain_db[channel]) {
-                p.emit(Change::Gain { direction: Dir::Tx, channel, db });
+        for c in Ch::ALL {
+            if let Some(a) = differs(p.now.tx_atten[c.index()], want.tx_atten[c.index()]) {
+                p.emit(Change::Gain(Gain::Tx(c, a)));
             }
         }
         p.changes
@@ -472,20 +637,75 @@ impl Config {
 
 // -- the plan -----------------------------------------------------------------
 
-/// One operation on the radio.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// One operation on the radio, in the configuration's own units: integers,
+/// so two operations compare exactly (`Eq`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Change {
     Reference(Reference),
-    /// Sample rate, Hz.
-    Rate { hz: f64 },
-    /// A direction's analog filter, Hz.
-    Bandwidth { direction: Dir, hz: f64 },
-    /// A direction's synthesizer, Hz.
-    Lo { direction: Dir, hz: f64 },
+    /// Sample rate.
+    Rate(RateHz),
+    /// A direction's analog filter.
+    Bandwidth(Bandwidth),
+    /// A direction's synthesizer.
+    Lo { direction: Dir, hz: LoHz },
     /// Which chains are on (the data port's channel count follows).
     Chains(Chains),
-    /// A channel's gain, dB (tx: 89.75 dB minus the attenuation).
-    Gain { direction: Dir, channel: usize, db: f64 },
+    /// A channel's gain.
+    Gain(Gain),
+}
+
+/// A direction's analog filter setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Bandwidth {
+    Rx(RxBandwidthHz),
+    Tx(TxBandwidthHz),
+}
+
+impl Bandwidth {
+    pub fn direction(self) -> Dir {
+        match self {
+            Bandwidth::Rx(_) => Dir::Rx,
+            Bandwidth::Tx(_) => Dir::Tx,
+        }
+    }
+
+    pub fn hz(self) -> units::Hz {
+        match self {
+            Bandwidth::Rx(b) => b.hz(),
+            Bandwidth::Tx(b) => b.hz(),
+        }
+    }
+}
+
+/// A channel's gain: an rx gain-table index, or a tx attenuation word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Gain {
+    Rx(Ch, RxGainIndex),
+    Tx(Ch, TxAtten),
+}
+
+impl Gain {
+    pub fn direction(self) -> Dir {
+        match self {
+            Gain::Rx(..) => Dir::Rx,
+            Gain::Tx(..) => Dir::Tx,
+        }
+    }
+
+    pub fn channel(self) -> Ch {
+        match self {
+            Gain::Rx(c, _) | Gain::Tx(c, _) => c,
+        }
+    }
+
+    /// As the configuration writes it, dB (exact): rx the index, tx 89.75 dB
+    /// minus the attenuation (what the driver's `set_gain` takes).
+    pub fn gain_db(self) -> f64 {
+        match self {
+            Gain::Rx(_, g) => g.gain_db(),
+            Gain::Tx(_, a) => a.gain_db(),
+        }
+    }
 }
 
 /// A change as a reader says it: "rx LO 2.45 GHz", "tx ch1 gain 55.5 dB",
@@ -499,12 +719,11 @@ impl std::fmt::Display for Change {
         match self {
             Change::Reference(Reference::Internal) => write!(f, "reference internal (the TCXO, free-running)"),
             Change::Reference(Reference::External) => write!(f, "reference external (10 MHz at REF)"),
-            Change::Rate { hz } => write!(f, "rate {}", units::hz(*hz)),
-            Change::Bandwidth { direction, hz } => write!(f, "{} bandwidth {}", dir(*direction), units::hz(*hz)),
-            Change::Lo { direction, hz } => write!(f, "{} LO {}", dir(*direction), units::hz(*hz)),
+            Change::Rate(r) => write!(f, "rate {r}"),
+            Change::Bandwidth(b) => write!(f, "{} bandwidth {}", dir(b.direction()), b.hz()),
+            Change::Lo { direction, hz } => write!(f, "{} LO {hz}", dir(*direction)),
             Change::Chains(c) => write!(f, "chains: rx {}, tx {}", channels(c.rx), channels(c.tx)),
-            Change::Gain { direction, channel, db } =>
-                write!(f, "{} ch{channel} gain {}", dir(*direction), units::quantity(*db, "dB")),
+            Change::Gain(g) => write!(f, "{} {} gain {}", dir(g.direction()), g.channel(), units::quantity(g.gain_db(), "dB")),
         }
     }
 }
@@ -513,39 +732,37 @@ impl std::fmt::Display for Change {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct State {
     reference: Option<Reference>,
-    rate_hz: Option<f64>,
+    rate: Option<RateHz>,
+    rx_bandwidth: Option<RxBandwidthHz>,
+    tx_bandwidth: Option<TxBandwidthHz>,
     /// Index: Dir.
-    bandwidth_hz: [Option<f64>; 2],
-    lo_hz: [Option<f64>; 2],
+    lo: [Option<LoHz>; 2],
     chains: Option<Chains>,
-    rx_gain_db: [Option<f64>; 2],
-    tx_gain_db: [Option<f64>; 2],
+    rx_gain: [Option<RxGainIndex>; 2],
+    tx_atten: [Option<TxAtten>; 2],
 }
 
 impl State {
-    /// The state `c` means: what it sets, a tx chain that is off at 0 dB.
-    fn of(c: &Config) -> State {
+    /// The state `c` means: what it sets, a tx chain that is off at the
+    /// most attenuation.
+    fn of(c: &RadioConfig) -> State {
         let mut s = State {
             reference: Some(c.reference),
-            rate_hz: Some(c.rate_hz),
+            rate: Some(c.rate),
             chains: Some(c.chains()),
-            tx_gain_db: [Some(0.0); 2],
+            tx_atten: [Some(TxAtten::MUTE); 2],
             ..State::default()
         };
         if let Some(rx) = &c.rx {
-            s.bandwidth_hz[Dir::Rx as usize] = Some(rx.bandwidth_hz);
-            s.lo_hz[Dir::Rx as usize] = Some(rx.lo_hz);
-            for (k, ch) in rx.channels().into_iter().enumerate() {
-                s.rx_gain_db[k] = ch.map(|ch| ch.gain_db);
-            }
+            s.rx_bandwidth = Some(rx.bandwidth);
+            s.lo[Dir::Rx as usize] = Some(rx.lo);
+            s.rx_gain = Ch::ALL.map(|k| rx.chans.get(k).copied());
         }
         if let Some(tx) = &c.tx {
-            s.bandwidth_hz[Dir::Tx as usize] = Some(tx.bandwidth_hz);
-            s.lo_hz[Dir::Tx as usize] = Some(tx.lo_hz);
-            for (k, ch) in tx.channels().into_iter().enumerate() {
-                if let Some(ch) = ch {
-                    s.tx_gain_db[k] = Some(ch.gain_db);
-                }
+            s.tx_bandwidth = Some(tx.bandwidth);
+            s.lo[Dir::Tx as usize] = Some(tx.lo);
+            for (k, a) in tx.chans.iter() {
+                s.tx_atten[k.index()] = Some(*a);
             }
         }
         s
@@ -557,15 +774,17 @@ impl State {
     fn apply(&mut self, change: &Change) {
         match *change {
             Change::Reference(r) => self.reference = Some(r),
-            Change::Rate { hz } => {
-                self.rate_hz = Some(hz);
-                self.bandwidth_hz = [None; 2];
+            Change::Rate(r) => {
+                self.rate = Some(r);
+                self.rx_bandwidth = None;
+                self.tx_bandwidth = None;
             }
-            Change::Bandwidth { direction, hz } => self.bandwidth_hz[direction as usize] = Some(hz),
-            Change::Lo { direction, hz } => self.lo_hz[direction as usize] = Some(hz),
+            Change::Bandwidth(Bandwidth::Rx(b)) => self.rx_bandwidth = Some(b),
+            Change::Bandwidth(Bandwidth::Tx(b)) => self.tx_bandwidth = Some(b),
+            Change::Lo { direction, hz } => self.lo[direction as usize] = Some(hz),
             Change::Chains(c) => self.chains = Some(c),
-            Change::Gain { direction: Dir::Rx, channel, db } => self.rx_gain_db[channel] = Some(db),
-            Change::Gain { direction: Dir::Tx, channel, db } => self.tx_gain_db[channel] = Some(db),
+            Change::Gain(Gain::Rx(c, g)) => self.rx_gain[c.index()] = Some(g),
+            Change::Gain(Gain::Tx(c, a)) => self.tx_atten[c.index()] = Some(a),
         }
     }
 }
@@ -590,7 +809,59 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ad9361::MIN_RATE;
     use Dir::{Rx as DRx, Tx as DTx};
+
+    // The tests build and edit the file's form (`RawConfig`, the fields as
+    // written) and check it through the one rule function, `try_from`;
+    // plans are compared in the plain units the expectations are written in.
+    type Config = RawConfig;
+
+    impl RawConfig {
+        fn parse(text: &str) -> Result<RawConfig, Error> {
+            let r: RawConfig = toml::from_str(text).map_err(|e| Error::Toml(e.to_string()))?;
+            r.validate()?;
+            Ok(r)
+        }
+
+        fn validate(&self) -> Result<(), Error> {
+            RadioConfig::try_from(self.clone()).map(drop)
+        }
+
+        fn typed(&self) -> RadioConfig {
+            RadioConfig::try_from(self.clone()).expect("a valid file")
+        }
+
+        fn chains(&self) -> Chains {
+            self.typed().chains()
+        }
+
+        fn changes(old: Option<&RawConfig>, new: &RawConfig) -> Vec<C> {
+            RadioConfig::changes(old.map(RawConfig::typed).as_ref(), &new.typed()).iter().map(plain).collect()
+        }
+    }
+
+    /// A change in plain units: what the expectations below are written in.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum C {
+        Reference(Reference),
+        Rate { hz: f64 },
+        Bandwidth { direction: Dir, hz: f64 },
+        Lo { direction: Dir, hz: f64 },
+        Chains(Chains),
+        Gain { direction: Dir, channel: usize, db: f64 },
+    }
+
+    fn plain(c: &Change) -> C {
+        match *c {
+            Change::Reference(r) => C::Reference(r),
+            Change::Rate(r) => C::Rate { hz: r.as_f64() },
+            Change::Bandwidth(b) => C::Bandwidth { direction: b.direction(), hz: b.hz().as_f64() },
+            Change::Lo { direction, hz } => C::Lo { direction, hz: hz.as_f64() },
+            Change::Chains(c) => C::Chains(c),
+            Change::Gain(g) => C::Gain { direction: g.direction(), channel: g.channel().index(), db: g.gain_db() },
+        }
+    }
 
     const EXAMPLE: &str = include_str!("../examples/config.toml");
     const MINIMAL: &str = "rate_hz = 1e6\n\
@@ -728,7 +999,7 @@ mod tests {
         };
         assert_eq!(with(|c| low(c, MIN_RATE)), Ok(()));
         assert_eq!(range_of(with(|c| low(c, MIN_RATE - 1.0))), ("rate_hz".into(), MIN_RATE - 1.0));
-        assert!(range_of(with(|c| c.rate_hz = f64::NAN)).1.is_nan());
+        assert!(matches!(with(|c| c.rate_hz = f64::NAN), Err(Error::NotWholeHz { .. })));
         // 2 channels in either direction: 30.72 MS/s
         let two_rx = |c: &mut Config| rx(c).ch1 = Some(RxChannel { gain_db: 0.0 });
         let two_tx = |c: &mut Config| tx(c).ch1 = Some(TxChannel { gain_db: 0.0 });
@@ -831,9 +1102,7 @@ mod tests {
 
     // -- the plan: exact plans --------------------------------------------------
 
-    use super::Change as C;
-
-    fn mute(c: usize) -> Change {
+    fn mute(c: usize) -> C {
         C::Gain { direction: DTx, channel: c, db: 0.0 }
     }
 
@@ -862,7 +1131,7 @@ mod tests {
     #[test]
     fn one_value_one_change() {
         let old = example();
-        let one = |f: fn(&mut Config), want: Change| {
+        let one = |f: fn(&mut Config), want: C| {
             let mut new = old.clone();
             f(&mut new);
             new.validate().unwrap();
@@ -1028,7 +1297,7 @@ mod tests {
             Ok(())
         }
 
-        fn apply(&mut self, change: &Change) -> Result<(), String> {
+        fn apply(&mut self, change: &C) -> Result<(), String> {
             match *change {
                 C::Reference(r) => {
                     self.muted("reference")?;
@@ -1131,7 +1400,7 @@ mod tests {
     /// doc, each value written at most once (a tx gain: mute, then its
     /// value), a mute only when the plan could transmit or switches that
     /// chain off, and the model holding `new` at the end.
-    fn check_plan(old: Option<&Config>, new: &Config, plan: &[Change]) -> Result<Seen, String> {
+    fn check_plan(old: Option<&Config>, new: &Config, plan: &[C]) -> Result<Seen, String> {
         let mut m = Model::default();
         if let Some(old) = old {
             for ch in Config::changes(None, old) {
@@ -1348,7 +1617,7 @@ mod tests {
             C::Gain { direction: DTx, channel: 0, db: 61.0 }, C::Gain { direction: DTx, channel: 1, db: 55.5 },
         ]);
         assert!(check_plan(Some(&old), &new, &good).is_ok());
-        let broken = |f: &dyn Fn(&mut Vec<Change>)| {
+        let broken = |f: &dyn Fn(&mut Vec<C>)| {
             let mut p = good.clone();
             f(&mut p);
             check_plan(Some(&old), &new, &p).unwrap_err()
@@ -1384,8 +1653,7 @@ mod tests {
     /// units a reader uses.
     #[test]
     fn changes_and_ranges_read_as_words() {
-        use crate::ad9361::Dir;
-        let plan = Config::changes(None, &Config::parse(include_str!("../examples/config.toml")).unwrap());
+        let plan = RadioConfig::changes(None, &RadioConfig::parse(include_str!("../examples/config.toml")).unwrap());
         let words: Vec<String> = plan.iter().map(|c| c.to_string()).collect();
         for w in &words {
             assert!(!w.contains('{') && !w.contains("Channels(") && !w.contains("hz:"), "{w}");
@@ -1393,8 +1661,81 @@ mod tests {
         assert!(words.contains(&"rx LO 2.45 GHz".to_string()), "{words:?}");
         assert!(words.contains(&"rate 30.72 MHz".to_string()), "{words:?}");
         assert_eq!(Change::Chains(Chains::NONE).to_string(), "chains: rx off, tx off");
-        assert_eq!(Change::Gain { direction: Dir::Tx, channel: 1, db: 55.5 }.to_string(), "tx ch1 gain 55.5 dB");
+        assert_eq!(Change::Gain(Gain::Tx(Ch::Ch1, TxAtten::from_gain_db(55.5).unwrap())).to_string(), "tx ch1 gain 55.5 dB");
         let e = Config::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 1e3\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n").unwrap_err();
         assert_eq!(e.to_string(), "rx.lo_hz = 1 kHz: outside 70 MHz to 6 GHz");
+    }
+
+    // -- the typed configuration ------------------------------------------------
+
+    /// TYP-B1: every frequency is whole hertz, refused under its key
+    /// otherwise (the chip would truncate it unseen); NaN is no frequency.
+    #[test]
+    fn frequencies_are_whole_hertz() {
+        for (key, set) in [
+            ("rate_hz", (|c: &mut Config, hz| c.rate_hz = hz) as fn(&mut Config, f64)),
+            ("rx.lo_hz", |c, hz| rx(c).lo_hz = hz),
+            ("tx.lo_hz", |c, hz| tx(c).lo_hz = hz),
+            ("rx.bandwidth_hz", |c, hz| rx(c).bandwidth_hz = hz),
+            ("tx.bandwidth_hz", |c, hz| tx(c).bandwidth_hz = hz),
+        ] {
+            assert_eq!(with(|c| set(c, 2e6 + 0.5)), Err(Error::NotWholeHz { key: key.into(), value: 2e6 + 0.5 }), "{key}");
+            assert!(matches!(with(|c| set(c, f64::NAN)), Err(Error::NotWholeHz { .. })), "{key}");
+        }
+        let e = Config::parse(&MINIMAL.replace("lo_hz = 100e6", "lo_hz = 100000000.5")).unwrap_err();
+        assert_eq!(e.to_string(), "rx.lo_hz = 100000000.5: not a whole number of hertz");
+    }
+
+    /// TYP-B9, the law L1b on every shipped file: a configuration written
+    /// and parsed again is the same, `reference` included.
+    #[test]
+    fn a_written_configuration_parses_to_itself() {
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let mut files = vec![examples.join("config.toml")];
+        for dir in ["amateur", "cellular"] {
+            files.extend(std::fs::read_dir(examples.join(dir)).unwrap().map(|e| e.unwrap().path()));
+        }
+        for path in files.iter().filter(|p| p.extension().is_some_and(|e| e == "toml")) {
+            let c = RadioConfig::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let text = c.to_toml();
+            assert!(text.contains("reference = \"internal\""), "{}: {text}", path.display());
+            assert_eq!(RadioConfig::parse(&text).as_ref(), Ok(&c), "{}: {text}", path.display());
+        }
+    }
+
+    /// TFo-R5b, TYP-B1: an edit goes through the same rules as a file; the
+    /// edits keep everything they do not name.
+    #[test]
+    fn edits_keep_the_rules() {
+        let two = RadioConfig::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 145e6\nbandwidth_hz = 20e6\n\
+                                      ch0 = { gain_db = 35 }\nch1 = { gain_db = 76 }\n").unwrap();
+        let rate = |hz| RateHz::new(hz).unwrap();
+        assert_eq!(two.with_rate(rate(30_720_001)), Err(Error::RateForChannels { rate_hz: 30_720_001.0, max_hz: 30.72e6 }));
+        assert_eq!(two.with_rate(rate(15_360_000)).unwrap_err(),
+                   Error::BandwidthAboveRate { key: "rx.bandwidth_hz", bandwidth_hz: 20e6, rate_hz: 15.36e6 });
+        let half = two.with_rx_bandwidth(RxBandwidthHz::new(15_360_000).unwrap()).unwrap().with_rate(rate(15_360_000)).unwrap();
+        assert_eq!((half.rate().get(), half.rx().unwrap().bandwidth().get(), half.rx().unwrap().lo()), (15_360_000, 15_360_000, two.rx().unwrap().lo()));
+        assert!(matches!(two.with_rx_bandwidth(RxBandwidthHz::new(30_720_001).unwrap()), Err(Error::BandwidthAboveRate { .. })));
+        let g = two.with_rx_gain(Ch::Ch1, RxGainIndex::new(34).unwrap()).unwrap();
+        assert_eq!(g.rx().unwrap().chans(), &Chans::Both([RxGainIndex::new(35).unwrap(), RxGainIndex::new(34).unwrap()]));
+        let lo = two.with_rx_lo(LoHz::new(433_000_000).unwrap()).unwrap();
+        assert_eq!((lo.rx().unwrap().lo().get(), lo.rate()), (433_000_000, two.rate()));
+        // what the configuration does not have is not created by an edit
+        let one = RadioConfig::parse(MINIMAL).unwrap();
+        assert_eq!(one.with_rx_gain(Ch::Ch1, RxGainIndex::new(1).unwrap()), Err(Error::NotInConfig("rx.ch1".into())));
+        let none = RadioConfig::parse("rate_hz = 1e6\n").unwrap();
+        assert_eq!(none.with_rx_lo(LoHz::MIN), Err(Error::NotInConfig("[rx]".into())));
+        // muted: every tx channel at the most attenuation; receive_only: no tx
+        let ex = RadioConfig::parse(EXAMPLE).unwrap();
+        assert_eq!(ex.muted().tx().unwrap().chans(), &Chans::Both([TxAtten::MUTE; 2]));
+        assert_eq!((ex.muted().rx(), ex.muted().rate()), (ex.rx(), ex.rate()));
+        assert_eq!((ex.receive_only().tx(), ex.receive_only().rx()), (None, ex.rx()));
+        assert_eq!(ex.port_mode(), PortMode::TwoRTwoT);
+        let ch0 = ex.ch0_only();
+        assert_eq!((ch0.chains(), ch0.port_mode()), (Chains { rx: Channels::CH0, tx: Channels::CH0 }, PortMode::OneROneT));
+        assert_eq!(ch0.rx().unwrap().chans(), &Chans::One(RxGainIndex::new(60).unwrap()));
+        assert_eq!(ch0.tx().unwrap().chans(), &Chans::One(TxAtten::from_gain_db(60.0).unwrap()));
+        assert_eq!(RadioConfig::parse(&ch0.to_toml()), Ok(ch0.clone()), "an edit is a configuration a file can hold");
+        assert_eq!(one.port_mode(), PortMode::OneROneT);
     }
 }

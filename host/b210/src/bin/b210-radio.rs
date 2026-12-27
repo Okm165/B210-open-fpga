@@ -7,7 +7,7 @@
 use anyhow::{Context, Result, bail};
 use b210::ad9361::{self, AdReg, Bus, Test};
 use b210::board::{Board, Radio};
-use b210::config::Config;
+use b210::config::RadioConfig;
 use b210::device::{self, PollRecord, Spi};
 use b210::usb::DEPTH_MS_DEFAULT;
 use b210::sample::StreamChannels;
@@ -80,9 +80,9 @@ enum Job {
     Id,
     Reset,
     Peek(Vec<AdReg>),
-    Apply { new: Config, old: Option<Config>, verbose: bool },
-    Scan { cfg: Config, shape: Shape, seconds: f64 },
-    Test { cfg: Config, test: Test, mode: String },
+    Apply { new: RadioConfig, old: Option<RadioConfig>, verbose: bool },
+    Scan { cfg: RadioConfig, shape: Shape, seconds: f64 },
+    Test { cfg: RadioConfig, test: Test, mode: String },
 }
 
 /// Read and check what `cmd` needs, before any hardware: a configuration
@@ -164,7 +164,7 @@ fn main() -> Result<()> {
             let expect = |_t: u64| [0i16; 4];
             // one PRBS bit (data line 0) per word: I and Q of every channel,
             // so 2 x count words per sample time
-            let bits = (seconds * cfg.rate_hz * (2 * s.count()) as f64).round() as u64;
+            let bits = (seconds * cfg.rate().as_f64() * (2 * s.count()) as f64).round() as u64;
             println!("scanning rx clock 0..15 x data 0..15, {seconds:.3} s each ({bits} PRBS bits of data line 0 a point); o = 0 errors");
             let mut pass = [[false; 16]; 16];
             'scan: for clock in 0..16u8 {
@@ -209,9 +209,9 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn load(path: &Path) -> Result<Config> {
+fn load(path: &Path) -> Result<RadioConfig> {
     let text = std::fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
-    Config::parse(&text).with_context(|| format!("{}", path.display()))
+    RadioConfig::parse(&text).with_context(|| format!("{}", path.display()))
 }
 
 fn ms(t: Instant) -> f64 {
@@ -273,31 +273,29 @@ fn print_polls(polls: Vec<PollRecord>) {
 /// What a successful apply says by default: per direction the LO, the
 /// bandwidth and the gains applied; the rate applied and read back from
 /// the chip's registers; the locks. (-v adds the plan and every poll.)
-fn summary(cfg: &Config, rate_read: f64, status: [u8; 5]) -> Vec<String> {
+fn summary(cfg: &RadioConfig, rate_read: f64, status: [u8; 5]) -> Vec<String> {
     use b210::ad9361::Dir;
-    use b210::config::Change;
+    use b210::config::{Bandwidth, Change, Gain};
     let mut lines = Vec::new();
-    let side = |dir: Dir, lo: f64, bw: f64, gains: [Option<f64>; 2]| -> String {
-        let mut parts = vec![Change::Lo { direction: dir, hz: lo }.to_string(), Change::Bandwidth { direction: dir, hz: bw }.to_string()];
-        for (channel, g) in gains.iter().enumerate() {
-            if let Some(db) = g { parts.push(Change::Gain { direction: dir, channel, db: *db }.to_string()); }
-        }
-        parts.join(", ")
-    };
-    if let Some(r) = &cfg.rx {
-        lines.push(format!("applied {}", side(Dir::Rx, r.lo_hz, r.bandwidth_hz, [r.ch0.map(|c| c.gain_db), r.ch1.map(|c| c.gain_db)])));
+    // each value said as the change that sets it
+    if let Some(r) = cfg.rx() {
+        let mut parts = vec![Change::Lo { direction: Dir::Rx, hz: r.lo() }, Change::Bandwidth(Bandwidth::Rx(r.bandwidth()))];
+        parts.extend(r.chans().iter().map(|(c, g)| Change::Gain(Gain::Rx(c, *g))));
+        lines.push(format!("applied {}", parts.iter().map(Change::to_string).collect::<Vec<_>>().join(", ")));
     }
-    if let Some(t) = &cfg.tx {
-        lines.push(format!("applied {}", side(Dir::Tx, t.lo_hz, t.bandwidth_hz, [t.ch0.map(|c| c.gain_db), t.ch1.map(|c| c.gain_db)])));
+    if let Some(t) = cfg.tx() {
+        let mut parts = vec![Change::Lo { direction: Dir::Tx, hz: t.lo() }, Change::Bandwidth(Bandwidth::Tx(t.bandwidth()))];
+        parts.extend(t.chans().iter().map(|(c, a)| Change::Gain(Gain::Tx(c, *a))));
+        lines.push(format!("applied {}", parts.iter().map(Change::to_string).collect::<Vec<_>>().join(", ")));
     }
-    lines.push(format!("rate {} applied, {} read back from the chip's registers; {}", b210::units::hz(cfg.rate_hz),
+    lines.push(format!("rate {} applied, {} read back from the chip's registers; {}", cfg.rate(),
                        b210::units::hz(rate_read), status_line(status)));
     lines
 }
 
 /// Bring the chip up and apply `old` (if given), then `new`, every step
 /// printed; the radio. `close` (or dropping it) mutes the transmitter.
-fn apply(board: Board, old: Option<&Config>, new: &Config, verbose: bool) -> Result<Radio> {
+fn apply(board: Board, old: Option<&RadioConfig>, new: &RadioConfig, verbose: bool) -> Result<Radio> {
     let mut configs = Vec::new();
     if let Some(old) = old {
         configs.push(("from", old));
@@ -307,7 +305,7 @@ fn apply(board: Board, old: Option<&Config>, new: &Config, verbose: bool) -> Res
     for (name, c) in &configs {
         if verbose {
             println!("plan {name}:");
-            for (k, change) in Config::changes(before, c).iter().enumerate() {
+            for (k, change) in RadioConfig::changes(before, c).iter().enumerate() {
                 println!("  {:>2}. {change}", k + 1);
             }
         }

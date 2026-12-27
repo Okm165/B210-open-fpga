@@ -22,7 +22,8 @@
 
 use anyhow::{bail, Context, Result};
 use b210::board::{self, Board};
-use b210::config::Config;
+use b210::config::RadioConfig;
+use b210::units::{Ch, RxGainIndex};
 use b210::dsp::TestTone;
 use b210::proto::Format;
 use b210::sample::StreamChannels;
@@ -70,23 +71,22 @@ const TONE_DBFS: f64 = -10.0;
 /// say of it. The run measures tx ch0 on rx ch0: a config with ch1 too (the
 /// configuration reference has both each way) is applied with ch1 off on
 /// both sides, so one reference serves every example.
-fn plan(text: &str) -> Result<(Config, Vec<String>)> {
-    let mut base = Config::parse(text)?;
-    let (Some(rx), Some(tx)) = (base.rx.as_mut(), base.tx.as_mut()) else {
+fn plan(text: &str) -> Result<(RadioConfig, Vec<String>)> {
+    let base = RadioConfig::parse(text)?;
+    // a direction in use always has ch0 (a configuration cannot hold ch1 alone)
+    let (Some(rx), Some(tx)) = (base.rx(), base.tx()) else {
         bail!("the config needs an [rx] and a [tx] section, each with ch0: rf_tone sends on tx ch0 and measures rx ch0")
     };
-    let (Some(_), Some(t)) = (rx.ch0.as_ref(), tx.ch0.as_ref()) else {
-        bail!("the config needs rx ch0 and tx ch0: rf_tone sends on tx ch0 and measures rx ch0")
-    };
+    let t = *tx.chans().get(Ch::Ch0).expect("a direction in use has ch0");
     let mut notes = Vec::new();
-    if rx.lo_hz != tx.lo_hz {
+    if rx.lo() != tx.lo() {
         notes.push(format!("note: rx and tx LO differ, so the tone appears at +{:.3} MHz + (rx LO - tx LO)", TONE_HZ / 1e6));
     }
-    notes.push(format!("tx gain {:.2} dB (attenuation {:.2} dB)", t.gain_db, 89.75 - t.gain_db));
-    if rx.ch1.take().is_some() | tx.ch1.take().is_some() {
+    notes.push(format!("tx gain {:.2} dB (attenuation {:.2} dB)", t.gain_db(), t.get() as f64 / 4.0));
+    if base.chains().dual() {
         notes.push("note: ch1 left off on rx and tx: the run measures tx ch0 on rx ch0".into());
     }
-    Ok((base, notes))
+    Ok((base.ch0_only(), notes))
 }
 
 fn main() -> Result<()> {
@@ -124,8 +124,7 @@ fn main() -> Result<()> {
     let mut tone_db: Vec<(f64, f64)> = Vec::new();
     let mut acks = 0;
     for (k, g) in gains.iter().copied().enumerate() {
-        let mut cfg = base.clone();
-        if let Some(ch) = cfg.rx.as_mut().and_then(|r| r.ch0.as_mut()) { ch.gain_db = g; }
+        let cfg = base.with_rx_gain(Ch::Ch0, RxGainIndex::from_gain_db(g).with_context(|| format!("gain {g}"))?)?;
         // every gain from a fresh bring-up, as the first
         if k > 0 {
             radio.restart()?;
@@ -228,8 +227,8 @@ mod tests {
     #[test]
     fn the_reference_config_is_taken_on_ch0() {
         let (cfg, notes) = plan(include_str!("config.toml")).unwrap();
-        let (rx, tx) = (cfg.rx.as_ref().unwrap(), cfg.tx.as_ref().unwrap());
-        assert!(rx.ch0.is_some() && tx.ch0.is_some() && rx.ch1.is_none() && tx.ch1.is_none());
+        let (rx, tx) = (cfg.rx().unwrap(), cfg.tx().unwrap());
+        assert!(rx.chans().count() == 1 && tx.chans().count() == 1);
         assert!(notes.iter().any(|n| n.contains("ch1")), "{notes:?}");
         // one channel each way already: nothing to leave off
         let one = "rate_hz = 30.72e6\n[rx]\nlo_hz = 2.45e9\nbandwidth_hz = 20e6\nch0 = { gain_db = 60 }\n\

@@ -27,7 +27,7 @@
 
 use anyhow::{bail, Context, Result};
 use b210::board::{self, Board};
-use b210::config::Config;
+use b210::config::RadioConfig;
 use b210::proto::Format;
 use b210::regs::RxSource;
 use b210::stream::{self, Check, Shape};
@@ -47,7 +47,7 @@ fn main() -> Result<()> {
         None => 3.0,
     };
     let text = std::fs::read_to_string(&config).with_context(|| config.clone())?;
-    let cfg = Config::parse(&text).with_context(|| config)?;
+    let cfg = RadioConfig::parse(&text).with_context(|| config)?;
 
     // the stream's shape: sc12, the channels the applied direction enables
     // (one channel is channel 0); none is no stream
@@ -63,7 +63,7 @@ fn main() -> Result<()> {
 
     // the same checks every command makes
     let mut rx = radio.rx();
-    let rate = board::settled_rate(&mut rx, cfg.rate_hz)?;
+    let rate = board::settled_rate(&mut rx, cfg.rate().as_f64())?;
     s.check_bus(rate)?;
     println!("{:.3} MS/s, {} channel(s), {seconds} s", rate / 1e6, s.count());
 

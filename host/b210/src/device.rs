@@ -3,7 +3,7 @@
 //! The AD9361 on the board: the driver's [`Bus`] carried by the FPGA's
 //! command operations (docs/PROTOCOL.md section 4), the bring-up from the
 //! RESETB pin, and `Device::apply`, which takes the chip from the
-//! configuration it holds to a new one (`config::Config::changes`).
+//! configuration it holds to a new one (`config::RadioConfig::changes`).
 //! `board::Radio` is its public face.
 //!
 //! # What is recorded, and when
@@ -51,7 +51,7 @@
 //! with it, and the error ([`Lost`]) names the operations lost.
 
 use crate::ad9361::{self, Ad9361, AdReg, Bus, Dir, Test};
-use crate::config::{self, Change, Config};
+use crate::config::{self, Change, RadioConfig};
 use crate::proto::{self, Op, Reply, Spi24, SpiDevice, Status};
 use crate::units::{Micros, PollMs};
 use crate::regs::{self, Bands, PortMode, RadioReg};
@@ -458,7 +458,7 @@ impl<E: Exec> Probe<'_, E> {
 /// confirmed it.
 pub(crate) struct Device<E: Exec> {
     chip: Chip<E>,
-    config: Option<Config>,
+    config: Option<RadioConfig>,
     /// What `regs::BANDS` was last set to (the band-select switches for
     /// the LOs the chip runs); None: not known, the next setting is written.
     bands: Option<Bands>,
@@ -610,7 +610,7 @@ impl<E: Exec> Device<E> {
     }
 
     /// The configuration the chip holds, if known.
-    pub fn config(&self) -> Option<&Config> {
+    pub fn config(&self) -> Option<&RadioConfig> {
         self.config.as_ref()
     }
 
@@ -618,7 +618,7 @@ impl<E: Exec> Device<E> {
     /// earlier error (the chip down) through a bring-up first. Any error
     /// leaves the chip down.
     #[cfg(test)]
-    pub fn apply(&mut self, new: &Config) -> Result<(), Error> {
+    pub fn apply(&mut self, new: &RadioConfig) -> Result<(), Error> {
         // `board::Radio::apply` goes through `apply_with` (it stops a
         // stream left running before a reset)
         self.apply_with(new, |_, _, _| {})
@@ -626,12 +626,11 @@ impl<E: Exec> Device<E> {
 
     /// `apply`, calling `after` with each change, its duration and a probe
     /// of the chip once it has run.
-    pub fn apply_with(&mut self, new: &Config, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, E>)) -> Result<(), Error> {
-        new.validate()?;
+    pub fn apply_with(&mut self, new: &RadioConfig, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, E>)) -> Result<(), Error> {
         if let Chip::Down(_) = self.chip {
             self.restart()?;
         }
-        let plan = Config::changes(self.config.as_ref(), new);
+        let plan = RadioConfig::changes(self.config.as_ref(), new);
         // a change that fails leaves the chip between the two
         self.config = None;
         for c in &plan {
@@ -657,14 +656,17 @@ impl<E: Exec> Device<E> {
             // UHD set_clock_rate: the stored LOs retuned, the stored gains
             // reprogrammed, both filters set to the rate, every calibration
             // run, the enabled chains restored (what `changes` assumes)
-            Change::Rate { hz } => ad.set_rate(hz).map(drop),
-            Change::Bandwidth { direction, hz } => ad.set_bandwidth(direction, hz).map(drop),
+            //
+            // The driver keeps UHD's f64 arithmetic (pinned by the golden
+            // traces): the typed values reach it here, each exact in f64.
+            Change::Rate(rate) => ad.set_rate(rate.as_f64()).map(drop),
+            Change::Bandwidth(b) => ad.set_bandwidth(b.direction(), b.hz().as_f64()).map(drop),
             // the front end's band-select switches follow the chip's port,
             // which the LO reached decided (UHD update_bandsel): one
             // decision for both. The other direction's band is the driver's
             // too, unchanged by this tune: both are written.
             Change::Lo { direction, hz } => {
-                ad.set_lo(direction, hz)?;
+                ad.set_lo(direction, hz.as_f64())?;
                 let bands = Bands { rx: ad.rx_band(), tx: ad.tx_band() };
                 return self.set_bands(bands);
             }
@@ -684,7 +686,7 @@ impl<E: Exec> Device<E> {
                 return self.set_data_port(ch);
             }
             // rx: gain index (dB); tx: 89.75 dB - attenuation, the driver's gain
-            Change::Gain { direction, channel, db } => ad.set_gain(direction, channel, db).map(drop),
+            Change::Gain(g) => ad.set_gain(g.direction(), g.channel().index(), g.gain_db()).map(drop),
         }?)
     }
 
@@ -745,11 +747,7 @@ impl<E: Exec> Device<E> {
         for channel in 0..2 {
             self.on_chip(|ad| ad.set_gain(Dir::Tx, channel, 0.0))?;
         }
-        if let Some(tx) = self.config.as_mut().and_then(|c| c.tx.as_mut()) {
-            for ch in [&mut tx.ch0, &mut tx.ch1].into_iter().flatten() {
-                ch.gain_db = 0.0;
-            }
-        }
+        self.config = self.config.as_ref().map(RadioConfig::muted);
         Ok(())
     }
 
@@ -770,7 +768,8 @@ impl<E: Exec> Device<E> {
 mod tests {
     use super::*;
     use crate::ad9361::{mock, Dir};
-    use crate::config::Chains;
+    use crate::config::{Chains, Gain};
+    use crate::units::{Ch, Chans, LoHz, RateHz, RxGainIndex, TxAtten};
     use crate::proto::Channels;
 
     /// A fake FPGA: an AD9361 register file answering by a rule
@@ -1048,7 +1047,7 @@ mod tests {
         // step that turns it on (measured on an rx-only config: IRR 49.3 dB
         // off, 78.9 dB on)
         let mut f = Fpga::new(mock::settled);
-        let cfg = Config::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 100e6\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n").unwrap();
+        let cfg = RadioConfig::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 100e6\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n").unwrap();
         {
             let mut d = Device::bring_up(&mut f).unwrap();
             d.apply(&cfg).unwrap();
@@ -1118,7 +1117,7 @@ mod tests {
         {
             let mut d = Device::bring_up(&mut f).unwrap();
             for cfg in configs {
-                d.apply(&Config::parse(cfg).unwrap()).unwrap();
+                d.apply(&RadioConfig::parse(cfg).unwrap()).unwrap();
             }
         }
         let ops = f.ops();
@@ -1130,16 +1129,15 @@ mod tests {
 
     #[test]
     fn apply_runs_the_example_and_then_only_differences() {
-        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
         let mut steps = Vec::new();
         d.apply_with(&example, |c, _, _| steps.push(*c)).unwrap();
-        assert_eq!(steps, Config::changes(None, &example));
+        assert_eq!(steps, RadioConfig::changes(None, &example));
         assert_eq!(d.config(), Some(&example));
         // one value: one change, no other write
-        let mut new = example.clone();
-        new.rx.as_mut().unwrap().ch1.as_mut().unwrap().gain_db = 20.0;
+        let new = example.with_rx_gain(Ch::Ch1, RxGainIndex::new(20).unwrap()).unwrap();
         let before = d.spi().stats.ops;
         d.apply(&new).unwrap();
         assert_eq!(d.spi().stats.ops - before, 1);
@@ -1176,17 +1174,17 @@ mod tests {
         let mut d = Device::bring_up(&mut f).unwrap();
         // init's LOs: rx 800 MHz (C), tx 850 MHz (B), in their own packet
         assert_eq!(d.bands, b(RxBand::C, TxBand::B));
-        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
         d.apply(&example).unwrap(); // 2.45 GHz both: rx B, tx B
         assert_eq!(d.bands, b(RxBand::B, TxBand::B));
-        let mut high = example.clone();
-        high.rx.as_mut().unwrap().lo_hz = 5.8e9;
-        high.tx.as_mut().unwrap().lo_hz = 2.5e9;
+        let text = include_str!("../examples/config.toml");
+        let high = RadioConfig::parse(&text.replacen("lo_hz        = 2.45e9", "lo_hz = 5.8e9", 1)
+            .replacen("lo_hz        = 2.45e9", "lo_hz = 2.5e9", 1)).unwrap();
+        assert_eq!((high.rx().unwrap().lo().get(), high.tx().unwrap().lo().get()), (5_800_000_000, 2_500_000_000));
         d.apply(&high).unwrap();
         assert_eq!(d.bands, b(RxBand::A, TxBand::A));
         // an rx change leaves the tx switch alone
-        let mut low_rx = high.clone();
-        low_rx.rx.as_mut().unwrap().lo_hz = 433e6;
+        let low_rx = high.with_rx_lo(LoHz::new(433_000_000).unwrap()).unwrap();
         d.apply(&low_rx).unwrap();
         assert_eq!(d.bands, b(RxBand::C, TxBand::A));
         drop(d);
@@ -1219,7 +1217,7 @@ mod tests {
         };
         let config = |dir: Dir, lo: u64| {
             let section = if dir == Dir::Rx { "rx" } else { "tx" };
-            Config::parse(&format!("rate_hz = 30.72e6\n[{section}]\nlo_hz = {lo}\nbandwidth_hz = 10e6\nch0 = {{ gain_db = 10 }}\n")).unwrap()
+            RadioConfig::parse(&format!("rate_hz = 30.72e6\n[{section}]\nlo_hz = {lo}\nbandwidth_hz = 10e6\nch0 = {{ gain_db = 10 }}\n")).unwrap()
         };
         // the four requests of theory-host-types D1, then every edge +- 8 Hz
         // (more than 3 synthesizer steps of 2.38 Hz at 2.2 / 2.5 GHz and
@@ -1261,16 +1259,16 @@ mod tests {
 
     #[test]
     fn the_data_port_mode_follows_the_channel_count() {
-        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
         d.apply(&example).unwrap();
         assert_eq!(d.radio, Some(RadioReg::RUN), "2 + 2 channels: 2R2T, written with the reset");
         // one channel a direction at 61.44 MS/s: every DATA_CLK is a sample
-        let mut one = example.clone();
-        one.rate_hz = 61.44e6;
-        for r in one.rx.iter_mut() { r.ch1 = None; }
-        for t in one.tx.iter_mut() { t.ch1 = None; }
+        let text: String = include_str!("../examples/config.toml").lines().filter(|l| !l.starts_with("ch1"))
+            .map(|l| if l.starts_with("rate_hz") { "rate_hz = 61.44e6\n".to_string() } else { format!("{l}\n") }).collect();
+        let one = RadioConfig::parse(&text).unwrap();
+        assert_eq!((one.rate().get(), one.chains().dual()), (61_440_000, false));
         d.apply(&one).unwrap();
         assert_eq!(d.radio, Some(RadioReg { resetb: true, port: PortMode::OneROneT }), "1 + 1 channels: 1R1T");
         // and back: 2R2T again, ids and version untouched
@@ -1285,19 +1283,16 @@ mod tests {
 
     #[test]
     fn a_failed_apply_leaves_the_configuration_unknown() {
-        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
         d.apply(&example).unwrap();
-        // a rate the driver cannot reach with 2 channels: the plan's own
-        // validation rejects it before anything is written
-        let mut bad = example.clone();
-        bad.rate_hz = 40e6;
-        assert!(matches!(d.apply(&bad), Err(Error::Config(_))));
+        // a rate the driver cannot reach with 2 channels is no
+        // configuration: it never reaches apply (TFo-R5b)
+        assert!(matches!(example.with_rate(crate::units::RateHz::new(40_000_000).unwrap()), Err(config::Error::RateForChannels { .. })));
         assert_eq!(d.config(), Some(&example));
         // a change failing on the chip
-        let mut other = example.clone();
-        other.rx.as_mut().unwrap().lo_hz = 915e6;
+        let other = example.with_rx_lo(crate::units::LoHz::new(915_000_000).unwrap()).unwrap();
         d.spi().ctrl().rule = |reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) };
         assert!(matches!(d.apply(&other), Err(Error::Ad9361(ad9361::Error::Poll { reg: 0x247, .. }))));
         assert!(d.config().is_none());
@@ -1311,12 +1306,11 @@ mod tests {
     /// is trusted.
     #[test]
     fn the_apply_after_an_error_starts_from_reset() {
-        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
         d.apply(&example).unwrap();
-        let mut other = example.clone();
-        other.rx.as_mut().unwrap().lo_hz = 915e6;
+        let other = example.with_rx_lo(LoHz::new(915_000_000).unwrap()).unwrap();
         d.spi().ctrl().rule = |reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) };
         assert!(d.apply(&other).is_err());
         // the PLL locks again; the same configuration once more
@@ -1327,7 +1321,7 @@ mod tests {
         assert_eq!(d.config(), Some(&other));
         let reset = [Op::Write { addr: regs::RADIO, data: 0 }, Op::Wait { us: Micros(RESET_LOW_US) }];
         assert_eq!(d.spi().ctrl().packets[before][..2], reset, "the retry begins with the reset");
-        assert_eq!(steps, Config::changes(None, &other), "the whole plan, from an unknown state");
+        assert_eq!(steps, RadioConfig::changes(None, &other), "the whole plan, from an unknown state");
         // negative control: without an error, the same configuration is no change
         let before = d.spi().ctrl().packets.len();
         d.apply(&other).unwrap();
@@ -1338,22 +1332,20 @@ mod tests {
     /// the configuration remembered; a chip that is down is held in reset.
     #[test]
     fn quiesce_mutes_the_transmitter() {
-        let example = Config::parse(include_str!("../examples/config.toml")).unwrap();
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
         d.apply(&example).unwrap();
         d.quiesce().unwrap();
-        let tx = d.config().unwrap().tx.as_ref().unwrap();
-        assert_eq!((tx.ch0.unwrap().gain_db, tx.ch1.unwrap().gain_db), (0.0, 0.0));
+        assert_eq!(d.config().unwrap().tx().unwrap().chans(), &Chans::Both([TxAtten::MUTE; 2]));
         // the next apply sets the gains again, and only them
         let mut steps = Vec::new();
         d.apply_with(&example, |c, _, _| steps.push(*c)).unwrap();
         assert_eq!(steps.len(), 2, "{steps:?}");
-        assert!(steps.iter().all(|c| matches!(c, Change::Gain { direction: Dir::Tx, .. })));
+        assert!(steps.iter().all(|c| matches!(c, Change::Gain(Gain::Tx(..)))));
         d.quiesce().unwrap();
         d.spi().ctrl().rule = |reg, regs| if reg == 0x247 { 0 } else { mock::settled(reg, regs) };
-        let mut other = example.clone();
-        other.rx.as_mut().unwrap().lo_hz = 915e6;
+        let other = example.with_rx_lo(LoHz::new(915_000_000).unwrap()).unwrap();
         assert!(d.apply(&other).is_err());
         d.quiesce().unwrap();
         drop(d);
@@ -1371,11 +1363,11 @@ mod tests {
         let mut f = Fpga::new(mock::settled);
         let mut d = Device::bring_up(&mut f).unwrap();
         for c in [
-            Change::Rate { hz: 20e6 },
+            Change::Rate(RateHz::new(20_000_000).unwrap()),
             Change::Chains(Chains { rx: Channels::CH0, tx: Channels::CH0 }),
-            Change::Gain { direction: Dir::Rx, channel: 0, db: 30.0 },
-            Change::Gain { direction: Dir::Tx, channel: 0, db: 10.0 },
-            Change::Rate { hz: 10e6 },
+            Change::Gain(Gain::Rx(Ch::Ch0, RxGainIndex::new(30).unwrap())),
+            Change::Gain(Gain::Tx(Ch::Ch0, TxAtten::from_gain_db(10.0).unwrap())),
+            Change::Rate(RateHz::new(10_000_000).unwrap()),
         ] {
             d.change(&c).unwrap();
         }
