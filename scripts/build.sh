@@ -4,10 +4,14 @@
 #
 #   scripts/build.sh                       build/fpga/b210.bin + b210.txt (`just build`)
 #   NAME=try PARAMS="K=V" scripts/build.sh build/fpga/try.bin + try.txt
+#   scripts/build.sh --identity            the record's protocol, build and
+#                                          commit lines for this tree; no build
 #
 #   NAME     output name (default b210) -> build/fpga/$NAME.bin
 #   PARAMS   "K=V ..." top-level parameter overrides.  BUILD_COMMIT defaults
-#            to the first 8 hex digits of HEAD (as a decimal number)
+#            to the first 8 hex digits of HEAD (as a decimal number),
+#            BUILD_NUMBER to the first 4 of the RTL's hash; an override is
+#            a decimal number too, and the record names what was passed
 #   ALLOW_TIMING_FAIL=1  still produce the image when a clock misses its
 #            constraint; the build record says so.  For measurements only.
 #   PNR_EXTRA="..."  extra nextpnr arguments, e.g. PNR_EXTRA="-o timing-opt=15".
@@ -49,6 +53,21 @@ PROTO="$(sed -n "s/^localparam \[15:0\] PROTOCOL_VERSION = 16'd\([0-9]*\);.*/\1/
 # RTL and ties the register to this build's record (the `rtl` line).
 [[ " ${PARAMS:-} " == *" BUILD_COMMIT="* ]] || PARAMS="BUILD_COMMIT=$((16#${HEAD:0:8}))${PARAMS:+ $PARAMS}"
 [[ " ${PARAMS:-} " == *" BUILD_NUMBER="* ]] || PARAMS="BUILD_NUMBER=$((16#${RTL_SHA:0:4})) $PARAMS"
+# The identity the image will report, as the host reads it (protocol,
+# build, commit: `b210 load` checks the protocol before loading and all
+# three after), from what is passed above: an override included.
+param() { sed -n "s/^\(.* \)\{0,1\}$1=\([0-9][0-9]*\)\( .*\)\{0,1\}$/\2/p" <<< "$PARAMS"; }
+BUILD_NUMBER_V="$(param BUILD_NUMBER)"
+BUILD_COMMIT_V="$(param BUILD_COMMIT)"
+[[ -n "$PROTO" ]] || { echo "build: no PROTOCOL_VERSION in fpga/rtl/protocol.vh" >&2; exit 2; }
+(( 10#${BUILD_NUMBER_V:-65536} < 65536 && 10#${BUILD_COMMIT_V:-4294967296} < 4294967296 )) \
+  || { echo "build: BUILD_NUMBER and BUILD_COMMIT in PARAMS are decimal numbers below 2^16 and 2^32: $PARAMS" >&2; exit 2; }
+identity() {
+  echo "protocol $PROTO (fpga/rtl/protocol.vh PROTOCOL_VERSION, register 0x001 [31:16])"
+  echo "build    $((10#$BUILD_NUMBER_V)) (BUILD_NUMBER, register 0x001 [15:0])"
+  echo "commit   $(printf %08x $((10#$BUILD_COMMIT_V))) (BUILD_COMMIT, register 0x002)"
+}
+[[ "${1:-}" != --identity ]] || { identity; exit 0; }
 for tool in "$NEXTPNR" "$CHIPDB"; do
   [[ -s "$tool" ]] || { echo "build: missing $tool (scripts/toolchain.sh engine builds it)" >&2; exit 2; }
 done
@@ -123,7 +142,7 @@ scripts/assemble.sh $OUT/pnr/$NAME.fasm $OUT/$NAME.bin
   echo "xdc      $XDC"
   echo "source   $SOURCE"
   echo "rtl      $RTL_SHA (sha256 of: sha256sum fpga/rtl/* $XDC; 0x001 [15:0] = 0x${RTL_SHA:0:4})$([[ -z "$(git status --porcelain -- fpga)" ]] || echo "; git diff HEAD -- fpga: $DIFF_SHA")"
-  echo "protocol $PROTO (fpga/rtl/protocol.vh PROTOCOL_VERSION, register 0x001 [31:16])"
+  identity
   echo "nextpnr  $NEXTPNR_REV $(sha256sum "$NEXTPNR" | cut -c1-16) chipdb $(sha256sum "$CHIPDB" | cut -c1-16) threads $THREADS"
   echo "database $(git -C "$PRJXRAY_DB" rev-parse HEAD) patch $(git -C "$PRJXRAY_DB" diff | sha256sum | cut -c1-16)"
   echo "yosys    $(fpga_run -- yosys -V)"
