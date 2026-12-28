@@ -744,6 +744,12 @@ pub const MAX_RATE_2CH: f64 = MAX_RATE / 2.0;
 /// (UHD's get_rf_freq_range accepts down to 50 MHz, unspecified).
 pub const MIN_LO: f64 = 70e6;
 pub const MAX_LO: f64 = 6e9;
+/// The highest rx LO that can be applied, 5.986 GHz: the rx quadrature
+/// calibration (`calibrate_rx_quadrature`, as UHD's) tunes the tx LO to the
+/// rx LO plus half the rx baseband filter's bandwidth, which can be at its
+/// clamp `RX_BB_BBBW.1` (a rate change alone sets it there), and the tx LO
+/// must stay within `MAX_LO`.
+pub const MAX_RX_LO: f64 = MAX_LO - RX_BB_BBBW.1 / 2.0;
 /// Bandwidths `set_bandwidth` takes: UHD AD9361_MIN/MAX_BW (the analog
 /// filters' roll-off). Each filter then clamps its one-sided bandwidth to
 /// its own range (below), so not every bandwidth in here is set as asked.

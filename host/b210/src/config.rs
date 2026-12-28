@@ -15,7 +15,7 @@
 //! | `rate_hz` | whole Hz, 520834 ..= 61.44e6 (30.72e6 with 2 channels in a direction) | sample rate of every channel |
 //! | `reference` | `"internal"` (default); `"external"` is rejected: not built yet | the 40 MHz TCXO free-running (external: locked by the ADF4001 to 10 MHz at REF) |
 //! | `[rx]`, `[tx]` | present = in use | a direction; absent = both its channels off |
-//! | `lo_hz` | whole Hz, 70e6 ..= 6e9 | the direction's one synthesizer |
+//! | `lo_hz` | whole Hz, 70e6 ..= 6e9 (rx: ..= 5.986e9) | the direction's one synthesizer |
 //! | `bandwidth_hz` | whole Hz, rx 800e3 ..= 56e6, tx 1.08e6 ..= 40e6, and <= `rate_hz` | the direction's one analog filter setting |
 //! | `ch0`, `ch1` | present = enabled | a channel (bit c of PROTOCOL.md's channel mask); rx and tx may differ; one channel of a direction is `ch0` |
 //! | `rx.chC.gain_db` | index, 0 ..= 76, whole | the AD9361's gain-table index (`RxGainIndex`), not dB: one step is about 1 dB, and index i is about i - 3 dB below 1.3 GHz, i - 5 dB for 1.3 .. 4 GHz, i - 14 dB above 4 GHz (the table follows the rx LO). The key keeps UHD's name (`set_gain`) |
@@ -63,7 +63,10 @@
 //!   (`ad9361::MIN_RATE`). Upper: the data clock is at most 61.44 MHz and
 //!   carries the two channels of a direction interleaved (UHD
 //!   b200_impl.cpp enforce_tick_rate_limits, AD9361_MAX_CLOCK_RATE).
-//! - 70e6 <= lo_hz <= 6e9.
+//! - 70e6 <= lo_hz <= 6e9; rx lo_hz <= 5.986e9 (`ad9361::MAX_RX_LO`): the
+//!   rx quadrature calibration tunes the tx LO up to 14 MHz above the rx
+//!   LO (half the rx baseband filter's widest setting, as UHD does), and
+//!   the synthesizer stops at 6 GHz.
 //! - bandwidth_hz within what every analog filter of the direction is set
 //!   to exactly (each clamps its one-sided bandwidth to its own range):
 //!   rx 800e3 ..= 56e6, tx 1.08e6 ..= 40e6 (`ad9361::MIN_RX_BANDWIDTH` ..);
@@ -150,7 +153,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ad9361::Dir;
+use crate::ad9361::{self, Dir};
 use crate::proto::Channels;
 use crate::regs::PortMode;
 use crate::units::{self, Ch, Chans, ChansError, LoHz, RateHz, RxBandwidthHz, RxGainIndex, TxAtten, TxBandwidthHz, UnitError};
@@ -359,6 +362,10 @@ pub enum FieldRule {
     /// A whole number of hertz (every frequency the chip is asked for is:
     /// a fraction would be truncated unseen).
     WholeHz,
+    /// An rx LO at most `max` (`ad9361::MAX_RX_LO`): above it the rx
+    /// quadrature calibration would move the tx LO past the synthesizer's
+    /// range.
+    RxLoCalibration { max: f64 },
 }
 
 impl FieldRule {
@@ -369,6 +376,10 @@ impl FieldRule {
                                                            units::quantity(min, unit), units::quantity(max, unit)),
             FieldRule::Step { step } => format!("{value}: not a multiple of {step} dB"),
             FieldRule::WholeHz => format!("{value}: not a whole number of hertz"),
+            FieldRule::RxLoCalibration { max } => format!(
+                "{}: above {}, the highest rx LO that can be applied: the rx quadrature calibration (as UHD's) tunes \
+                 the tx LO up to {} above the rx LO, and the synthesizer stops at {}",
+                units::hz(value), units::hz(max), units::hz(ad9361::MAX_LO - max), units::hz(ad9361::MAX_LO)),
         }
     }
 }
@@ -489,6 +500,10 @@ impl TryFrom<RawConfig> for RadioConfig {
             Some(d) => {
                 let gains = chans("rx", [d.ch0.map(|c| c.gain_db), d.ch1.map(|c| c.gain_db)], RxGainIndex::from_gain_db)?;
                 let lo = field("rx.lo_hz", LoHz::from_f64(d.lo_hz))?;
+                if lo.as_f64() > ad9361::MAX_RX_LO {
+                    return Err(ConfigError::Field { path: "rx.lo_hz".into(), value: lo.as_f64(),
+                                                    rule: FieldRule::RxLoCalibration { max: ad9361::MAX_RX_LO } });
+                }
                 let bandwidth = field("rx.bandwidth_hz", RxBandwidthHz::from_f64(d.bandwidth_hz))?;
                 below_rate("rx.bandwidth_hz", bandwidth.get())?;
                 Some(Direction { lo, bandwidth, chans: gains()? })
@@ -1105,12 +1120,12 @@ pub(crate) mod tests {
 
     #[test]
     fn lo_limits() {
-        for (key, set) in [
-            ("rx.lo_hz", (|c: &mut Config, hz| rx(c).lo_hz = hz) as fn(&mut Config, f64)),
-            ("tx.lo_hz", |c, hz| tx(c).lo_hz = hz),
+        for (key, set, max) in [
+            ("rx.lo_hz", (|c: &mut Config, hz| rx(c).lo_hz = hz) as fn(&mut Config, f64), ad9361::MAX_RX_LO),
+            ("tx.lo_hz", |c, hz| tx(c).lo_hz = hz, 6e9),
         ] {
             assert_eq!(with(|c| set(c, 70e6)), Ok(()));
-            assert_eq!(with(|c| set(c, 6e9)), Ok(()));
+            assert_eq!(with(|c| set(c, max)), Ok(()));
             assert_eq!(range_of(with(|c| set(c, 69_999_999.0))), (key.into(), 69_999_999.0));
             assert_eq!(range_of(with(|c| set(c, 6_000_000_001.0))), (key.into(), 6_000_000_001.0));
         }
@@ -1840,12 +1855,30 @@ pub(crate) mod tests {
         prop_oneof![1 => Just(lo), 1 => Just(hi), 4 => lo..=hi]
     }
 
-    /// The highest rx LO generated. Above about 5.98 GHz a configuration is
-    /// accepted but cannot be applied: the rx quadrature calibration moves
-    /// the tx LO to the rx LO plus half the rx baseband bandwidth (as UHD's
-    /// does), past the synthesizer's 6 GHz, and the apply fails. Kept out
-    /// of the laws until that is decided, not hidden in them.
-    pub(crate) const RX_LO_APPLIES: u64 = 5_980_000_000;
+    /// An rx LO the rx quadrature calibration cannot apply is refused at
+    /// parse, with the limit and the reason; the edge, 5.986 GHz, is
+    /// accepted, and a tx LO keeps the synthesizer's whole range.
+    #[test]
+    fn an_rx_lo_above_what_the_calibration_allows_is_refused() {
+        let cfg = |rx_lo: &str, tx_lo: &str| RadioConfig::parse(&format!(
+            "rate_hz = 30.72e6\n[rx]\nlo_hz = {rx_lo}\nbandwidth_hz = 20e6\nch0 = {{ gain_db = 30 }}\n\
+             [tx]\nlo_hz = {tx_lo}\nbandwidth_hz = 20e6\nch0 = {{ gain_db = 0 }}\n"));
+        assert_eq!(ad9361::MAX_RX_LO, 5.986e9);
+        assert!(cfg("5986000000", "6e9").is_ok());
+        let e = cfg("5986000001", "1e9").unwrap_err();
+        assert_eq!(e, ConfigError::Field { path: "rx.lo_hz".into(), value: 5_986_000_001.0,
+                                           rule: FieldRule::RxLoCalibration { max: ad9361::MAX_RX_LO } });
+        assert_eq!(e.to_string(), "rx.lo_hz = 5.986000001 GHz: above 5.986 GHz, the highest rx LO that can be applied: \
+                                   the rx quadrature calibration (as UHD's) tunes the tx LO up to 14 MHz above the rx LO, \
+                                   and the synthesizer stops at 6 GHz");
+        // an edit is refused the same way
+        let ok = cfg("5.9e9", "1e9").unwrap();
+        assert!(matches!(ok.with_rx_lo(LoHz::new(6_000_000_000).unwrap()),
+                         Err(ConfigError::Field { rule: FieldRule::RxLoCalibration { .. }, .. })));
+    }
+
+
+    pub(crate) const RX_LO_APPLIES: u64 = ad9361::MAX_RX_LO as u64;
 
     fn any_rx() -> impl Strategy<Value = Rx> {
         (hz(70_000_000, RX_LO_APPLIES), hz(800_000, 56_000_000), 0..=76u8, proptest::option::of(0..=76u8)).prop_map(|(lo, bw, g0, g1)| {
@@ -1987,12 +2020,12 @@ pub(crate) mod tests {
     }
 
     /// The round trip's edges: the highest rate with one channel and with
-    /// two, a bandwidth equal to the rate, the highest LO and the extreme
+    /// two, a bandwidth equal to the rate, the highest LOs and the extreme
     /// gains.
     #[test]
     fn a_written_configuration_is_the_same_at_the_edges() {
         for text in [
-            "rate_hz = 61440000\n[rx]\nlo_hz = 6e9\nbandwidth_hz = 56e6\nch0 = { gain_db = 76 }\n",
+            "rate_hz = 61440000\n[rx]\nlo_hz = 5986e6\nbandwidth_hz = 56e6\nch0 = { gain_db = 76 }\n",
             "rate_hz = 30720000\n[rx]\nlo_hz = 70e6\nbandwidth_hz = 30720000\nch0 = { gain_db = 0 }\nch1 = { gain_db = 76 }\n\
              [tx]\nlo_hz = 6e9\nbandwidth_hz = 30720000\nch0 = { gain_db = 0 }\nch1 = { gain_db = 89.75 }\n",
             "rate_hz = 1080000\n[tx]\nlo_hz = 2.45e9\nbandwidth_hz = 1080000\nch0 = { gain_db = 0.25 }\n",

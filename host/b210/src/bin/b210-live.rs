@@ -34,7 +34,7 @@
 //! the sum of every bin (Parseval), the whole band whatever the zoom.
 
 use anyhow::{Context, Result, bail};
-use b210::ad9361::{MAX_LO, MAX_RX_BANDWIDTH, MAX_RX_GAIN, MIN_LO, MIN_RX_BANDWIDTH};
+use b210::ad9361::{MAX_LO, MAX_RX_BANDWIDTH, MAX_RX_GAIN, MAX_RX_LO, MIN_LO, MIN_RX_BANDWIDTH};
 use b210::config::RadioConfig;
 use b210::units::{Ch, LoHz, RateHz, RxBandwidthHz, RxGainIndex};
 use b210::board::{self, Board};
@@ -158,7 +158,7 @@ impl View {
             // put the LO on its centre (it then reaches past the band's edge
             // by as much)
             let aside = ((band - self.span) / 4.0).max(self.span / 8.0);
-            let lo = LoHz::new((self.center - aside).clamp(MIN_LO, MAX_LO).round() as u64).expect("clamped to the LO range");
+            let lo = LoHz::new((self.center - aside).clamp(MIN_LO, MAX_RX_LO).round() as u64).expect("clamped to the LO range");
             if let Ok(c) = self.cfg.with_rx_lo(lo) { self.cfg = c; }
         }
     }

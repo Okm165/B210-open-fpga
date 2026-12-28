@@ -1737,4 +1737,20 @@ mod tests {
         assert_eq!((r.txfilt & 0xC0, r.tx_atten), (0, [TxAtten::MUTE.get(); 2]));
     }
 
+
+    /// The highest rx LO a configuration has is applied, at the widest rx
+    /// filter (61.44 MS/s, 56 MHz: the calibration's tx LO lands on 6 GHz
+    /// exactly) and after a rate change that retunes the filter; the case
+    /// that used to fail at 6 GHz is refused when parsed.
+    #[test]
+    fn the_highest_rx_lo_a_configuration_has_is_applied() {
+        let at = |rate: &str, bw: &str, lo: &str| RadioConfig::parse(&format!(
+            "rate_hz = {rate}\n[rx]\nlo_hz = {lo}\nbandwidth_hz = {bw}\nch0 = {{ gain_db = 0 }}\n"));
+        let mut d = Device::bring_up(Fpga::new(mock::settled)).unwrap();
+        d.apply(&at("61.44e6", "56e6", "5986000000").unwrap()).unwrap();
+        d.apply(&at("1e6", "800e3", "5986000000").unwrap()).unwrap();
+        d.apply(&at("61.44e6", "56e6", "5986000000").unwrap()).unwrap();
+        assert!(at("1e6", "800e3", "6e9").is_err());
+    }
+
 }
