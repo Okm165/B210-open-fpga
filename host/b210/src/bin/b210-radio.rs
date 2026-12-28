@@ -9,7 +9,8 @@ use b210::ad9361::{self, AdReg, Test};
 use b210::board::{Board, Progress, Radio};
 use b210::config::{Change, RadioConfig};
 use b210::device::{self, PollRecord, Probe, Stats};
-use b210::usb::{Ctrl, Nusb, DEPTH_MS_DEFAULT};
+use b210::setup::{self, BoardProfile};
+use b210::usb::{Ctrl, Nusb};
 use b210::sample::StreamChannels;
 use b210::stream::{self, Check, Shape};
 use b210::prbs::Checker;
@@ -25,7 +26,13 @@ use std::time::{Duration, Instant};
 struct Args {
     #[command(subcommand)]
     cmd: Cmd,
+    #[command(flatten)]
+    setup: SetupArgs,
 }
+
+#[path = "shared/setup.rs"]
+mod shared_setup;
+use shared_setup::SetupArgs;
 
 #[derive(Subcommand)]
 enum Cmd {
@@ -38,11 +45,6 @@ enum Cmd {
     /// outlive this process, so OLD has to be put on it first).
     Apply {
         config: PathBuf,
-        /// print the plan, every change with its time, and every poll of
-        /// the bring-up and the calibrations (else a summary of what was
-        /// reached)
-        #[arg(short, long)]
-        verbose: bool,
         /// a configuration applied first, after the bring-up; then only its
         /// differences to CONFIG are written (to see what a change writes)
         #[arg(long)]
@@ -87,7 +89,7 @@ enum Job {
 
 /// Read and check what `cmd` needs, before any hardware: a configuration
 /// error needs no board, and says nothing of one.
-fn prepare(cmd: Cmd) -> Result<Job> {
+fn prepare(cmd: Cmd, verbose: bool) -> Result<Job> {
     Ok(match cmd {
         Cmd::Id => Job::Id,
         Cmd::Reset => Job::Reset,
@@ -95,7 +97,7 @@ fn prepare(cmd: Cmd) -> Result<Job> {
             .map(|r| u16::from_str_radix(r.trim_start_matches("0x"), 16).ok().and_then(AdReg::try_new)
                 .with_context(|| format!("register {r}: a hexadecimal AD9361 register address (0 to 0x3ff)")))
             .collect::<Result<_>>()?),
-        Cmd::Apply { config, from, verbose } =>
+        Cmd::Apply { config, from } =>
             Job::Apply { new: load(&config)?, old: from.as_deref().map(load).transpose()?, verbose },
         Cmd::Scan { config, seconds } => {
             let cfg = load(&config)?;
@@ -120,10 +122,11 @@ fn prepare(cmd: Cmd) -> Result<Job> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let job = prepare(args.cmd)?;
+    let job = prepare(args.cmd, args.setup.verbose)?;
+    let setup = args.setup.setup(None)?;
     // one handle: only the scan needs the data endpoints, and a second
     // open of the interface is refused by the kernel (EBUSY)
-    let mut board = Board::open(DEPTH_MS_DEFAULT)?;
+    let mut board = Board::open(&setup)?;
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }
@@ -153,6 +156,7 @@ fn main() -> Result<()> {
             apply(board, old.as_ref(), &new, verbose)?.close()?;
         }
         Job::Scan { cfg, shape: s, seconds } => {
+            let profile = board.profile();
             let mut radio = apply(board, None, &cfg, false)?;
             radio.set_test(Test::Prbs)?;
             // Ctrl-C ends the point being streamed and the scan
@@ -165,7 +169,8 @@ fn main() -> Result<()> {
             let mut pass = [[false; 16]; 16];
             'scan: for clock in 0..16u8 {
                 for data in 0..16u8 {
-                    radio.set_delays(clock << 4 | data, ad9361::TX_DELAYS)?;
+                    let rx = ad9361::DataPortDelays::new(clock, data).expect("delays of 0 to 15 steps");
+                    radio.set_delays(rx, profile.tx)?;
                     let mut check = Check::default();
                     check.check_values = false;
                     check.prbs = Some(Checker::default());
@@ -186,13 +191,19 @@ fn main() -> Result<()> {
                 println!();
             }
             println!("     0123456789abcdef");
-            radio.set_delays(ad9361::RX_DELAYS, ad9361::TX_DELAYS)?;
+            radio.set_delays(profile.rx, profile.tx)?;
             radio.set_test(Test::None)?;
             let ok = pass.iter().flatten().filter(|p| **p).count();
             println!("{ok} of 256 points pass ({bits} bits each; a point at the window edge can pass or fail \
-                      between runs); the chip's delays restored to {:#04x}", ad9361::RX_DELAYS);
+                      between runs); the chip's delays restored to the profile's, {profile}");
             radio.close()?;
-            if ok == 0 { bail!("no delay pair carries the PRBS: the port is not working"); }
+            let Some(rx) = setup::middle_of_eye(&pass) else {
+                bail!("no delay pair carries the PRBS: the port is not working");
+            };
+            let found = BoardProfile { rx, ..profile };
+            println!("this board's profile: the middle of the longest passing run (clock {}, data {}); \
+                      tx as set up, not scanned:", rx.clock(), rx.data());
+            println!("  --profile '{found}'   or   {}='{found}'", setup::PROFILE_ENV);
         }
         Job::Test { cfg, test, mode } => {
             let mut radio = apply(board, None, &cfg, false)?;
@@ -460,8 +471,8 @@ mod tests {
         std::fs::write(&bad, "rate_hz = 30.72e6\n[rx]\nlo_hz = 1e3\nbandwidth_hz = 10e6\nch0 = { gain_db = 40 }\n").unwrap();
         let good = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/config.toml");
         let cases = [
-            Cmd::Apply { config: bad.clone(), from: None, verbose: false },
-            Cmd::Apply { config: good.clone(), from: Some(dir.join("missing.toml")), verbose: false },
+            Cmd::Apply { config: bad.clone(), from: None },
+            Cmd::Apply { config: good.clone(), from: Some(dir.join("missing.toml")) },
             Cmd::Test { config: bad.clone(), mode: "tone".into() },
             Cmd::Scan { config: bad.clone(), seconds: 0.1 },
             Cmd::Peek { regs: vec!["0x37".into(), "zz".into()] },
@@ -469,9 +480,9 @@ mod tests {
             Cmd::Peek { regs: vec!["0x400".into()] },
         ];
         for cmd in cases {
-            assert!(prepare(cmd).is_err());
+            assert!(prepare(cmd, false).is_err());
         }
-        assert!(prepare(Cmd::Apply { config: good.clone(), from: Some(good), verbose: false }).is_ok());
+        assert!(prepare(Cmd::Apply { config: good.clone(), from: Some(good) }, false).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

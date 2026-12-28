@@ -31,7 +31,7 @@ use b210::config::RadioConfig;
 use b210::proto::Format;
 use b210::regs::RxSource;
 use b210::stream::{self, Check, Shape};
-use b210::usb::DEPTH_MS_DEFAULT;
+use b210::setup::Setup;
 use std::time::Instant;
 
 fn main() -> Result<()> {
@@ -54,7 +54,7 @@ fn main() -> Result<()> {
     let Some(s) = b210::sample::StreamChannels::of(cfg.chains().rx).map(|c| Shape::new(Format::Sc12, c)) else {
         bail!("the configuration has no [rx] section");
     };
-    let board = Board::open(DEPTH_MS_DEFAULT)?;
+    let board = Board::open(&Setup::from_env()?)?;
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }

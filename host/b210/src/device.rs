@@ -50,7 +50,8 @@
 //! the packet goes out, the values and the kept POLL timeout are dropped
 //! with it, and the error ([`Lost`]) names the operations lost.
 
-use crate::ad9361::{self, Ad9361, AdReg, Bus, Session, Test};
+use crate::ad9361::{self, Ad9361, AdReg, Bus, DataPortDelays, Session, Test};
+use crate::setup::BoardProfile;
 use crate::config::{self, Change, Gain, RadioConfig};
 use crate::proto::{self, Op, Reply, Spi24, SpiDevice, Status};
 use crate::units::{Ch, Micros, PollMs, TxAtten};
@@ -516,14 +517,25 @@ pub(crate) struct Device<E: Exec> {
     bands: Option<Bands>,
     /// What `regs::RADIO` was last set to; None: not known.
     radio: Option<RadioReg>,
+    /// The unit's data port delays, which every bring-up sets.
+    profile: BoardProfile,
 }
 
 impl<E: Exec> Device<E> {
     /// Reset the chip, require its product id, run `Ad9361::init` (UHD
     /// initialize(): every calibration, FDD, TX1 on at maximum attenuation).
-    /// On an error the transport comes back with it.
+    /// On an error the transport comes back with it. The board these
+    /// delays were measured on (`BoardProfile::default`); another unit:
+    /// `bring_up_as`.
+    #[cfg(test)]
     pub(crate) fn bring_up(ctrl: E) -> Result<Self, (Error, E)> {
-        let mut d = Device { spi: Spi::new(ctrl), chip: None, config: None, bands: None, radio: None };
+        Device::bring_up_as(ctrl, BoardProfile::default())
+    }
+
+    /// `bring_up` of the unit `profile` describes: its delays set at
+    /// every bring-up, the first and those after an error.
+    pub(crate) fn bring_up_as(ctrl: E, profile: BoardProfile) -> Result<Self, (Error, E)> {
+        let mut d = Device { spi: Spi::new(ctrl), chip: None, config: None, bands: None, radio: None, profile };
         match d.restart() {
             Ok(()) => Ok(d),
             Err(e) => {
@@ -558,7 +570,7 @@ impl<E: Exec> Device<E> {
         }
         // the reference before the chip calibrates against it
         program_reference(self.spi.ctrl())?;
-        let ad = Ad9361::init(&mut self.spi)?;
+        let ad = Ad9361::init_with(&mut self.spi, self.profile.rx, self.profile.tx)?;
         let bands = Bands { rx: ad.rx_band(), tx: ad.tx_band() };
         self.chip = Some(ad);
         self.set_bands(bands).inspect_err(|_| self.poison())
@@ -727,7 +739,7 @@ impl<E: Exec> Device<E> {
     }
 
     /// Set the chip's data port delays (`Ad9361::set_delays`).
-    pub(crate) fn set_delays(&mut self, rx: u8, tx: u8) -> Result<(), Error> {
+    pub(crate) fn set_delays(&mut self, rx: DataPortDelays, tx: DataPortDelays) -> Result<(), Error> {
         self.on_chip(|ad| ad.set_delays(rx, tx))
     }
 

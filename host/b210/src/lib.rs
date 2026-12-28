@@ -48,6 +48,7 @@ pub mod prbs;
 pub mod proto;
 pub mod regs;
 pub mod sample;
+pub mod setup;
 pub mod stream;
 pub mod units;
 pub mod usb;

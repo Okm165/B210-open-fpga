@@ -30,7 +30,7 @@ use b210::sample::StreamChannels;
 use b210::quality;
 use b210::regs::RxSource;
 use b210::stream::{self, Check, Shape};
-use b210::usb::DEPTH_MS_DEFAULT;
+use b210::setup::Setup;
 use std::time::{Duration, Instant};
 
 /// The complex amplitude of a tone at `f` in interleaved I/Q samples, in
@@ -111,7 +111,7 @@ fn main() -> Result<()> {
         println!("{n}");
     }
 
-    let board = Board::open(DEPTH_MS_DEFAULT)?;
+    let board = Board::open(&Setup::from_env()?)?;
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }

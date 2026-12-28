@@ -41,6 +41,7 @@
 
 use crate::proto::{self, Event, Header, Kind, Op, Reply, Status};
 use crate::regs::FpgaReg;
+use crate::setup::{self, Candidate, DeviceSelector};
 use nusb::transfer::{
     Buffer, Bulk, Completion, ControlIn, ControlOut, ControlType, EndpointDirection, In, Out, Recipient, TransferError,
 };
@@ -169,6 +170,12 @@ const MIB: u64 = 1 << 20;
 pub enum Error {
     #[error("no B210 ({VID:04x}:{PID:04x}) on USB")]
     NotFound,
+    #[error("{} B210 boards on USB ({}): name one with --device or {}", .0.len(), list(.0), setup::DEVICE_ENV)]
+    TwoBoards(Vec<Candidate>),
+    #[error("no B210 on USB is {selector}; on USB: {}", list(.found))]
+    NotSelected { selector: DeviceSelector, found: Vec<Candidate> },
+    #[error("{0} FX3 bootloaders on USB: the firmware goes to one board at a time (power up one, load it, then the next)")]
+    TwoBootloaders(usize),
     #[error("the FX3 is in its ROM bootloader; `b210 load IMAGE` loads its firmware first")]
     Bootloader,
     #[error("no FX3 bootloader ({BOOT_VID:04x}:{BOOT_PID:04x}) on USB")]
@@ -373,6 +380,7 @@ impl<T: Transport> Link<T> {
 
 /// Open the board (2500:0020 with the stock firmware running), claim its
 /// four interfaces and plan `depth_ms` of buffering per data direction:
+/// the board `device` selects (two boards and none named are refused),
 /// clamped to [`DEPTH_MS_MIN`] .. [`DEPTH_MS_MAX`] and converted to a
 /// transfer count by [`depth_transfers`], the planned usbfs memory checked
 /// before any buffer is allocated. Nothing is sent; `board::Board::open`
@@ -382,10 +390,11 @@ impl<T: Transport> Link<T> {
 /// system allows: nusb's event thread starts with the first open, inherits
 /// its opener's scheduling, and delivers every completion the real-time
 /// stream threads wait for, so it must not wait behind ordinary work itself.
-pub fn open(depth_ms: f64) -> Result<Link<Nusb>> {
+pub fn open(device: &DeviceSelector, depth_ms: f64) -> Result<Link<Nusb>> {
+    let device = device.clone();
     std::thread::spawn(move || {
         let refused = set_realtime_priority().err();
-        open_here(depth_ms).map(|link| with_refusal(link, refused))
+        open_here(&device, depth_ms).map(|link| with_refusal(link, refused))
     // a panic there is the caller's panic, not a second one
     }).join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
@@ -397,14 +406,21 @@ fn with_refusal<T: Transport>(mut link: Link<T>, refused: Option<NotRealtime>) -
     link
 }
 
-fn open_here(depth_ms: f64) -> Result<Link<Nusb>> {
+/// A listed device as a selector sees it.
+fn candidate(d: &nusb::DeviceInfo) -> Candidate {
+    Candidate { serial: d.serial_number().map(str::to_string), bus: d.busnum(), ports: d.port_chain().to_vec() }
+}
+
+fn open_here(device: &DeviceSelector, depth_ms: f64) -> Result<Link<Nusb>> {
     let depth = depth_transfers(depth_ms, proto::BUS_BYTES_PER_SEC);
     let plan = usbfs_plan(depth);
 
-    let info = nusb::list_devices()
+    let mut boards: Vec<nusb::DeviceInfo> = nusb::list_devices()
         .wait()?
-        .find(|d| d.vendor_id() == VID && d.product_id() == PID)
-        .ok_or(Error::NotFound)?;
+        .filter(|d| d.vendor_id() == VID && d.product_id() == PID)
+        .collect();
+    let at = device.pick(&boards.iter().map(candidate).collect::<Vec<_>>())?;
+    let info = boards.swap_remove(at);
     if !firmware_running(&info) {
         return Err(Error::Bootloader);
     }
@@ -472,6 +488,11 @@ fn holders(node: &Path, proc_root: &Path) -> Vec<(u32, String)> {
         .collect();
     found.sort();
     found
+}
+
+/// Boards found, for an error: each with the selectors that name it.
+fn list(found: &[Candidate]) -> String {
+    found.iter().map(Candidate::to_string).collect::<Vec<_>>().join(", ")
 }
 
 fn holders_text(holders: &[(u32, String)], node: &str) -> String {
@@ -1215,7 +1236,11 @@ fn boot_write(device: &nusb::Device, addr: u32, data: &[u8]) -> Result<()> {
 
 /// `Bootloader::download_firmware`.
 fn download_firmware(image: &FirmwareImage) -> Result<()> {
-    let info = nusb::list_devices().wait()?.find(in_bootloader).ok_or(Error::NoBootloader)?;
+    let mut found: Vec<nusb::DeviceInfo> = nusb::list_devices().wait()?.filter(in_bootloader).collect();
+    if found.len() > 1 {
+        return Err(Error::TwoBootloaders(found.len()));
+    }
+    let info = found.pop().ok_or(Error::NoBootloader)?;
     let device = open_device(&info)?;
     for (addr, data) in &image.chunks {
         boot_write(&device, *addr, data)?;

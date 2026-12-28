@@ -44,7 +44,6 @@ use b210::quality;
 use b210::regs::{self, RxSource};
 use b210::sample::StreamChannels;
 use b210::stream::{self, Check, Shape};
-use b210::usb;
 use clap::Parser;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -102,10 +101,13 @@ struct Cli {
     /// seconds to run, 0: until q
     #[arg(long, default_value_t = 0.0)]
     seconds: f64,
-    /// host buffering, ms of the 400 MB/s bus limit (1..100)
-    #[arg(long, default_value_t = usb::DEPTH_MS_DEFAULT)]
-    depth_ms: f64,
+    #[command(flatten)]
+    setup: SetupArgs,
 }
+
+#[path = "shared/setup.rs"]
+mod shared_setup;
+use shared_setup::SetupArgs;
 
 /// What is looked at. `id` counts its changes: powers of different views are
 /// never added up.
@@ -319,7 +321,7 @@ fn main() -> Result<()> {
         bail!("not a terminal: give --seconds, and one picture of the whole run is printed");
     }
 
-    let board = Board::open(cli.depth_ms)?;
+    let board = Board::open(&cli.setup.setup(None)?)?;
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }

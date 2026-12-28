@@ -32,13 +32,14 @@
 //! stream or burst borrows it, nothing else can reach the board: a
 //! configuration cannot change under a running stream.
 
-use crate::ad9361::{self, Test};
+use crate::ad9361::{self, DataPortDelays, Test};
 use crate::config::{Change, RadioConfig};
 use crate::device::{self, Device, PollRecord, Probe, Stats};
 use crate::proto::{Event, Header, Op};
 use crate::regs::{self, PortMode, RadioReg, RxSource};
 use crate::sample::StreamChannels;
 use crate::units::MeasuredKsps;
+use crate::setup::{BoardProfile, Setup};
 use crate::stream::{self, RxStream, Shape};
 use crate::usb::{self, Ctrl, Link, Nusb, Transport, Warning};
 use std::time::{Duration, Instant};
@@ -248,22 +249,24 @@ pub struct Board<T: Transport = Nusb, S = Identified> {
     tx: T::Out,
     depth: usize,
     warnings: Vec<Warning>,
+    /// The unit's measurements, which every bring-up sets.
+    profile: BoardProfile,
 }
 
 impl Board<Nusb> {
-    /// Open the board (`usb::open`: `depth_ms` of buffering per data
-    /// direction), check its link and identify its FPGA image
-    /// (`Board::new`).
-    pub fn open(depth_ms: f64) -> usb::Result<Self> {
-        Board::new(usb::open(depth_ms)?)
+    /// Open the board `setup` selects (`usb::open`, with its depth of
+    /// buffering per data direction), check its link and identify its FPGA
+    /// image (`Board::new`); its bring-ups set the setup's profile.
+    pub fn open(setup: &Setup) -> usb::Result<Self> {
+        Ok(Board::new(usb::open(&setup.device.value, setup.depth_ms.value)?)?.with_profile(setup.profile.value))
     }
 }
 
 impl Board<Nusb, Unidentified> {
     /// Open the board and check its link, but not the FPGA image
     /// (`Board::unidentified`): `b210 load`, `state`, `read`, `write`.
-    pub fn open_unidentified(depth_ms: f64) -> usb::Result<Self> {
-        Board::unidentified(usb::open(depth_ms)?)
+    pub fn open_unidentified(setup: &Setup) -> usb::Result<Self> {
+        Ok(Board::unidentified(usb::open(&setup.device.value, setup.depth_ms.value)?)?.with_profile(setup.profile.value))
     }
 }
 
@@ -279,6 +282,17 @@ impl<T: Transport, S> Board<T, S> {
         self.depth
     }
 
+    /// The unit's profile, which every bring-up sets (the default: the
+    /// board the defaults were measured on).
+    pub fn with_profile(mut self, profile: BoardProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    pub fn profile(&self) -> BoardProfile {
+        self.profile
+    }
+
     /// The control side, for the crate's tests.
     #[cfg(test)]
     pub(crate) fn ctrl(&mut self) -> &mut Ctrl<T> {
@@ -286,8 +300,8 @@ impl<T: Transport, S> Board<T, S> {
     }
 
     fn with_state<N>(self, state: N) -> Board<T, N> {
-        let Board { ctrl, rx, tx, depth, warnings, .. } = self;
-        Board { state, ctrl, rx, tx, depth, warnings }
+        let Board { ctrl, rx, tx, depth, warnings, profile, .. } = self;
+        Board { state, ctrl, rx, tx, depth, warnings, profile }
     }
 }
 
@@ -297,7 +311,7 @@ impl<T: Transport> Board<T, Unidentified> {
     pub fn unidentified(link: Link<T>) -> usb::Result<Self> {
         link.check()?;
         let Link { transport, tx, rx, cmd, rsp, depth, warnings } = link;
-        Ok(Board { state: Unidentified, ctrl: Ctrl::start(transport, cmd, rsp), rx, tx, depth, warnings })
+        Ok(Board { state: Unidentified, ctrl: Ctrl::start(transport, cmd, rsp), rx, tx, depth, warnings, profile: BoardProfile::default() })
     }
 
     /// Read id, version and build in one command and refuse an image that
@@ -476,10 +490,10 @@ impl<T: Transport> Board<T> {
         if let Err(e) = stream::stop_left_running(&mut self.ctrl, &mut self.rx) {
             return Err((e.into(), self));
         }
-        let Board { state, ctrl, mut rx, tx, depth, warnings } = self;
-        let mut dev = match Device::bring_up(ctrl) {
+        let Board { state, ctrl, mut rx, tx, depth, warnings, profile } = self;
+        let mut dev = match Device::bring_up_as(ctrl, profile) {
             Ok(dev) => dev,
-            Err((e, ctrl)) => return Err((e, Board { state, ctrl, rx, tx, depth, warnings })),
+            Err((e, ctrl)) => return Err((e, Board { state, ctrl, rx, tx, depth, warnings, profile })),
         };
         after(Progress::Up, t.elapsed(), &mut dev.probe());
         let mut step = Instant::now();
@@ -496,7 +510,7 @@ impl<T: Transport> Board<T> {
                 // (a failure of that too is the failure Drop of a Radio
                 // ignores; the apply's error is the one returned)
                 let _ = dev.quiesce();
-                Err((e, Board { state, ctrl: dev.into_ctrl(), rx, tx, depth, warnings }))
+                Err((e, Board { state, ctrl: dev.into_ctrl(), rx, tx, depth, warnings, profile }))
             }
         }
     }
@@ -512,10 +526,10 @@ impl<T: Transport> Board<T> {
         if let Err(e) = stream::stop_left_running(&mut self.ctrl, &mut self.rx) {
             return Err((e.into(), self));
         }
-        let Board { state, ctrl, rx, tx, depth, warnings } = self;
-        match Device::bring_up(ctrl) {
+        let Board { state, ctrl, rx, tx, depth, warnings, profile } = self;
+        match Device::bring_up_as(ctrl, profile) {
             Ok(dev) => Ok(Radio { dev, rx, tx, depth, closed: false, tx_quad_retry: None }),
-            Err((e, ctrl)) => Err((e, Board { state, ctrl, rx, tx, depth, warnings })),
+            Err((e, ctrl)) => Err((e, Board { state, ctrl, rx, tx, depth, warnings, profile })),
         }
     }
 }
@@ -617,7 +631,7 @@ impl<T: Transport> Radio<T> {
     }
 
     /// The chip's data port delays (registers 0x006, 0x007).
-    pub fn set_delays(&mut self, rx: u8, tx: u8) -> Result<(), device::Error> {
+    pub fn set_delays(&mut self, rx: DataPortDelays, tx: DataPortDelays) -> Result<(), device::Error> {
         self.dev.set_delays(rx, tx)
     }
 
@@ -1640,6 +1654,38 @@ mod tests {
     /// up and unconfigured (TX1 on at maximum attenuation, as init leaves
     /// it); a bring-up that fails gives the board back identified, the chip
     /// held in reset (it used to forget the image).
+    /// Another unit's delays: set by the bring-up, by a restart, and by
+    /// the bring-up an apply makes after an error; without a profile, the
+    /// board the defaults were measured on.
+    #[test]
+    fn every_bring_up_sets_the_boards_profile() {
+        let delays = |h: &Handle| {
+            let m = m(h);
+            (m.ad(0x006), m.ad(0x007))
+        };
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
+        let (link, h) = fake::link(Faults::default(), DEPTH);
+        let Ok(_r) = Board::new(link).unwrap().bring_up(&example) else { panic!("bring-up") };
+        assert_eq!(delays(&h), (0x09, 0x0F));
+        let other: BoardProfile = "rx_delays=0x1a tx_delays=0x2b".parse().unwrap();
+        let (link, h) = fake::link(Faults::default(), DEPTH);
+        let b = Board::new(link).unwrap().with_profile(other);
+        assert_eq!(b.profile(), other);
+        let Ok(mut r) = b.bring_up(&example) else { panic!("bring-up") };
+        assert_eq!(delays(&h), (0x1A, 0x2B));
+        r.set_delays(ad9361::RX_DELAYS, ad9361::TX_DELAYS).unwrap();
+        r.restart().unwrap();
+        assert_eq!(delays(&h), (0x1A, 0x2B), "a restart");
+        r.set_delays(ad9361::RX_DELAYS, ad9361::TX_DELAYS).unwrap();
+        // a lost result: the chip is down, the next apply brings it up
+        let at = m(&h).commands.len() + 1;
+        m(&h).faults.drop_results = vec![at];
+        assert!(r.apply(&example.receive_only()).is_err());
+        m(&h).faults.drop_results.clear();
+        r.apply(&example).unwrap();
+        assert_eq!(delays(&h), (0x1A, 0x2B), "the bring-up after an error");
+    }
+
     #[test]
     fn bring_up_applies_the_configuration_or_gives_back_the_identified_board() {
         let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();

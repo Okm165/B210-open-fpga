@@ -465,8 +465,43 @@ impl Test {
 /// keeps UHD's 0x0F: at 61.44 MHz the nearest data transition lay 14 steps
 /// (3.4 ns) from it, by the chip's digital loopback run over all 31 x 31
 /// clock / data delays on this board.
-pub const RX_DELAYS: u8 = 0x09;
-pub const TX_DELAYS: u8 = 0x0F;
+/// Another unit's eye can differ: its delays go in its
+/// `setup::BoardProfile`, and these are the default.
+pub const RX_DELAYS: DataPortDelays = DataPortDelays::of_register(0x09);
+pub const TX_DELAYS: DataPortDelays = DataPortDelays::of_register(0x0F);
+
+/// One data port's delays, the clock's and the data's, each 0 ..= 15 steps
+/// of 0.24 ns: register 0x006 (rx) or 0x007 (tx) holds `clock << 4 | data`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DataPortDelays {
+    clock: u8,
+    data: u8,
+}
+
+impl DataPortDelays {
+    /// None for a delay above 15 steps.
+    pub const fn new(clock: u8, data: u8) -> Option<DataPortDelays> {
+        if clock < 16 && data < 16 { Some(DataPortDelays { clock, data }) } else { None }
+    }
+
+    /// The delays a register value holds: every value is a pair.
+    pub const fn of_register(value: u8) -> DataPortDelays {
+        DataPortDelays { clock: value >> 4, data: value & 0xF }
+    }
+
+    /// The register value, `clock << 4 | data`.
+    pub const fn register(self) -> u8 {
+        self.clock << 4 | self.data
+    }
+
+    pub const fn clock(self) -> u8 {
+        self.clock
+    }
+
+    pub const fn data(self) -> u8 {
+        self.data
+    }
+}
 /// Receive port by LO: C below 2.2 GHz, B below 4 GHz, A up to 6 GHz (Hz).
 /// The one table of band edges: the chip's ports and the board's
 /// band-select switches (`regs::bands`, UHD b200_impl.cpp update_bandsel,
@@ -995,8 +1030,14 @@ impl Ad9361 {
     /// about 50 MS/s, rx LO 800 MHz, tx LO 850 MHz, every calibration run,
     /// TX1 enabled at maximum attenuation, FDD. The driver holds no bus:
     /// each call borrows one (`on`), so whatever fails, the caller still
-    /// has it.
+    /// has it. The data port delays are this board's (`RX_DELAYS`,
+    /// `TX_DELAYS`); another unit's: `init_with`.
     pub fn init<B: Bus>(bus: &mut B) -> Result<Ad9361, B::Error> {
+        Ad9361::init_with(bus, RX_DELAYS, TX_DELAYS)
+    }
+
+    /// `init` with the data port delays of the unit at hand.
+    pub fn init_with<B: Bus>(bus: &mut B, rx: DataPortDelays, tx: DataPortDelays) -> Result<Ad9361, B::Error> {
         let mut st = Ad9361 {
             vcodivs: 0x00,
             inputsel: 0x30,
@@ -1027,7 +1068,7 @@ impl Ad9361 {
         };
         {
             let mut d = st.on(bus);
-            d.initialize()?;
+            d.initialize(rx, tx)?;
             d.bus.flush()?;
             d.st.req = d.st.staged;
         }
@@ -1220,8 +1261,8 @@ impl<B: Bus> Session<'_, B> {
 
     /// Set the data port delays (registers 0x006, 0x007), for an eye scan;
     /// `init` sets the board's (UHD set_interface_delays).
-    pub fn set_delays(&mut self, rx: u8, tx: u8) -> Result<(), B::Error> {
-        self.op(|d| d.writes(&[(0x006, rx), (0x007, tx)]))
+    pub fn set_delays(&mut self, rx: DataPortDelays, tx: DataPortDelays) -> Result<(), B::Error> {
+        self.op(|d| d.writes(&[(0x006, rx.register()), (0x007, tx.register())]))
     }
 
     // -- the sequence -------------------------------------------------------------
@@ -1262,7 +1303,7 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// UHD initialize(), from the reset on.
-    fn initialize(&mut self) -> Result<(), B::Error> {
+    fn initialize(&mut self, rx: DataPortDelays, tx: DataPortDelays) -> Result<(), B::Error> {
         // soft reset (0x000 bit 0), UHD's; kept for the golden traces, the
         // RESETB pulse before init (device::reset) being the reset that
         // counts: ADI's driver writes 0x81 here (bits 7 and 0, mirrored) and
@@ -1286,7 +1327,7 @@ impl<B: Bus> Session<'_, B> {
         // CMOS dual-port full duplex: swap I and Q on tx and rx, toggling
         // frame sync (0x010); 0x012 = 0x02: CMOS, during and after the
         // calibrations (UHD AD9361_DDR_FDD_LVCMOS); the data port delays
-        self.writes(&[(0x010, 0xC8), (0x011, 0x00), (0x012, 0x02), (0x006, RX_DELAYS), (0x007, TX_DELAYS)])?;
+        self.writes(&[(0x010, 0xC8), (0x011, 0x00), (0x012, 0x02), (0x006, rx.register()), (0x007, tx.register())])?;
         // AuxDAC 1/2 words and configuration, manual control, rx/tx delays
         self.writes(&[(0x018, 0x00), (0x019, 0x00), (0x01A, 0x00), (0x01B, 0x00), (0x023, 0xFF), (0x026, 0x00)])?;
         self.writes(&[(0x030, 0x00), (0x031, 0x00), (0x032, 0x00), (0x033, 0x00)])?;

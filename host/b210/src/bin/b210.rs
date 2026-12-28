@@ -25,7 +25,8 @@ use b210::proto::{self, Format};
 use b210::regs::{self, rx_source, Counters, RxSource};
 use b210::sample::{self, StreamChannels};
 use b210::stream::{self, Check, Shape};
-use b210::usb::{self, Nusb, OnBus, DEPTH_MS_DEFAULT};
+use b210::setup::Setup;
+use b210::usb::{self, Nusb, OnBus};
 use clap::{Args, Parser, Subcommand};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -35,7 +36,13 @@ use std::time::{Duration, Instant};
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    #[command(flatten)]
+    setup: SetupArgs,
 }
+
+#[path = "shared/setup.rs"]
+mod shared_setup;
+use shared_setup::SetupArgs;
 
 #[derive(Subcommand)]
 enum Cmd {
@@ -46,8 +53,8 @@ enum Cmd {
         /// stock FX3 firmware (Intel HEX), checked against the SHA-256 that
         /// scripts/env.sh pins; needed only from the bootloader
         /// (`scripts/toolchain.sh firmware` fetches it to scripts/env.sh's
-        /// B210_FIRMWARE)
-        #[arg(long, env = "B210_FIRMWARE")]
+        /// B210_FIRMWARE) [else B210_FIRMWARE]
+        #[arg(long)]
         firmware: Option<std::path::PathBuf>,
     },
     /// The FX3 firmware's state (1 ready for an image, 2 configuring, 4 running)
@@ -137,16 +144,41 @@ mod tests {
         let cli = Cli::command();
         let load = cli.find_subcommand("load").unwrap();
         let fw = load.get_arguments().find(|a| a.get_id() == "firmware").unwrap();
-        assert_eq!(fw.get_env().and_then(|e| e.to_str()), Some(usb::FIRMWARE_ENV));
         assert!(fw.get_default_values().is_empty(), "a default: {:?}", fw.get_default_values());
         assert!(!fw.is_required_set(), "only a bootloader needs it: a running FX3 does not");
+        // the environment is the setup's to read, so that --verbose says
+        // which one gave the path
+        assert!(fw.get_env().is_none());
+        let env = |name: &str| (name == usb::FIRMWARE_ENV).then(|| std::ffi::OsString::from("/env/fw.hex"));
+        let cli = Cli::try_parse_from(["b210", "load", "x.bin"]).unwrap();
+        let Cmd::Load { firmware, .. } = cli.cmd else { panic!("load") };
+        let s = b210::setup::Setup::resolve(b210::setup::Flags { firmware, ..Default::default() }, env).unwrap();
+        assert_eq!(s.firmware.map(|f| (f.value, f.origin)),
+                   Some(("/env/fw.hex".into(), b210::setup::Origin::Environment(usb::FIRMWARE_ENV))));
+    }
+
+    /// The setup flags are every command's, before or after it, and the
+    /// depth's help names the default that applies.
+    #[test]
+    fn the_setup_flags_are_every_commands() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        for argv in [&["b210", "--device", "port=3-1.2", "rx-test", "--depth-ms", "8"][..],
+                     &["b210", "rx-test", "--device", "port=3-1.2", "--depth-ms", "8", "-v"]] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(cli.setup.device, Some(b210::setup::DeviceSelector::Port { bus: 3, ports: vec![1, 2] }));
+            assert_eq!(cli.setup.depth_ms, Some(8.0));
+        }
+        assert!(Cli::try_parse_from(["b210", "state", "--device", "3-1"]).is_err(), "a selector without its key");
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains(&format!("else {}]", usb::DEPTH_MS_DEFAULT)), "{help}");
     }
 
     /// No --channels: the port's; two asked of a 1R1T port: refused
     /// before the run (its header) starts.
     #[test]
     fn the_channels_follow_the_port_and_two_of_a_one_channel_port_are_refused() {
-        let args = |channels| StreamArgs { seconds: 1.0, format: Format::Sc12, channels, depth_ms: DEPTH_MS_DEFAULT };
+        let args = |channels| StreamArgs { seconds: 1.0, format: Format::Sc12, channels };
         use StreamChannels::{Both, Ch0};
         assert_eq!(shape(&args(None), Ch0).unwrap().count(), 1);
         assert_eq!(shape(&args(None), Both).unwrap().count(), 2);
@@ -308,9 +340,6 @@ struct StreamArgs {
     /// 1R1T]
     #[arg(long, value_parser = channel_count)]
     channels: Option<StreamChannels>,
-    /// host buffering per direction, ms of the 400 MB/s bus limit (1..100)
-    #[arg(long, default_value_t = DEPTH_MS_DEFAULT)]
-    depth_ms: f64,
 }
 
 /// Seconds from reading the time to a burst's first tick: the tx thread has
@@ -421,20 +450,19 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     // `load` starts from whatever the FX3 runs, possibly its bootloader, so
     // it opens the board itself once the firmware is up.
-    if let Cmd::Load { image, firmware } = &cli.cmd {
-        return load(image, firmware.as_deref());
+    let firmware = match &cli.cmd {
+        Cmd::Load { firmware, .. } => firmware.clone(),
+        _ => None,
+    };
+    let setup = cli.setup.setup(firmware)?;
+    if let Cmd::Load { image, .. } = &cli.cmd {
+        return load(image, &setup);
     }
     // `state` too: from the bootloader there is no firmware to open
     if let Cmd::State = cli.cmd {
-        println!("{}", state(usb::on_bus()?, || Ok(Board::open_unidentified(DEPTH_MS_DEFAULT)?.raw().fx3_state()?))?);
+        println!("{}", state(usb::on_bus()?, || Ok(Board::open_unidentified(&setup)?.raw().fx3_state()?))?);
         return Ok(());
     }
-    // Buffering is planned before the endpoints open; commands that do not
-    // stream still use the default so the usbfs check has one plan.
-    let depth_ms = match &cli.cmd {
-        Cmd::RxTest(a) | Cmd::LoopTest(a) | Cmd::Capture { stream: a, .. } => a.depth_ms,
-        _ => DEPTH_MS_DEFAULT,
-    };
     // the files a capture writes, before the board: a path that cannot be
     // written must not cost a run
     if let Cmd::Capture { capture: c, .. } = &cli.cmd {
@@ -443,7 +471,7 @@ fn main() -> Result<()> {
     // raw register access works on any image, on a board not identified;
     // everything else needs an image of this host's protocol
     if let Cmd::Read { addr } | Cmd::Write { addr, .. } = cli.cmd {
-        let mut board = Board::open_unidentified(depth_ms)?;
+        let mut board = Board::open_unidentified(&setup)?;
         for w in board.warnings() {
             eprintln!("b210: warning: {w}");
         }
@@ -453,7 +481,7 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let mut board = Board::open(depth_ms)?;
+    let mut board = Board::open(&setup)?;
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }
@@ -486,13 +514,13 @@ fn read_image(image: &std::path::Path) -> Result<Vec<u8>> {
     })
 }
 
-fn load(image: &std::path::Path, firmware: Option<&std::path::Path>) -> Result<()> {
+fn load(image: &std::path::Path, setup: &Setup) -> Result<()> {
     // Read the image first: a wrong path fails before the board is touched.
     let bytes = read_image(image)?;
     match usb::on_bus()? {
         OnBus::Running => println!("FX3 firmware: already running ({:04x}:{:04x})", usb::VID, usb::PID),
         OnBus::Bootloader(boot) => {
-            let Some(firmware) = firmware else {
+            let Some(firmware) = setup.firmware.as_ref().map(|f| f.value.as_path()) else {
                 bail!("the FX3 runs its ROM bootloader and needs its firmware: --firmware FILE or {}=FILE \
                        (`scripts/toolchain.sh firmware` fetches it; `just load` passes scripts/env.sh's path)",
                       usb::FIRMWARE_ENV);
@@ -515,7 +543,7 @@ fn load(image: &std::path::Path, firmware: Option<&std::path::Path>) -> Result<(
         ),
     }
     // the FPGA may hold no image, or one of another protocol: not identified
-    let board = Board::open_unidentified(DEPTH_MS_DEFAULT)?;
+    let board = Board::open_unidentified(setup)?;
     for w in board.warnings() {
         eprintln!("b210: warning: {w}");
     }

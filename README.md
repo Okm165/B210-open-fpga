@@ -154,6 +154,13 @@ b210-plot FILE [--view ...] [--fft N] [--lo HZ] [--hi HZ] [--png PREFIX [--sheet
   findings with causes) and draws the spectrum, waterfall, time, histogram
   and constellation in the terminal; `--png PREFIX [--sheet]` writes the
   same views as grayscale PNG files, `--sheet` composing them into one image.
+- The tools that open the board take `--device serial=NUMBER` or
+  `--device port=BUS-PORT.PORT..` (as /sys/bus/usb/devices names it): with
+  two boards on USB and none named, they refuse rather than take one.
+  `--depth-ms` sets the host buffering, `--profile` the board's data port
+  delays (the line `b210-radio scan` prints for it). Each flag falls back to
+  `B210_DEVICE`, `B210_DEPTH_MS`, `B210_PROFILE`, then its default;
+  `--verbose` prints the setup in effect and where each value came from.
 
 The RX inputs' absolute maximum is +2.5 dBm peak (AD9361 data sheet Rev. F,
 p. 15), whatever the gain: no setting protects the receiver from a stronger

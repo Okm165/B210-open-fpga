@@ -32,7 +32,7 @@
 //! read rule changes what the Rust driver writes.
 
 use b210::ad9361::mock::{self, Access, Chip, Mock};
-use b210::ad9361::{Dir, Test};
+use b210::ad9361::{DataPortDelays, Dir, Test};
 use b210::proto::Channels;
 use std::fmt;
 use std::path::PathBuf;
@@ -156,7 +156,7 @@ fn run(cmds: &[String], m: &mut Mock) -> Result<Vec<Line>, String> {
             ("freq", 3) => d.on().uhd_set_lo(dir(w[1]), num(w[2])).map(Some),
             ("gain", 4) => d.on().uhd_set_gain(dir(w[1]), w[2].parse().unwrap(), num(w[3])).map(Some),
             ("bandwidth", 3) => d.on().set_bandwidth(dir(w[1]), num(w[2])).map(Some),
-            ("delays", 3) => d.on().set_delays(byte(w[1]), byte(w[2])).map(|_| None),
+            ("delays", 3) => d.on().set_delays(DataPortDelays::of_register(byte(w[1])), DataPortDelays::of_register(byte(w[2]))).map(|_| None),
             ("test", 2) => {
                 let t = match w[1] {
                     "none" => Test::None,

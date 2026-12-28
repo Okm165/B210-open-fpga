@@ -205,6 +205,7 @@ src/
   dsp.rs          spectra: window, scaling, Welch averaging, dBFS; the coherent test tone
   capture.rs      one channel of I/Q on disk (i16 interleaved), per-channel files, their SigMF metadata
   quality.rs      signal quality: level, DC, I/Q balance, SNR, SINAD, SFDR, ENOB, findings
+  setup.rs        what a tool runs with besides its configuration: which board (two refused unless one is named), the depth, the board's profile (its data port delays), the firmware's path, each with where it came from (flag, environment, default)
   bin/b210.rs     binary `b210`: load, state, read, write, monitor, rx-test, loop-test, capture
   bin/b210-plot.rs binary `b210-plot`: a capture's report, spectrum, waterfall, time, histogram, constellation in the terminal, and as PNG images (`--png`, with `--sheet` composing them into one image)
   bin/b210-live.rs binary `b210-live`: the rx stream as a live spectrum and waterfall in the terminal, every sample analysed
@@ -342,7 +343,10 @@ Each entry is a property the code relies on and the measurement behind it.
   1.44 and 1.68 ns from the edges: 1,216,224,240 bits, 0 mismatches. It is
   one of the golden test's exceptions (`init_rx_delay`). Points at the
   window's edge pass or fail by chance at a short dwell (146 .. 149 of 256
-  at 0.02 s a point), so the tool prints the bits a point.
+  at 0.02 s a point), so the tool prints the bits a point. These delays
+  were measured on one board: the scan prints another unit's as a profile
+  line (`--profile`, `B210_PROFILE`; `setup::BoardProfile`), the middle of
+  its longest passing run, which every bring-up then sets.
 
 ### Configuration
 
