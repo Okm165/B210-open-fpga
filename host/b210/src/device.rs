@@ -76,7 +76,7 @@ const POLL_MAX_MS: u32 = 255;
 
 /// One command packet's results, one per operation, in order. Made only
 /// by `Replies::new`, which checks the count, so a reader zips and indexes
-/// them without a check of its own (TYP-C3): no transport can make
+/// them without a check of its own: no transport can make
 /// `Spi::read` or `reset` run past the end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replies(Vec<Reply>);
@@ -680,7 +680,7 @@ impl<E: Exec> Device<E> {
             // run, the enabled chains restored (what `changes` assumes)
             //
             // The driver's typed calls: each runs UHD's f64 arithmetic
-            // (pinned by the golden traces) on its exact value (law L3c).
+            // (pinned by the golden traces) on its exact value.
             Change::Rate(rate) => ad.set_rate(rate).map(drop),
             Change::Bandwidth(b) => ad.set_bandwidth(b.direction(), b.hz().as_f64()).map(drop),
             // the front end's band-select switches follow the chip's port,
@@ -964,7 +964,7 @@ mod tests {
         assert!(!d.is_down());
     }
 
-    /// TYP-C3: a transport that returns fewer or more results than
+    /// A transport that returns fewer or more results than
     /// operations is an error (`Replies::new` checks the count), not a
     /// panic in `reset` or `Spi::read` nor a misread.
     #[test]
@@ -986,7 +986,7 @@ mod tests {
         }
     }
 
-    /// TYP-C4b: a USB failure on the way to the chip is the link's error,
+    /// A USB failure on the way to the chip is the link's error,
     /// matched without a downcast: a disconnect during an apply is `Lost`
     /// with the transfer's error in it; and a wrapper says its error once
     /// (`transparent`: no source that repeats its message).
@@ -1083,7 +1083,7 @@ mod tests {
         assert!(matches!(b.flush(), Err(ad9361::Error::Bus(_))));
     }
 
-    /// Finding 5: every bring-up programs the ADF4001 as UHD does on every
+    /// Every bring-up programs the ADF4001 as UHD does on every
     /// open for the internal reference (b200_impl.cpp update_clock_source,
     /// adf4001_ctrl.cpp program_regs): latches 3 (initialization), 2
     /// (function), 0 (R counter), 1 (N counter), R = 1, N = 4, charge pump
@@ -1128,7 +1128,7 @@ mod tests {
         assert_eq!(f.radio, 0);
         assert_eq!(f.packets.last().unwrap(), &[Op::Write { addr: regs::RADIO, data: 0 }]);
         // another product is refused before anything else is sent; another
-        // revision of the AD9361 is brought up (I25)
+        // revision of the AD9361 is brought up
         let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID.get() { 0x12 } else { mock::settled(reg, regs) });
         assert!(matches!(Device::bring_up(&mut f), Err((Error::ProductId(0x12), _))));
         assert_eq!(f.packets.len(), 1);
@@ -1211,7 +1211,7 @@ mod tests {
         out
     }
 
-    /// Finding 2 (theory-ad9361 P5, C4): the RF DC offset calibration
+    /// The RF DC offset calibration
     /// measures the receive path, and the TX quadrature calibration
     /// observes its tone through it; with the chains off they calibrate
     /// nothing. UHD's own init and rate change run every calibration with
@@ -1285,7 +1285,7 @@ mod tests {
         assert_eq!(f.radio, RadioReg::RUN.encode());
     }
 
-    /// Laws L2 and L3f (h6-design 4): after `apply(cfg)` the chip's and
+    /// After `apply(cfg)` the chip's and
     /// the FPGA's registers read back as `Target::of(cfg)`, from a fresh
     /// bring-up and from the configuration applied before; and the chip's
     /// ports and the FPGA's switches are one band decision. Configurations:
@@ -1383,7 +1383,7 @@ mod tests {
         assert_eq!(writes, 1 + 2 + 2 + 1, "bring-up, then one per LO change");
     }
 
-    /// D1: the AD9361's input or output port and the board's band-select
+    /// The AD9361's input or output port and the board's band-select
     /// switch are one decision, from the LO the synthesizer reached. A
     /// request within half a step below an edge reaches the edge itself:
     /// the port chosen from the request and the switch from the LO reached
@@ -1409,7 +1409,7 @@ mod tests {
             let section = if dir == Dir::Rx { "rx" } else { "tx" };
             RadioConfig::parse(&format!("rate_hz = 30.72e6\n[{section}]\nlo_hz = {lo}\nbandwidth_hz = 10e6\nch0 = {{ gain_db = 10 }}\n")).unwrap()
         };
-        // the four requests of theory-host-types D1, then every edge +- 8 Hz
+        // four requests just below a band edge, then every edge +- 8 Hz
         // (more than 3 synthesizer steps of 2.38 Hz at 2.2 / 2.5 GHz and
         // 4.77 Hz at 4 GHz on each side)
         let mut requests = vec![(Dir::Rx, 2_199_999_999), (Dir::Rx, 3_999_999_998), (Dir::Rx, 3_999_999_999), (Dir::Tx, 2_499_999_999)];
@@ -1478,7 +1478,7 @@ mod tests {
         let mut d = Device::bring_up(&mut f).unwrap();
         d.apply(&example).unwrap();
         // a rate the driver cannot reach with 2 channels is no
-        // configuration: it never reaches apply (TFo-R5b)
+        // configuration: it never reaches apply
         assert!(matches!(example.with_rate(crate::units::RateHz::new(40_000_000).unwrap()), Err(config::ConfigError::Cross { rule: config::CrossRule::RateForChannels { .. }, .. })));
         assert_eq!(d.config(), Some(&example));
         // a change failing on the chip
@@ -1567,7 +1567,7 @@ mod tests {
         assert_eq!((f.regs[0x109], f.regs[0x073], f.regs[0x074], f.regs[0x014]), (30, 0x3F, 0x01, 0x21));
     }
 
-    /// H3: a command packet whose result never came may or may not have run;
+    /// A command packet whose result never came may or may not have run;
     /// it is never sent again, and nothing it left behind (a poll timeout
     /// of the packet before it, read values) is reported by a later call.
     #[test]

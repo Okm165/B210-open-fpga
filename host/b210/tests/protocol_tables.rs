@@ -353,7 +353,7 @@ fn register_rows() -> Vec<(u16, String, b210::regs::Access)> {
     rows
 }
 
-/// U21: regs::MAP, the table `b210 read/write` check addresses against,
+/// regs::MAP, the table `b210 read/write` check addresses against,
 /// is PROTOCOL.md section 6's, row for row.
 #[test]
 fn protocol_md_section_6_is_regs_map() {
@@ -362,7 +362,7 @@ fn protocol_md_section_6_is_regs_map() {
     assert_eq!(map, doc);
 }
 
-// -- H6 C3: the crate's tables against regs.v and PROTOCOL.md 4 and 5, both ways --
+// -- the crate's tables against regs.v and PROTOCOL.md 4 and 5, both ways --
 
 /// The addresses of one `case (reg_addr)` block of regs.v: the one after
 /// `start`, to its `endcase` (every `16'hXXX` in it).
@@ -372,10 +372,10 @@ fn case_block(v: &str, start: &str) -> std::collections::BTreeSet<u16> {
     block.match_indices("16'h").map(|(i, _)| u16::from_str_radix(&block[i + 4..i + 7], 16).expect("16'hXXX")).collect()
 }
 
-/// STR-S6 / I20 (host part): `regs::MAP` is regs.v's decoder, both ways:
+/// `regs::MAP` is regs.v's decoder, both ways:
 /// every readable row is in its read case and nothing else is; every
-/// writable row in its write case and nothing else is. (U21 binds MAP to
-/// PROTOCOL.md 6; this binds it to the RTL itself.)
+/// writable row in its write case and nothing else is.
+/// (`protocol_md_section_6_is_regs_map` binds MAP to PROTOCOL.md 6; this binds it to the RTL itself.)
 #[test]
 fn regs_map_is_regs_v_both_ways() {
     use b210::regs::{Access, MAP};
@@ -402,7 +402,7 @@ fn opcode_rows() -> Vec<(u8, String)> {
         .collect()
 }
 
-/// TYP-B4c / I20: PROTOCOL.md 4 is `proto::Op`, both ways: every operation
+/// PROTOCOL.md 4 is `proto::Op`, both ways: every operation
 /// encodes to its row's opcode and every row is an operation, except the
 /// one marked reserved, which nothing encodes and nothing decodes; the SPI
 /// devices are `SpiDevice`'s; the result statuses are `replies`' decoding.
@@ -455,7 +455,7 @@ fn event_rows() -> Vec<(u8, String)> {
         .collect()
 }
 
-/// I20: PROTOCOL.md 5's event codes are `proto::EventCode`'s, both ways
+/// PROTOCOL.md 5's event codes are `proto::EventCode`'s, both ways
 /// (each code of the table decodes to its name, and no other code has a
 /// name), and their counters are `regs::EVENTS`, "readable at 0x080 ..
 /// 0x085" in code order.

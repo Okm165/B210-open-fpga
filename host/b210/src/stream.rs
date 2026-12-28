@@ -76,7 +76,7 @@ pub const REPORTED: usize = 5;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The link, a transfer's error among them (`usb::Error::Transfer`:
-    /// one path for every USB failure, TYP-C4b).
+    /// one path for every USB failure).
     #[error(transparent)]
     Usb(#[from] usb::Error),
     #[error("no rx transfer within {0:?}")]
@@ -126,7 +126,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// One stream's shape: its wire format and channels, channel 0 or both
 /// (`StreamChannels`): every value is a stream, with a sample time and a
-/// packet size (HDR-1, K8).
+/// packet size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     format: Format,
@@ -1221,7 +1221,7 @@ mod tests {
         assert!(within(100, 50, 200, 300).is_empty());
     }
 
-    /// H2: the stream begins at its first packet, START_OF_BURST with
+    /// The stream begins at its first packet, START_OF_BURST with
     /// sequence 0. A data packet before it is a stopped stream's leftover:
     /// not counted, its values not checked.
     #[test]
@@ -1242,7 +1242,7 @@ mod tests {
 
     /// A stream of no channel has no sample time, and channel 1 alone is
     /// no data port's: no `Shape` holds either (`StreamChannels`), so every
-    /// shape has a packet size (HDR-1, K8).
+    /// shape has a packet size.
     #[test]
     fn every_shape_is_a_stream() {
         for format in [Format::Sc12, Format::Sc16] {

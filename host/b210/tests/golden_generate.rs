@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! ad9361_golden/generate.sh without UHD's sources (outsider review F13):
+//! ad9361_golden/generate.sh without UHD's sources:
 //! it took its own default, ignoring TOOLS from scripts/env.sh, and its
 //! error said "(set UHD_SRC)" without naming what fetches them.
 

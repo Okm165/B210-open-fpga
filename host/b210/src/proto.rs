@@ -115,7 +115,7 @@ impl Format {
     }
 
     /// Sample times in a full data packet of a stream of `channels`:
-    /// total, a stream has one channel or two (HDR-1).
+    /// total, a stream has one channel or two.
     pub fn full_spp(self, channels: StreamChannels) -> usize {
         PAYLOAD / self.bytes_per_time(channels.count())
     }
@@ -1115,7 +1115,7 @@ mod tests {
         assert_eq!(words(Op::Poll { mask: 0x80, value: 0x40, ms: PollMs(255) }), (0x05FF_0000, 0x0080_0040));
     }
 
-    /// TFo-R3a: a frame above 24 bits was truncated silently (`word &
+    /// A frame above 24 bits was truncated silently (`word &
     /// 0xFF_FFFF`) and any device 0 .. 255 was taken; neither can be
     /// written now, and the decoder refuses both.
     #[test]
@@ -1136,8 +1136,7 @@ mod tests {
         assert_eq!(spi(2, 0), None);
     }
 
-    /// Every operation decodes to itself (law L6 on the edges; C12 adds the
-    /// generated law), and what encode never writes does not decode.
+    /// Every operation decodes to itself (on the edges), and what encode never writes does not decode.
     #[test]
     fn operations_round_trip_and_nothing_else_decodes() {
         let mut ops = vec![
@@ -1183,7 +1182,7 @@ mod tests {
         assert_eq!(e[5].count, 9);
         // a trailing partial record is not an event
         assert_eq!(events(&payload[..16 + 15]).unwrap().len(), 1);
-        // HDR-2: a channel byte that is no mask was kept raw; it is an error
+        // a channel byte that is no mask was kept raw; it is an error
         payload[1] = 0x04;
         assert_eq!(events(&payload), Err(Error::EventChannels(0x04)));
     }
@@ -1435,7 +1434,7 @@ mod tests {
         assert_eq!(lost(1000, 2728, 3728 + 2728 * 3), 8184);
     }
 
-    /// D4: every i16 a caller can pass, both formats: a 12-bit code
+    /// Every i16 a caller can pass, both formats: a 12-bit code
     /// (-2048 ..= 2047) packs and comes back as itself, anything else is
     /// an error, never a different code on the wire (3000 went out as
     /// -1096). The value sits in either half of an sc12 pair.

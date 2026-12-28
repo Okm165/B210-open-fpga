@@ -377,7 +377,7 @@ fn main() -> Result<()> {
         println!("this view again: --center-hz {} --span-hz {}", view.center, view.span);
     }
     if view.cfg != start {
-        // written by the configuration itself (TYP-B9): `reference` included,
+        // written by the configuration itself: `reference` included,
         // and `b210-radio apply` takes it back unchanged
         print!("the configuration as you left it:\n\n{}", view.cfg.to_toml());
     }
@@ -919,7 +919,7 @@ mod tests {
         p
     }
 
-    /// U51: the receiver's noise alone is called that in the header, from
+    /// The receiver's noise alone is called that in the header, from
     /// the same rule as the report and capture's line (quality::Band).
     #[test]
     fn receiver_noise_alone_is_named_in_the_header() {
@@ -980,7 +980,7 @@ mod tests {
         assert_eq!(keys(b"\x1b["), [], "a cut sequence is no key");
         let v = view(TWO);
         // the whole band in view: a step retunes, the LO an eighth of the view
-        // off the new centre 148.072 MHz (U22: not on it)
+        // off the new centre 148.072 MHz (not on it)
         let step = v.key(Key::Tune(1.0)).unwrap();
         assert_eq!((step.center, step.lo()), (148.072e6, 148.072e6 - 30.72e6 / 8.0));
         assert_eq!(v.key(Key::Gain(-1.0)).unwrap().gain().unwrap().gain_db(), 34.0);
@@ -1052,7 +1052,7 @@ mod tests {
         }
     }
 
-    /// U22: `p` on the whole band put the LO on the strongest signal
+    /// `p` on the whole band put the LO on the strongest signal
     /// (iss-2m: lo_hz 150000915), where the chip's DC removal takes it out:
     /// a view as wide as the band left no room, so the LO went to the
     /// view's centre. Wherever the LO must move, it stays off the centre by
@@ -1087,7 +1087,7 @@ mod tests {
         assert!(p.draw(&v, &Shared::default(), (106, 30), false, true).contains('─'));
     }
 
-    /// U7: --seconds is the time streamed, counted in sample times; the
+    /// --seconds is the time streamed, counted in sample times; the
     /// apply, the rate's settling and each stream's start are not in it (a
     /// 2 s run streamed 1.88 s).
     #[test]
@@ -1104,7 +1104,7 @@ mod tests {
         assert!(!Budget::new(0.0).up(u64::MAX / 2, 1.0), "0: until quit");
     }
 
-    /// U5: the bins around the LO hold the receiver's own DC (offset, LO
+    /// The bins around the LO hold the receiver's own DC (offset, LO
     /// leakage; the chip's DC tracking removes any signal there): no
     /// received signal, so not the peak, which is what `p` centres. Here
     /// a DC spike 20 dB over a tone 100 bins up: the tone is the peak.
@@ -1132,7 +1132,7 @@ mod tests {
         assert!(p.numbers.contains("the LO's own DC"), "{}", p.numbers);
     }
 
-    /// U4: without a terminal nothing wraps a line, so the header is printed
+    /// Without a terminal nothing wraps a line, so the header is printed
     /// whole (it was cut at the 100 columns assumed for the plot: "filter 5").
     #[test]
     fn without_a_terminal_the_header_is_whole() {

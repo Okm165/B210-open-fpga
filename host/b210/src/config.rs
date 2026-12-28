@@ -326,8 +326,8 @@ fn present(ch0: bool, ch1: bool) -> Channels {
 
 // -- the rules ----------------------------------------------------------------
 
-/// Why a configuration is refused (TYP-C4b): where in the file, or which
-/// keys, and the rule. The messages are U24's.
+/// Why a configuration is refused: where in the file, or which keys, and
+/// the rule. The messages are in words and units a reader uses.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum ConfigError {
     /// Not TOML, or not this schema (unknown key, wrong type, missing key):
@@ -531,7 +531,7 @@ impl RadioConfig {
         RadioConfig::try_from(raw)
     }
 
-    /// The configuration as a file (TYP-B9): `parse(&c.to_toml()) == Ok(c)`.
+    /// The configuration as a file: `parse(&c.to_toml()) == Ok(c)`.
     pub fn to_toml(&self) -> String {
         toml::to_string(&RawConfig::from(self)).expect("a configuration's file has only numbers, strings and tables")
     }
@@ -1049,7 +1049,7 @@ mod tests {
         }
     }
 
-    /// TYP-C4b: toml's refusal keeps its place, the line and column (from
+    /// toml's refusal keeps its place, the line and column (from
     /// 1, the column in characters) where its span begins.
     #[test]
     fn a_syntax_error_names_its_line_and_column() {
@@ -1738,7 +1738,7 @@ mod tests {
         assert!(check_plan(Some(&old), &g, &p).unwrap_err().contains("without a reason"));
     }
 
-    /// U24: apply's plan printed Rust's Debug ("Chains(Chains { rx:
+    /// apply's plan printed Rust's Debug ("Chains(Chains { rx:
     /// Channels(0), tx: Channels(0) })") and a range error raw Hz in range
     /// syntax ("outside 70000000 ..= 6000000000 Hz"): both in words and
     /// units a reader uses.
@@ -1759,7 +1759,7 @@ mod tests {
 
     // -- the typed configuration ------------------------------------------------
 
-    /// TYP-B1: every frequency is whole hertz, refused under its key
+    /// Every frequency is whole hertz, refused under its key
     /// otherwise (the chip would truncate it unseen); NaN is no frequency.
     #[test]
     fn frequencies_are_whole_hertz() {
@@ -1777,8 +1777,8 @@ mod tests {
         assert_eq!(e.to_string(), "rx.lo_hz = 100000000.5: not a whole number of hertz");
     }
 
-    /// TYP-B9, the law L1b on every shipped file: a configuration written
-    /// and parsed again is the same, `reference` included.
+    /// Every shipped file: a configuration written and parsed again is the
+    /// same, `reference` included.
     #[test]
     fn a_written_configuration_parses_to_itself() {
         let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
@@ -1794,7 +1794,7 @@ mod tests {
         }
     }
 
-    /// TFo-R5b, TYP-B1: an edit goes through the same rules as a file; the
+    /// An edit goes through the same rules as a file; the
     /// edits keep everything they do not name.
     #[test]
     fn edits_keep_the_rules() {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The crate states the oldest Rust it builds with, so an older toolchain
-//! says so instead of failing on a library call it lacks (outsider review:
+//! says so instead of failing on a library call it lacks (there was
 //! no rust-version; the code uses as_chunks, stable since 1.88).
 
 /// The oldest toolchain the whole suite was run green on (1.95.0; 1.88 .. 1.94

@@ -59,7 +59,7 @@ const LINES: usize = 12;
 /// `TAPS` back predict all 12 lines of the next word at once (their XOR).
 /// Each packet's words of one position are laid out behind that
 /// position's last `DEGREE`, and the prediction and the per-line counts
-/// are passes over that run, which the compiler vectorises. Usage run 13:
+/// are passes over that run, which the compiler vectorises. On the board,
 /// twelve lines one bit at a time kept up with a quarter of 61.44 MS/s
 /// inside the rx loop, and the stream lost the rest.
 #[derive(Clone, Debug, Default)]
@@ -96,7 +96,7 @@ impl Checker {
     /// bit 0 of each word is the next bit of its channel's sequence. Each
     /// channel has its own register (I and Q are separate sequences), so the
     /// checker keeps one per word position. A stream has one channel or
-    /// two, so a sample time has words (HDR-1).
+    /// two, so a sample time has words.
     pub fn feed(&mut self, words: &[i16], channels: StreamChannels) {
         let nv = 2 * channels.count();      // words per sample time
         for pos in 0..nv.min(words.len()) {
@@ -259,7 +259,7 @@ mod tests {
         }
     }
 
-    /// Usage run 13: test-prbs lost 76% of 61.44 MS/s, steadily: the check
+    /// On the board, test-prbs lost 76% of 61.44 MS/s, steadily: the check
     /// runs in the rx loop, and twelve lines one bit at a time managed 91 M
     /// words/s here (under nice, load 100 on 64 threads), less than the
     /// 122.88 M of 61.44 MS/s. It must keep up with the fastest one-channel

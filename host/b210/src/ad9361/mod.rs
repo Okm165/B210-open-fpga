@@ -206,7 +206,7 @@
 mod tables;
 pub mod target;
 /// A register-file AD9361 for tests: this crate's, and the golden test's
-/// through the `testing` feature; not part of the driver (TYP-G2).
+/// through the `testing` feature; not part of the driver.
 #[cfg(any(test, feature = "testing"))]
 pub mod mock;
 
@@ -222,7 +222,7 @@ pub use target::{Readback, Target};
 /// traces): `pub` with the `testing` feature, through which the golden test
 /// drives it, and `pub(crate)` without. Outside the crate the typed methods
 /// are the driver (`set_lo`, `set_rate`, `set_rx_gain`), each the same
-/// sequence on its exact f64 (law L3c, the test `typed_calls_are_the_uhd_calls`).
+/// sequence on its exact f64 (the test `typed_calls_are_the_uhd_calls`).
 macro_rules! parity {
     ($(#[$a:meta])* fn $name:ident $($rest:tt)*) => {
         $(#[$a])* #[cfg(feature = "testing")] pub fn $name $($rest)*
@@ -235,7 +235,7 @@ macro_rules! parity {
 pub type Result<T, B = Infallible> = std::result::Result<T, Error<B>>;
 
 /// The driver's errors: the bus's own (`B`, `Bus::Error`: matched without
-/// a downcast, TYP-C4b), or what the chip answered. `Error` alone (no bus)
+/// a downcast), or what the chip answered. `Error` alone (no bus)
 /// is a check that needs none (`ProductId::parse`, the parity layer's
 /// ranges); `on` makes it any bus's error.
 #[derive(Debug, thiserror::Error)]
@@ -291,7 +291,7 @@ impl<B> Error<B> {
 pub const PRODUCT_ID: AdReg = AdReg::new(0x037);
 
 /// The product id register as read: product 0x08 in bits 7:3, the silicon
-/// revision in bits 2:0. Any revision is an AD9361 (I25: this board reads
+/// revision in bits 2:0. Any revision is an AD9361 (this board reads
 /// 0x0A, revision 2; another board's chip may be another revision). The one
 /// check of the id: the driver's init and `device::reset`'s caller parse it
 /// here.
@@ -669,7 +669,7 @@ impl RfWords {
     }
 
     /// The receive band of the LO reached: the chip's input port and the
-    /// board's switches (law L3f).
+    /// board's switches.
     pub fn rx_band(self) -> RxBand {
         if !self.reaches(RX_PORT_B_FROM) {
             RxBand::C
@@ -1097,7 +1097,7 @@ impl<B: Bus> Session<'_, B> {
     /// Set the rate (samples per second per channel); the rate the BBPLL's
     /// words and the decimation reach, exactly. All calibrations run again
     /// (UHD set_clock_rate). The sequence of `uhd_set_rate` on the same
-    /// value (law L3c).
+    /// value.
     pub fn set_rate(&mut self, rate: RateHz) -> Result<Reached, B::Error> {
         self.uhd_set_rate(rate.as_f64())?;
         Ok(self.st.bb_words.expect("a rate set has BBPLL words").rate(self.st.rxfilt))
@@ -1117,7 +1117,7 @@ impl<B: Bus> Session<'_, B> {
         /// Enable the channels `rx` and `tx`, and run the TX quadrature
         /// calibration if a tx channel is on (UHD set_active_chains). Two
         /// channels on a side need rate <= 30.72 MS/s. Crate-visible: tx
-        /// chains change only through `Device::change` running a plan (h6-design 5).
+        /// chains change only through `Device::change` running a plan.
         fn set_channels(&mut self, rx: Channels, tx: Channels) -> Result<(), B::Error> {
             if rx == Channels::BOTH || tx == Channels::BOTH {
                 // the rate as requested: the one reached is off by a fraction of a
@@ -1141,7 +1141,7 @@ impl<B: Bus> Session<'_, B> {
 
     /// Tune the rx or tx LO; the LO the synthesizer's words reach, exactly
     /// (within half a step of the request: 80 MHz / 8 388 593 / 2^(k + 1)).
-    /// The sequence of `uhd_set_lo` on the same value (law L3c).
+    /// The sequence of `uhd_set_lo` on the same value.
     pub fn set_lo(&mut self, dir: Dir, lo: LoHz) -> Result<Reached, B::Error> {
         self.uhd_set_lo(dir, lo.as_f64())?;
         Ok(self.st.rf_words[dir as usize].expect("a tuned LO has words").reached())
@@ -1156,14 +1156,14 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// Set an rx channel's gain index (its gain in dB in the table of the
-    /// rx LO's band, `GainBand`). The sequence of `uhd_set_gain` (law L3c).
+    /// rx LO's band, `GainBand`). The sequence of `uhd_set_gain`.
     pub fn set_rx_gain(&mut self, ch: Ch, gain: RxGainIndex) -> Result<(), B::Error> {
         self.uhd_set_gain(Dir::Rx, ch.index(), gain.gain_db()).map(drop)
     }
 
     /// Set a tx channel's attenuation. Crate-visible: the tx side changes
-    /// only through `Device::change` running a plan (h6-design 5). The
-    /// sequence of `uhd_set_gain` with 89.75 dB - the attenuation (law L3c).
+    /// only through `Device::change` running a plan. The
+    /// sequence of `uhd_set_gain` with 89.75 dB - the attenuation.
     pub(crate) fn set_tx_atten(&mut self, ch: Ch, atten: TxAtten) -> Result<(), B::Error> {
         self.uhd_set_gain(Dir::Tx, ch.index(), atten.gain_db()).map(drop)
     }
@@ -1333,7 +1333,7 @@ impl<B: Bus> Session<'_, B> {
         // TX1 on (UHD set_active_chains(true, false, false, false)), FDD;
         // its TX quadrature calibration runs, as UHD's does, but nothing
         // transmits yet (the tx at maximum attenuation, no configuration):
-        // reported, not fatal (U66; on the board it never converges here)
+        // reported, not fatal (on the board it never converges here)
         self.chains_with(Channels::NONE, Channels::CH0, Need::Report)?;
         self.w(ENSM_CTRL, TO_FDD)
     }
@@ -1462,7 +1462,7 @@ impl<B: Bus> Session<'_, B> {
                     d.calibrate_rf_dc()?;
                     d.w(0x18B, 0xAD) // rx BB DC tracking on
                 })?,
-                // no tx channel on: nothing transmits with it yet (U66)
+                // no tx channel on: nothing transmits with it yet
                 Dir::Tx => self.calibrate_tx_quadrature(if self.st.channels[1].is_empty() { Need::Report } else { Need::Converge })?,
             }
             self.st.cal_lo[d] = f;
@@ -2257,7 +2257,7 @@ mod tests {
         assert_eq!(spi_write(AdReg::new(0x3FF), 0xFF).get(), 0x83_FFFF);
     }
 
-    /// TYP-B3 (row 7 of h6-design.md 2.3): an address above 0x3FF was cut to
+    /// An address above 0x3FF was cut to
     /// its low 10 bits in a release build (`reg & 0x3FF`): 0x400 wrote 0x000.
     #[test]
     fn an_address_has_ten_bits() {
@@ -2365,7 +2365,7 @@ mod tests {
         }
     }
 
-    /// Two clock-tree rules no band may break (theory-ad9361 A2, A3):
+    /// Two clock-tree rules no band may break:
     /// tx INT3 runs exactly when rx DEC3 does, "so the clocks are properly
     /// aligned" (UG-570 p. 32); and DATA_CLK (f_s for 1R1T, 2 f_s for 2R2T,
     /// UG-570 Table 48) is a clock of the tree, f_adc / i for i in 1 .. 3 or
@@ -2427,7 +2427,7 @@ mod tests {
         assert_ne!(d.on().bbbw(10e6 + 2.0, RX_TIA_BBBW), (10e6 + 2.0) / 2.0);
     }
 
-    /// Law L3c (h6-design 4): a typed call is the UHD-parity call on its
+    /// A typed call is the UHD-parity call on its
     /// exact f64, so the golden traces hold for typed callers. Two chips
     /// take the same requests, one by the typed method and one by the f64
     /// one: after every request the accesses are the same. And what the
@@ -2519,7 +2519,7 @@ mod tests {
         }
     }
 
-    /// The product id: product 0x08 in bits 7:3, any revision (I25).
+    /// The product id: product 0x08 in bits 7:3, any revision.
     #[test]
     fn any_revision_is_an_ad9361() {
         for v in 0x08..=0x0F {
@@ -2616,7 +2616,7 @@ mod tests {
         out
     }
 
-    /// Finding 4 (theory-ad9361 P6, B1): the RF synthesizer's words are the
+    /// The RF synthesizer's words are the
     /// nearest to the request, for every LO in 70 MHz .. 6 GHz, against the
     /// exact reference above (UHD 3.15 truncated the fraction: 0 .. 1 step
     /// low; floating point could also misplace N_int at an integer edge).
@@ -2671,7 +2671,7 @@ mod tests {
         }
     }
 
-    /// D3: the rate read back from the registers is the rate `set_rate`
+    /// The rate read back from the registers is the rate `set_rate`
     /// reached, over every rate band (edges included) and rates that are no
     /// whole kS/s; and a chip that holds no rate gives none.
     /// The rx read-back a recording carries is what the driver set: the
@@ -2818,7 +2818,7 @@ mod tests {
         }
     }
 
-    /// Finding 1 (theory-ad9361 P4, C3): a tx gain change never passes
+    /// A tx gain change never passes
     /// through less attenuation than the lesser of the old and the new, on
     /// either channel, for every (old, new) pair of attenuation words; and
     /// it takes effect. UHD 3.15's order (0x077 = 0x07C = 0x40, then the low
@@ -2884,7 +2884,7 @@ mod tests {
         out
     }
 
-    /// Finding 3 (theory-ad9361 P10, C6): the TX quadrature calibration's
+    /// The TX quadrature calibration's
     /// done bit says it finished, not that it converged; 0x0A7 / 0x0A8 bits
     /// 1:0 do (UG-671 via ADI's ad9361_regs.h: Tx1/Tx2 LO Conv, SSB Conv).
     /// ADI's ad9361_tx_quad_calib reads them and, on a failure, calibrates
@@ -2930,9 +2930,9 @@ mod tests {
         })
     }
 
-    /// U67, U66 (usage run 13): on the board the TX quadrature calibration
-    /// at bring-up never converges (0x0A7 = 0xfc, also with the old host:
-    /// U65), while a transmitting configuration's own one does (0xd3 /
+    /// On the board the TX quadrature calibration
+    /// at bring-up never converges (0x0A7 = 0xfc, also with the old
+    /// host), while a transmitting configuration's own one does (0xd3 /
     /// 0x9b). 9081820 made the bring-up one fatal, so every apply failed
     /// before its configuration was reached. UHD runs it there
     /// (initialize() ends with set_active_chains(true, false, false,
@@ -2969,7 +2969,7 @@ mod tests {
         })
     }
 
-    /// Usage run 13, rf_tone (ch0 each way, LO 2.45 GHz): TX port A
+    /// On the board, rf_tone (ch0 each way, LO 2.45 GHz): TX port A
     /// missed (0x0A7 = 0xfc) while port B converged, and the apply failed.
     /// Below 2.5 GHz the board transmits on port B: A is calibrated
     /// because UHD calibrates both, but nothing transmits through it. What
@@ -3034,7 +3034,7 @@ mod tests {
         assert!(tx_quad_phases(&d.bus.log).is_empty(), "40 MHz, same port: inside UHD's window");
     }
 
-    /// U65: a configuration that transmits needs its calibration to have
+    /// A configuration that transmits needs its calibration to have
     /// converged; one that did not at any phase is an error, as before,
     /// whether the chains or the tx LO ran it.
     #[test]
@@ -3052,7 +3052,7 @@ mod tests {
         assert!(matches!(e, Error::TxQuadCal { .. }), "{e:?}");
     }
 
-    /// C5 (theory-ad9361 P9): the RF DC offset results are kept per gain
+    /// The RF DC offset results are kept per gain
     /// table row and separately for port A and ports B/C, and a B <-> C
     /// switch "may require" a rerun (UG-570 p. 12); a retune of under 100
     /// MHz across 1.3 GHz (gain table), 2.2 GHz (port C -> B) or 4 GHz
@@ -3074,7 +3074,7 @@ mod tests {
         assert_eq!(rf_dc(2.3e9, 2.45e9), 1);
     }
 
-    /// C10 (theory-ad9361 P15): about 40 ADC settings depend on the rx
+    /// About 40 ADC settings depend on the rx
     /// filter's bandwidth and its calibrated R, C (UG-570 p. 11, "Rx ADC
     /// setup"), and ADI reruns the setup after every bandwidth change
     /// (ad9361.c __ad9361_update_rf_bandwidth -> ad9361_rx_adc_setup). UHD
@@ -3125,7 +3125,7 @@ mod tests {
         assert!(matches!(d.on().uhd_set_rate(40e6), Err(Error::Range { .. })));
     }
 
-    /// U2: the test mode read back is the one set, for every mode, after
+    /// The test mode read back is the one set, for every mode, after
     /// every other.
     #[test]
     fn the_test_mode_read_back_is_the_one_set() {
@@ -3181,7 +3181,7 @@ mod tests {
         assert_eq!(reads, (1 + 6 + 4 + 1 + 4) + polls);
     }
 
-    /// H1: a request whose lock was never confirmed is not remembered. A
+    /// A request whose lock was never confirmed is not remembered. A
     /// tune whose PLL does not lock fails; the same request again programs
     /// the synthesizer and polls the lock again (and fails again while the
     /// PLL does not lock); once it locks the request is remembered and an
@@ -3213,7 +3213,7 @@ mod tests {
         assert!(d.bus.log.is_empty(), "{:?}", d.bus.log);
     }
 
-    /// H1 for the rate: a BBPLL that does not lock leaves the rate (and the
+    /// The same for the rate: a BBPLL that does not lock leaves the rate (and the
     /// ADC clock) unconfirmed, so the same rate again runs the change again.
     #[test]
     fn a_failed_bbpll_lock_is_set_again_by_the_same_rate() {

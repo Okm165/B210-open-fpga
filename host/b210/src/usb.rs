@@ -386,7 +386,7 @@ pub fn open(depth_ms: f64) -> Result<Link<Nusb>> {
     std::thread::spawn(move || {
         let _ = realtime();
         open_here(depth_ms)
-    // a panic there is the caller's panic, not a second one (STR-S8H)
+    // a panic there is the caller's panic, not a second one
     }).join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
@@ -977,7 +977,7 @@ pub enum OnBus {
 }
 
 /// The FX3's ROM bootloader, as `on_bus` found it: firmware is downloaded
-/// through it and nothing else (h6-design 2.3 #22). It is not made outside
+/// through it and nothing else. It is not made outside
 /// this module, and there is no download without it:
 ///
 /// ```compile_fail,E0603
@@ -1233,7 +1233,7 @@ pub fn wait_firmware(limit: Duration) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// F4: the refusal said "raise it with `ulimit -r 50`", which fails
+    /// The refusal said "raise it with `ulimit -r 50`", which fails
     /// for a normal user when the hard limit is 0 (a default account). It
     /// names what works for the limits it read, and what is at stake.
     #[test]
@@ -1247,7 +1247,7 @@ mod tests {
         assert!(soft0.contains("ulimit -r 50") && !soft0.contains("limits.d"), "{soft0}");
     }
 
-    /// F14: without the udev rule, opening the board failed with nusb's
+    /// Without the udev rule, opening the board failed with nusb's
     /// text behind "USB: ", no pointer to the remedy. A permission error,
     /// on the open or the claim, names the device node and `just udev`.
     #[test]
@@ -1259,7 +1259,7 @@ mod tests {
                 "{e}");
     }
 
-    /// U39: with another program holding the board every command failed
+    /// With another program holding the board every command failed
     /// with "USB: interface is busy (errno 16)". The error says another
     /// program uses the board, which (pid and command line, from the
     /// processes holding its device node open) and what to do.

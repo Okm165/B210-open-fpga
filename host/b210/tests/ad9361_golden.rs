@@ -359,7 +359,7 @@ const EXCEPTIONS: &[Exception] = &[
                    W 18b 8d, W 18b ad, [W 003 rx], W 169 cf",
         reason: "the RF DC offset results are kept per gain table row and separately for port A and ports B/C, and a \
                  B <-> C switch may require a rerun (UG-570 p. 12); UHD reruns only after a move of 100 MHz, leaving the \
-                 other side's results (theory-ad9361 P9). Test: ad9361 rf_dc_is_recalibrated_when_the_port_or_gain_table_changes.",
+                 other side's results. Test: ad9361 rf_dc_is_recalibrated_when_the_port_or_gain_table_changes.",
         matches: |c, _, o| {
             let lo: f64 = c.cmd.strip_prefix("freq rx ")?.parse().ok()?;
             let counts = if lo < 4e9 { [0x32, 0x24, 0x05] } else { [0x28, 0x34, 0x06] };
@@ -411,7 +411,7 @@ const EXCEPTIONS: &[Exception] = &[
                    equal UHD's last, the bandwidth's (0x207 .. 0x20d, 0x20f .. 0x217) are the same formula's for the new filter",
         reason: "about 40 ADC settings depend on the rx filter's bandwidth and calibrated R, C (UG-570 p. 11, Rx ADC \
                  setup); ADI reruns the setup after every bandwidth change (ad9361.c __ad9361_update_rf_bandwidth), UHD \
-                 only at a rate change, for bandwidth = rate (theory-ad9361 P15). The formula is UHD's (setup_adc, \
+                 only at a rate change, for bandwidth = rate. The formula is UHD's (setup_adc, \
                  compared whole at every init and rate change). Test: ad9361 an_rx_bandwidth_change_sets_the_adc_up_for_the_new_filter.",
         matches: |c, u, o| {
             if !c.cmd.starts_with("bandwidth rx ") || !matches!(u.first(), Some(Line::Ret(_))) {

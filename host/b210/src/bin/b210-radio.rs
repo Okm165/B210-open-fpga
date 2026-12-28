@@ -357,8 +357,9 @@ fn apply(board: Board, old: Option<&RadioConfig>, new: &RadioConfig, verbose: bo
     }
     let mut polls_ok = report.polls_ok;
     polls_ok &= radio.take_polls().iter().all(|p| p.ok);
-    // U66: reported, not fatal (a transmitting configuration's own
-    // calibration is an error if it does not converge)
+    // the bring-up's TX quadrature calibration: reported, not fatal (a
+    // transmitting configuration's own calibration is an error if it does
+    // not converge)
     if let Some(miss) = radio.tx_quadrature_miss() {
         println!("note: {miss}");
     }
@@ -432,7 +433,7 @@ impl Report {
 mod tests {
     use super::*;
 
-    /// U36: `apply --from` (and `scan --seconds`) had no help line.
+    /// `apply --from` (and `scan --seconds`) had no help line.
     #[test]
     fn every_option_has_a_help_line() {
         use clap::CommandFactory;
@@ -448,7 +449,7 @@ mod tests {
         assert!(missing.is_empty(), "no help: {missing:?}");
     }
 
-    /// U23: a config error printed "FPGA protocol 1 build 0" first: the
+    /// A config error printed "FPGA protocol 1 build 0" first: the
     /// board was opened before the config was read, so checking a config
     /// needed a board. Everything a command reads is checked first.
     #[test]
@@ -464,7 +465,7 @@ mod tests {
             Cmd::Test { config: bad.clone(), mode: "tone".into() },
             Cmd::Scan { config: bad.clone(), seconds: 0.1 },
             Cmd::Peek { regs: vec!["0x37".into(), "zz".into()] },
-            // TYP-B3: 0x400 has 11 bits; the SPI word kept its low 10 (0x000) in release builds
+            // 0x400 has 11 bits; the SPI word kept its low 10 (0x000) in release builds
             Cmd::Peek { regs: vec!["0x400".into()] },
         ];
         for cmd in cases {

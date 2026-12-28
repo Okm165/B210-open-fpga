@@ -142,7 +142,7 @@ mod tests {
         assert!(!fw.is_required_set(), "only a bootloader needs it: a running FX3 does not");
     }
 
-    /// U1: no --channels: the port's; two asked of a 1R1T port: refused
+    /// No --channels: the port's; two asked of a 1R1T port: refused
     /// before the run (its header) starts.
     #[test]
     fn the_channels_follow_the_port_and_two_of_a_one_channel_port_are_refused() {
@@ -155,7 +155,7 @@ mod tests {
         assert!(e.to_string().contains("the data port carries one channel"), "{e}");
     }
 
-    /// U6: the FX3's ROM bootloader (after a power-up) is a state, the one
+    /// The FX3's ROM bootloader (after a power-up) is a state, the one
     /// before `b210 load`, not an error; only an absent board is.
     #[test]
     fn the_bootloader_is_a_state() {
@@ -165,7 +165,7 @@ mod tests {
         assert!(state(OnBus::Absent, || panic!("no board")).is_err());
     }
 
-    /// U21: `b210 read 0xffff` printed 00000000: the image reads 0 at an
+    /// `b210 read 0xffff` printed 00000000: the image reads 0 at an
     /// address it does not decode, so a typo looked like a value. Only the
     /// map's addresses are taken, and a write only to a writable one.
     #[test]
@@ -182,7 +182,7 @@ mod tests {
         assert!(e.contains("id") && e.contains("read-only"), "{e}");
     }
 
-    /// U26, U27, U36: --seconds 0 made an empty recording and analysed it,
+    /// --seconds 0 made an empty recording and analysed it,
     /// -1 got clap's usage text with no word on what is wrong, and the
     /// option had no help line.
     #[test]
@@ -204,7 +204,7 @@ mod tests {
         }
     }
 
-    /// U28: --out /nonexistent/dir/x.raw printed the run header, then
+    /// --out /nonexistent/dir/x.raw printed the run header, then
     /// "No such file or directory" without the path. The files are tried
     /// before the board, and the error names the path.
     #[test]
@@ -218,7 +218,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// U29: rx-test stopped by Ctrl-C ended "rx-test PASSED": a shorter
+    /// rx-test stopped by Ctrl-C ended "rx-test PASSED": a shorter
     /// run than asked is no pass. It says it was interrupted, after how
     /// long of how long, and whether what ran was clean; it fails.
     #[test]
@@ -232,7 +232,7 @@ mod tests {
         assert!(verdict("loop-test", false, false, 10.0, 10.0, "x").unwrap_err().to_string().contains("loop-test FAILED"));
     }
 
-    /// U33: `just load` with no image built said "build/fpga/b210.bin: No
+    /// `just load` with no image built said "build/fpga/b210.bin: No
     /// such file or directory": the file, not the next step.
     #[test]
     fn a_missing_image_says_what_makes_one() {
@@ -240,7 +240,7 @@ mod tests {
         assert!(e.contains("build/fpga/b210.bin") && e.contains("just build") && e.contains("just load PATH"), "{e}");
     }
 
-    /// U36: every option says what it is.
+    /// Every option says what it is.
     #[test]
     fn every_option_has_a_help_line() {
         use clap::CommandFactory;
@@ -867,7 +867,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
                 for (ch, file) in files.iter_mut().enumerate() {
                     raw.clear();
                     for frame in v[k.start * nv..k.end * nv].chunks(nv) {
-                        // left-justified: SigMF's ci16 at full scale (U56)
+                        // left-justified: SigMF's ci16 at full scale
                         raw.extend_from_slice(&capture::to_file(frame[2 * ch]).to_le_bytes());
                         raw.extend_from_slice(&capture::to_file(frame[2 * ch + 1]).to_le_bytes());
                     }

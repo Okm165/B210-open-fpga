@@ -539,7 +539,7 @@ fn time(x: &[i16], start: f64, rate: f64, g: &Geometry, note: Option<&str>) {
 }
 
 /// The codes' histograms, I and Q: one bin per code (`Code12::index`), so
-/// no value can fall outside (TYP-B5: `capture::read_range` checked them).
+/// no value can fall outside (`capture::read_range` checked them).
 fn code_counts(x: &Codes) -> [Vec<u64>; 2] {
     let mut count = [vec![0u64; Code12::LEVELS], vec![0u64; Code12::LEVELS]];
     for p in x.iq() {
@@ -861,7 +861,7 @@ impl Canvas {
 mod tests {
     use super::*;
 
-    /// U54: the time view's axis read "0 us" at its start whatever --t0
+    /// The time view's axis read "0 us" at its start whatever --t0
     /// was (a window at 0.5 s into the capture said 0 us); both ends are
     /// labelled with the time into the capture.
     #[test]
@@ -870,7 +870,7 @@ mod tests {
         assert_eq!(time_axis(0.5, 12.891e-6), ("0.5 s".to_string(), "0.5 s + 12.89 us".to_string()));
     }
 
-    /// U13: the time view over 100 us of a 1.92 MHz tone drew 192 cycles in
+    /// The time view over 100 us of a 1.92 MHz tone drew 192 cycles in
     /// 200 dot columns, a solid block. Its span follows the content (a
     /// cycle of the highest frequency over several dot columns); a span
     /// given too long for that says the trace is aliased.
@@ -899,7 +899,7 @@ mod tests {
         assert_eq!(content_hz(&vec![0; 1 << 14], rate), None);
     }
 
-    /// U42: with --lo/--hi the report listed spurs at +0.77 and +2.23 MHz
+    /// With --lo/--hi the report listed spurs at +0.77 and +2.23 MHz
     /// outside a 4.05 .. 4.15 MHz window and did not say its numbers cover
     /// the whole band. Its header says which band they cover, and that
     /// --lo/--hi narrow the other views only.
@@ -1007,7 +1007,7 @@ mod tests {
         panic!("no IEND")
     }
 
-    /// U38: every 800 x 224 view was 179 502 bytes, stored uncompressed.
+    /// Every 800 x 224 view was 179 502 bytes, stored uncompressed.
     /// A spectrum-like view compresses to under a quarter of that, and
     /// inflates (miniz_oxide's inflater, zlib's format) to the same rows.
     #[test]
@@ -1114,7 +1114,7 @@ mod tests {
         assert_eq!(col.iter().filter(|d| **d > dsp::dbfs(1e5)).count(), 1);
     }
 
-    /// U14: the axis leaves headroom over the peak (a -6 dBFS tone, peak
+    /// The axis leaves headroom over the peak (a -6 dBFS tone, peak
     /// 1024, was drawn as a circle on the frame), in steps that label
     /// exactly; full scale is the converter's frame.
     #[test]

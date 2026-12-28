@@ -223,7 +223,7 @@ pub struct Identified(Image);
 /// fn probe(b: &mut Board<b210::usb::Nusb, Unidentified>) { let _ = b.ad9361_read([b210::ad9361::AdReg::new(0x037)]); }
 /// ```
 ///
-/// nor through the bus beneath the driver (TYP-D1):
+/// nor through the bus beneath the driver:
 ///
 /// ```compile_fail,E0624
 /// use b210::board::{Board, Unidentified};
@@ -306,7 +306,7 @@ impl<T: Transport> Board<T, Unidentified> {
     /// An FPGA that does not answer is [`usb::Error::NoImage`]. Refused,
     /// the board comes back unidentified.
     // the board comes back by value, as `Device::bring_up` gives back its
-    // transport (R1-PROC): no Box on the rare path
+    // transport: no Box on the rare path
     #[allow(clippy::result_large_err)]
     pub fn identify(mut self) -> Result<Board<T>, (usb::Error, Self)> {
         match identify(&mut self.ctrl) {
@@ -319,7 +319,7 @@ impl<T: Transport> Board<T, Unidentified> {
     /// (`Ctrl::sync`, reading its id) and identify it (an image of another
     /// protocol is loaded, but refused: the board comes back unidentified).
     // the board comes back by value, as `Device::bring_up` gives back its
-    // transport (R1-PROC): no Box on the rare path
+    // transport: no Box on the rare path
     #[allow(clippy::result_large_err)]
     pub fn load(mut self, image: &[u8]) -> Result<Board<T>, (usb::Error, Self)> {
         let loaded = self.ctrl.load_fpga(image).and_then(|_| self.ctrl.sync(Op::Read { addr: regs::ID }));
@@ -398,7 +398,7 @@ impl<T: Transport> Board<T> {
     }
 
     /// AD9361 registers, read over SPI: a probe, nothing written (an
-    /// AD9361 write goes through a `Radio`'s configuration, TYP-D1).
+    /// AD9361 write goes through a `Radio`'s configuration).
     pub fn ad9361_read<const N: usize>(&mut self, regs: [ad9361::AdReg; N]) -> Result<[u8; N], device::Error> {
         use crate::ad9361::Bus;
         Ok(device::Spi::new(&mut self.ctrl).read(regs)?)
@@ -453,12 +453,12 @@ impl<T: Transport> Board<T> {
 
     /// Reset the AD9361, require its product id, run its initialisation
     /// and apply `cfg` (`Radio::apply`): the radio configured, never up
-    /// and unconfigured (h6-design 2.1). An rx stream left running is
+    /// and unconfigured. An rx stream left running is
     /// stopped and read out first (`stream::stop_left_running`: a reset
     /// under it can hold the sample path in reset). On an error the chip is
     /// held in reset and the identified board comes back with it.
     // the board comes back by value, as `Device::bring_up` gives back its
-    // transport (R1-PROC): no Box on the rare path
+    // transport: no Box on the rare path
     #[allow(clippy::result_large_err)]
     pub fn bring_up(self, cfg: &RadioConfig) -> Result<Radio<T>, (device::Error, Board<T>)> {
         self.bring_up_with(cfg, |_, _, _| {})
@@ -468,7 +468,7 @@ impl<T: Transport> Board<T> {
     /// of the configuration, and with the error that ends it (each with
     /// its time and a probe of the chip).
     // the board comes back by value, as `Device::bring_up` gives back its
-    // transport (R1-PROC): no Box on the rare path
+    // transport: no Box on the rare path
     #[allow(clippy::result_large_err)]
     pub fn bring_up_with(mut self, cfg: &RadioConfig, mut after: impl FnMut(Progress<'_>, Duration, &mut Probe<'_, Ctrl<T>>))
         -> Result<Radio<T>, (device::Error, Board<T>)> {
@@ -505,7 +505,7 @@ impl<T: Transport> Board<T> {
 #[cfg(test)]
 impl<T: Transport> Board<T> {
     /// The chip reset, identified and initialised, no configuration
-    /// applied: the state `bring_up` never returns (h6-design 2.1), for
+    /// applied: the state `bring_up` never returns, for
     /// the crate's tests that measure an apply from it.
     #[allow(clippy::result_large_err)]
     pub(crate) fn bring_up_bare(mut self) -> Result<Radio<T>, (device::Error, Board<T>)> {
@@ -870,7 +870,7 @@ mod tests {
             n += 1;
             if n == 2 { Err(StreamError::Sink(Box::new(std::io::Error::other("the file writer stopped")))) } else { Ok(false) }
         });
-        // the consumer's own error, its type kept (TYP-C4b)
+        // the consumer's own error, its type kept
         let Err(StreamError::Sink(e)) = r else { panic!("{r:?}") };
         assert_eq!(e.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::Other));
         assert_eq!(StreamError::Sink(e).to_string(), "the file writer stopped");
@@ -1087,7 +1087,7 @@ mod tests {
         b.ctrl().write(regs::RADIO, RadioReg::RUN.encode()).unwrap();
         assert_eq!(settled_rate(&mut b.rx(), 30.72e6).unwrap(), 30.72e6);
         // negative control: a clock that runs, at another rate than the
-        // configuration's, never settles (the settle predicate, TYP-E2)
+        // configuration's, never settles (the settle predicate)
         assert!(matches!(settled_rate(&mut b.rx(), 61.44e6), Err(Error::Rate { got, want }) if got == 30.72e6 && want == 61.44e6));
         // negative control: a sample path held for the whole bound is no clock
         b.ctrl().write(regs::RADIO, 0).unwrap();
@@ -1095,7 +1095,7 @@ mod tests {
         assert!(matches!(settled_rate(&mut b.rx(), 30.72e6), Err(Error::NoSampleClock)));
     }
 
-    /// U59: realtime priority was each tool's own request (four call
+    /// Realtime priority was each tool's own request (four call
     /// sites), so the minimal client (examples/stream.rs) streamed without
     /// it. The stream layer asks for it around every rx loop and tx burst,
     /// on the thread that runs it.
@@ -1119,7 +1119,7 @@ mod tests {
         assert_eq!(requests(), before + 2, "the tx burst");
     }
 
-    /// U59: examples/stream.rs lost sample times in 2 of 14 runs, and no
+    /// examples/stream.rs lost sample times in 2 of 14 runs, and no
     /// summary said when: at start-up or mid-stream. Every loss is kept
     /// with its time, and the summary says the first and the last, in
     /// seconds into the stream, and the count per second.
@@ -1279,7 +1279,7 @@ mod tests {
         assert_eq!(r.config(), Some(&cfg));
     }
 
-    /// U2: the test mode a capture reads back is the one set, through the
+    /// The test mode a capture reads back is the one set, through the
     /// fake FPGA's SPI.
     #[test]
     fn the_chip_test_mode_reads_back() {
@@ -1290,7 +1290,7 @@ mod tests {
         }
     }
 
-    /// U1: a stream's default channels are what the data port carries now:
+    /// A stream's default channels are what the data port carries now:
     /// both in 2R2T, channel 0 in 1R1T (regs::RADIO bit 1, which the last
     /// apply set). A constant 2 against a 1R1T port printed the run's
     /// header, then failed.
@@ -1306,7 +1306,7 @@ mod tests {
         assert_eq!(r.rx().port_channels().unwrap(), StreamChannels::Ch0);
     }
 
-    /// D3: the rate a capture records is the rate the AD9361 is configured
+    /// The rate a capture records is the rate the AD9361 is configured
     /// for, not the FPGA's count of strobes per 1 ms (whole kS/s: up to 1
     /// kS/s off for any other rate). The fake counts as the FPGA does, from
     /// the AD9361 registers it holds. The bound: the BBPLL's step (40 MHz /
@@ -1333,7 +1333,7 @@ mod tests {
         assert!(matches!(r.configured_rate(), Err(device::Error::NoRate([0, 0, 0, 0, 0, 0, 0]))));
     }
 
-    /// D2: a dropped radio leaves the transmitter muted or the chip held
+    /// A dropped radio leaves the transmitter muted or the chip held
     /// in reset, never neither. Here the result of the first mute (tx
     /// channel 0) never comes: the mute of channel 1 is not sent, and
     /// channel 1 stays at its configured gain unless RESETB is held low.
@@ -1378,7 +1378,7 @@ mod tests {
         r.close().unwrap();
     }
 
-    /// Finding 5 through the fake FPGA: the frames reach SPI device 1 in
+    /// Through the fake FPGA: the ADF4001's frames reach SPI device 1 in
     /// UHD's order, on every bring-up.
     #[test]
     fn bring_up_programs_the_adf4001_for_the_internal_reference() {
@@ -1450,7 +1450,7 @@ mod tests {
         assert_eq!((m(&h).resets, r.tx_quadrature_retry()), (1, None));
     }
 
-    /// U16: rf_tone sends one burst per gain, from a restart and an apply
+    /// rf_tone sends one burst per gain, from a restart and an apply
     /// each, and read the counters as soon as the burst was handed over;
     /// "BURST_ACK +1" came after the first only. A burst is acknowledged
     /// when its last sample plays, after its last transfer: read before
@@ -1502,7 +1502,7 @@ mod tests {
         assert_eq!(counters(&mut rx).unwrap().words()[1..5], [0, 1, 0, 1]);
     }
 
-    /// U19: a loopback capture under load reported 112.9 M bad values for
+    /// A loopback capture under load reported 112.9 M bad values for
     /// 61 M values. A tx gap (UNDERFLOW: the ring ran dry) delays the rest
     /// of the burst (sample_domain.v: it plays on, shifted); compared tick
     /// by tick, every later value was 'bad'. The check follows the burst
@@ -1606,7 +1606,7 @@ mod tests {
         let b = Board::new(link).unwrap();
         let i = b.image();
         assert_eq!((i.protocol, i.build, i.commit), (2, 9, 0x744_100E));
-        // U12: every tool names the fields alike
+        // every tool names the fields alike
         assert_eq!(i.to_string(), "protocol 2, build 9, commit 0744100e");
         assert!(m(&h).writes.is_empty(), "identifying writes nothing");
         for (id, version, want) in [
@@ -1632,10 +1632,10 @@ mod tests {
         assert_eq!((b.image().protocol, b.image().build), (regs::PROTOCOL_VERSION, 9));
     }
 
-    /// h6-design 2.1: `bring_up` takes the configuration, so no radio is
+    /// `bring_up` takes the configuration, so no radio is
     /// up and unconfigured (TX1 on at maximum attenuation, as init leaves
     /// it); a bring-up that fails gives the board back identified, the chip
-    /// held in reset (R1-PROC; it used to forget the image).
+    /// held in reset (it used to forget the image).
     #[test]
     fn bring_up_applies_the_configuration_or_gives_back_the_identified_board() {
         let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();

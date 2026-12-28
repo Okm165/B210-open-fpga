@@ -108,10 +108,10 @@ b210-plot /tmp/b20_ch0.raw --view report,spectrum
 b210-plot /tmp/b20_ch0.raw --view spectrum --lo -15e6 --hi -5e6            # 791 .. 801 MHz, as offsets from the LO
 ```
 
-The file is little-endian i16 I, Q pairs, codes -2048 .. 2047; its `.toml`
-sidecar has the rate and `start_unix_s`, the UTC of the first sample by the
-host clock (from the first packet's arrival: milliseconds late). The LO is
-not in it: keep the configuration with the capture. `b210 capture` refuses a clipped ADC and a stream that lost sample
+The file is little-endian i16 I, Q pairs, each 12-bit code (-2048 .. 2047)
+shifted left by 4 (SigMF's `ci16_le`); its `.sigmf-meta` has the rate, the
+LO read back and `core:datetime`, the UTC of the first sample by the host
+clock (from the first packet's arrival: milliseconds late). `b210 capture` refuses a clipped ADC and a stream that lost sample
 times (exit 1), so a capture that exists is whole. On a host loaded with
 other work a stream can still lose sample times now and then: take it
 again.

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! What the tools print is English, not the code's identifiers (U37: the
+//! What the tools print is English, not the code's identifiers (the
 //! messages and help said "sample_times" where they mean sample times) or
-//! its syntax (U24: ranges as "70000000 ..= 6000000000 Hz").
+//! its syntax (ranges as "70000000 ..= 6000000000 Hz").
 //! Read here: every string literal of the crate, the examples and the
 //! binaries, and the `///` lines of the binaries (clap prints them as
 //! help). An identifier in backticks in a doc line names code and is

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The justfile's board recipes, as `just --list` shows them (U34, U35).
+//! The justfile's board recipes, as `just --list` shows them.
 
 use std::path::Path;
 
@@ -19,7 +19,7 @@ fn recipe(text: &str, name: &str) -> Option<(String, String)> {
     Some((doc, body))
 }
 
-/// U34: `just --list` showed `load img="build/fpga/b210.bin"`, inviting
+/// `just --list` showed `load img="build/fpga/b210.bin"`, inviting
 /// `just load img=PATH`, which just passes as the file name (its
 /// parameters are positional). The doc line says how to call it.
 #[test]
@@ -28,7 +28,7 @@ fn load_says_its_image_is_given_by_position() {
     assert!(doc.contains("just load [IMAGE]"), "{doc}");
 }
 
-/// U35: the README's board section is one command: `just usage`.
+/// The README's board section is one command: `just usage`.
 #[test]
 fn usage_runs_the_suite_on_fresh_binaries() {
     let (doc, body) = recipe(&justfile(), "usage").expect("a usage recipe");
@@ -36,7 +36,7 @@ fn usage_runs_the_suite_on_fresh_binaries() {
     assert!(doc.contains("--tx"), "{doc}");
 }
 
-/// F14: without systemd-logind (no seat), access goes by a group; the
+/// Without systemd-logind (no seat), access goes by a group; the
 /// README said to edit the rule in the justfile. It is a parameter:
 /// `just udev GROUP`.
 #[test]

@@ -137,7 +137,7 @@ pub struct Tone {
     /// A converter's figures for this tone over its noise: they exist only
     /// when it dominates (`SINGLE_TONE_SHARE`), the one rule every report,
     /// finding and summary line follows by printing what is here; of
-    /// several components they would describe none (U11).
+    /// several components they would describe none.
     pub figures: Option<Figures>,
 }
 
@@ -262,7 +262,7 @@ pub const SPUR_DB: f64 = 10.0;
 /// A tone must stand this far above the median bin to be analysed as one.
 const TONE_DB: f64 = 30.0;
 
-/// A band against its own floor (U51): whether it holds anything but
+/// A band against its own floor: whether it holds anything but
 /// stationary noise at the floor - the receiver's own, when nothing above
 /// it is received. Of a Welch spectrum of `n` bins, the mean of K
 /// windowed segments, the part outside DC's main lobe (the receiver's own
@@ -551,8 +551,7 @@ pub fn analyze_file(path: &Path, rate: f64, fft: usize, shift: u32) -> io::Resul
 /// what `b210-plot` selects with t0/t1: the same bounded memory and the same
 /// numbers as analysing that slice in memory.
 /// The range is checked against the file once, here; a read that fails
-/// later (the file shrank, the disk failed) is an error, never a panic
-/// (TYP-C2).
+/// later (the file shrank, the disk failed) is an error, never a panic.
 pub fn analyze_file_range(path: &Path, rate: f64, fft: usize, first: usize, frames: usize, shift: u32)
     -> io::Result<Option<Report>> {
     let len = std::fs::metadata(path)?.len() / 4;
@@ -626,7 +625,7 @@ fn report(sp: Spectrum, frames: usize, rate: f64, level: Level, balance: Balance
 
 /// The (I, Q) pairs of a raw capture file, read 64 KiB at a time, so the
 /// whole file is never held. A read may return any number of bytes (a pair
-/// split across two reads is one pair, TYP-C2); a file that ends in a half
+/// split across two reads is one pair); a file that ends in a half
 /// pair is an error, since `capture` wrote 4 bytes per sample time. After
 /// an error, nothing more.
 fn pairs<R: std::io::Read>(r: R, shift: u32) -> impl Iterator<Item = io::Result<(i16, i16)>> {
@@ -909,7 +908,7 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// TYP-C2: a read returns what it has; a pair split across two reads
+    /// A read returns what it has; a pair split across two reads
     /// is one pair, and only a file that ends in a half pair is an error.
     #[test]
     fn pairs_take_reads_of_any_length() {
@@ -933,7 +932,7 @@ mod tests {
         assert!(it.next().is_none());
     }
 
-    /// TYP-C2, STR-S8H: a range past the file's end is an error, not a
+    /// A range past the file's end is an error, not a
     /// panic in the spectrum's reads.
     #[test]
     fn a_range_past_the_file_is_an_error() {
@@ -1131,7 +1130,7 @@ mod tests {
         assert!(clipping_note(&r.level, Origin::Adc).is_none());
     }
 
-    /// U2: the AD9361's data-port test modes (BIST tone, PRBS, its
+    /// The AD9361's data-port test modes (BIST tone, PRBS, its
     /// loopback) reach the host as source "radio" but are no antenna
     /// signal: digital values, which sit at the rails by design (PRBS
     /// words), so they are reported, never refused as an ADC's clipping.
@@ -1149,7 +1148,7 @@ mod tests {
         assert!(note.starts_with("AT THE RAILS"), "{note}");
     }
 
-    /// U3: every value exactly 0 is no level. An ADC's output always moves
+    /// Every value exactly 0 is no level. An ADC's output always moves
     /// by its own noise, so all zeros mean nothing drives the receive data
     /// port (the AD9361's loopback with nothing transmitted); "rms -200
     /// dBFS" was a log(0) clamp, and its gain advice wrong.
@@ -1282,7 +1281,7 @@ mod tests {
         assert!(r1.tone.unwrap().share > 0.99);
     }
 
-    /// U11: SNR, SINAD, SFDR and ENOB are a converter's figures for one
+    /// SNR, SINAD, SFDR and ENOB are a converter's figures for one
     /// tone over its noise; a signal of several carriers has none (a GSM
     /// band read "ENOB 3.02"). Four equal carriers: their strongest holds a
     /// quarter of the power, and no converter figure is given.
@@ -1308,7 +1307,7 @@ mod tests {
         assert!(findings(&analyze(&one, 1e6, 4096).unwrap(), Origin::Adc).iter().any(|x| x.starts_with("TONE")));
     }
 
-    /// U15: rf_tone's peak columns were NaN at every gain: a tone 20 dB
+    /// rf_tone's peak columns were NaN at every gain: a tone 20 dB
     /// over the floor bin is no TONE (TONE_DB) but is still the strongest
     /// component, at its frequency and level.
     #[test]
@@ -1321,7 +1320,7 @@ mod tests {
         assert!((dbfs - dsp::dbfs(30.0 * 30.0)).abs() < 1.0, "{dbfs} dBFS, the tone {}", dsp::dbfs(900.0));
     }
 
-    /// U32: the AD9361's test tone at rate/32 was reported "floor -186.5
+    /// The AD9361's test tone at rate/32 was reported "floor -186.5
     /// dBFS per bin = -200.0 dBFS/Hz" beside SNR 67.8 dB: it repeats every
     /// 32 samples, its rounding error with it, so the bins between its
     /// harmonics hold only the FFT's rounding. That is no floor, and says
@@ -1347,7 +1346,7 @@ mod tests {
         assert!(matches!(analyze(&aperiodic, 30.72e6, 4096).unwrap().floor, Floor::Measured { .. }));
     }
 
-    /// U11's reach: b210-plot's report gave "SNR -13.7 dB, SFDR 2.1 dBc,
+    /// The same for a strong tone: b210-plot's report gave "SNR -13.7 dB, SFDR 2.1 dBc,
     /// ENOB 6.88" for a -57 dBFS interferer in a wideband 2 m capture. A
     /// tone 37 dB over the floor bin but holding a quarter of the power is
     /// a TONE with no figures at all, so no report can print any.
@@ -1443,7 +1442,7 @@ mod tests {
         fs.iter().any(|f| f.starts_with("RECEIVER NOISE ONLY"))
     }
 
-    /// U51: n78 at gain 60 was the receiver's noise alone (rms = the floor
+    /// n78 at gain 60 was the receiver's noise alone (rms = the floor
     /// over the band to 0.6 dB, the spectrum flat), and the only finding
     /// was "NO TONE". Noise alone is called that.
     #[test]
@@ -1507,7 +1506,7 @@ mod tests {
         re.iter().zip(&im).flat_map(|(r, i)| [*r as f64 / frames as f64, -*i as f64 / frames as f64]).collect()
     }
 
-    /// U51 on the board: receiver noise alone (4.4, 4.7 and 5.0 GHz, gain
+    /// On the board: receiver noise alone (4.4, 4.7 and 5.0 GHz, gain
     /// 60, nothing received) was never called that. The rule compared
     /// the band with its median: the receiver's own shape (3 dB up at the
     /// edges, 2 dB at DC's sides) put its power 0.3 .. 0.4 dB over that,
@@ -1548,7 +1547,7 @@ mod tests {
         }
     }
 
-    /// U51: a 10 MHz OFDM-like block 10 dB above the floor's density is a
+    /// A 10 MHz OFDM-like block 10 dB above the floor's density is a
     /// signal over the noise, not noise alone; so is a burst that fills
     /// the band (a TDD downlink) - as flat as noise in frequency, it is
     /// told apart by its power over time.

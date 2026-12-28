@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! What `b210 capture` writes beside each channel's file is SigMF (U31, H4):
+//! What `b210 capture` writes beside each channel's file is SigMF:
 //! valid against SigMF's own schema (tests/sigmf/, vendored with its URL and
-//! hash), its namespace declared (U57), and read back by `capture::read_meta`.
+//! hash), its namespace declared, and read back by `capture::read_meta`.
 
 use b210::capture::{self, B210, Meta};
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ fn a_capture_writes_sigmf_valid_against_the_schema() {
     assert_eq!(back, Some(radio()));
     // the reader returns the codes written, exactly
     assert_eq!(capture::read_range(&data, 0, 4096, capture::shift_of(back.as_ref())).unwrap().into_vec(), codes);
-    // B210_SIGMF_KEEP=DIR keeps the recording, for sigmf-python (evidence)
+    // B210_SIGMF_KEEP=DIR keeps the recording, for a check with sigmf-python
     if let Ok(keep) = std::env::var("B210_SIGMF_KEEP") {
         for f in ["x_ch1.raw", "x_ch1.sigmf-meta"] { std::fs::copy(d.join(f), Path::new(&keep).join(f)).unwrap(); }
     }
@@ -78,7 +78,7 @@ fn the_schema_check_rejects_invalid_metadata() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// U57: every b210: key the writer can produce is described in the
+/// Every b210: key the writer can produce is described in the
 /// extension's file, and the file describes no key that is never written.
 #[test]
 fn the_namespace_is_declared_and_every_field_described() {

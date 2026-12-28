@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use crate::sample::{Codes, ADC_BITS};
 
-/// A code as the file holds it: left-justified (U56), full scale +-32768.
+/// A code as the file holds it: left-justified, full scale +-32768.
 pub fn to_file(code: i16) -> i16 {
     code << (16 - ADC_BITS)
 }
@@ -267,7 +267,7 @@ pub fn channel_path(prefix: &Path, c: usize) -> PathBuf {
 /// `count` sample times of the channel starting at `first`, read in place
 /// and shifted right by `shift` (`shift_of`) into 12-bit codes: `b210-plot`
 /// needs only its selected interval, not the whole channel. The range and
-/// the codes are checked here, once (TYP-B5): a bare file (shift 0) of
+/// the codes are checked here, once: a bare file (shift 0) of
 /// values that are no codes is an error, not a panic in a histogram.
 pub fn read_range(path: &Path, first: usize, count: usize, shift: u32) -> io::Result<Codes> {
     use std::io::{Seek, SeekFrom};
@@ -327,7 +327,7 @@ mod tests {
         let p = dir.join("x_ch0.raw");
         std::fs::write(&p, [1i16, -2, 300, -4000].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
         assert_eq!(*read_range(&p, 0, 1, 0).unwrap(), [1, -2]);
-        // TYP-B5: a bare file's value that is no code is refused where it is read
+        // a bare file's value that is no code is refused where it is read
         let e = read_range(&p, 0, 2, 0).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert!(e.to_string().ends_with("sample time 1: value -4000 at index 3 is no 12-bit code, expected -2048 to 2047"), "{e}");

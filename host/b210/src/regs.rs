@@ -15,7 +15,7 @@
 /// decodes (an address not in it reads 0 and takes no write). The
 /// constructor is private: a register is a constant below or
 /// `FpgaReg::mapped`, so an operation never names an address the image
-/// ignores (h6-design.md 1.5).
+/// ignores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FpgaReg(u16);
 
@@ -531,7 +531,7 @@ pub fn median<const N: usize>(mut v: [MeasuredKsps; N]) -> MeasuredKsps {
 
 /// Whether a measured rate is the configured `want` (Hz): within 2 counts
 /// (1 kS/s each, the window's edges) and 100 ppm (the two crystals).
-/// `board::settled_rate` waits for it (TYP-E2: the settle predicate alone).
+/// `board::settled_rate` waits for it (the settle predicate alone).
 pub fn rate_agrees(got: MeasuredKsps, want: f64) -> bool {
     (got.0 as f64 * 1e3 - want).abs() <= 2e3 + 1e-4 * want
 }
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(median([K(61441)]), K(61441));
     }
 
-    /// The settle predicate (TYP-E2), at its edges: 2 counts plus 100 ppm.
+    /// The settle predicate, at its edges: 2 counts plus 100 ppm.
     #[test]
     fn a_rate_agrees_within_two_counts_and_100_ppm() {
         use super::rate_agrees;
@@ -577,7 +577,7 @@ mod tests {
         assert!(!rate_agrees(K(114_689), 61.44e6) && !rate_agrees(K(0), 61.44e6));
     }
 
-    /// TYP-A2: RADIO's bits by name (PROTOCOL.md 6 row 0x030; regs.v
+    /// RADIO's bits by name (PROTOCOL.md 6 row 0x030; regs.v
     /// `resetb <= reg_wdata[0]; two <= reg_wdata[1]`).
     #[test]
     fn the_radio_register_is_resetb_and_the_port_mode() {
@@ -595,7 +595,7 @@ mod tests {
         assert!(v.contains("16'h030: begin resetb <= reg_wdata[0]; two <= reg_wdata[1]; end"));
     }
 
-    /// TYP-F4: STATUS's bits by name, as regs.v reads them.
+    /// STATUS's bits by name, as regs.v reads them.
     #[test]
     fn the_status_bits_are_regs_v_s() {
         use super::Status;
@@ -624,7 +624,7 @@ mod tests {
         assert!(v.contains("rx_source <= reg_wdata[1:0]"));
     }
 
-    /// TYP-B6: the counters by name; a rise across the wrap is the rise.
+    /// The counters by name; a rise across the wrap is the rise.
     #[test]
     fn counters_rise_mod_2_32() {
         use super::{Counters, EVENTS, RX_CDC_LOST};
@@ -664,9 +664,9 @@ mod tests {
         assert!(!Health::decode(std::array::from_fn(|i| if i == 1 { 0b110 } else { 0 })).rx_running);
     }
 
-    /// TYP-A1, STR-S3H: the register map is pure, a word to a value and
-    /// back: no sleeping, no clock, no bus (reading is `board`'s). STR-S11b:
-    /// the stream knows the port mode from here, not from the device.
+    /// The register map is pure, a word to a value and back: no
+    /// sleeping, no clock, no bus (reading is `board`'s). And the stream
+    /// knows the port mode from here, not from the device.
     #[test]
     fn the_register_map_is_pure() {
         let code = |file: &str| {

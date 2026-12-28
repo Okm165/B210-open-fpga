@@ -36,7 +36,7 @@ use crate::sample::Code12;
 
 /// In-place iterative radix-2 FFT, unnormalised (a DC input of A gives N A
 /// in bin 0), negative frequencies in the upper half; two slices of one
-/// power-of-two length, else `FftLen` and nothing changed (STR-S8H).
+/// power-of-two length, else `FftLen` and nothing changed.
 pub fn fft(re: &mut [f32], im: &mut [f32]) -> Result<(), FftLen> {
     let n = re.len();
     if !n.is_power_of_two() || im.len() != n {
@@ -222,7 +222,7 @@ pub struct Plan {
 impl Plan {
     /// `n` points, a power of two: another `n` is reduced to the largest
     /// power of two below it, at least 16, as `welch` reduces its `n`
-    /// (`Plan::n` says which; STR-S8H).
+    /// (`Plan::n` says which).
     pub fn new(n: usize) -> Plan {
         let n = 1usize << n.max(16).ilog2();
         let window = window(n);
@@ -358,7 +358,7 @@ mod tests {
         }).collect()
     }
 
-    /// STR-S8H: a size the transform cannot take is an error, the values
+    /// A size the transform cannot take is an error, the values
     /// untouched; a plan's size is a power of two (welch's rule).
     #[test]
     fn a_size_the_fft_cannot_take_is_refused() {
@@ -480,7 +480,7 @@ mod tests {
         assert!((peak_db - peak_bin_db()).abs() < 1e-3, "{peak_db} vs {}", peak_bin_db());
     }
 
-    /// U51's limits: the bins' correlations in power, summed, are
+    /// The noise rule's limits: the bins' correlations in power, summed, are
     /// `noise_bins` (3.67), not 1 / the peak bin's share (2.63, which the
     /// first rule used).
     #[test]

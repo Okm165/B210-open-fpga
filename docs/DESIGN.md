@@ -198,9 +198,12 @@ src/
   config.rs       the TOML schema, its limits, and the ordered operations from one state to another
   device.rs       the AD9361 on the board: its Bus over the FPGA's operations (a failed command never resent), the RESETB bring-up, a configuration applied, down after any error, the transmitter muted
   fake.rs         tests only: the FX3 and the FPGA as a model (registers, rx_ctrl, the AD9361's registers and PLL locks) with faults injected
-  ad9361/         the AD9361 driver over a Bus of SPI, WAIT, POLL, and the chip's limits (mod.rs), UHD's tables (tables.rs), a recording Bus for tests (mock.rs)
+  ad9361/         the AD9361 driver over a Bus of SPI, WAIT, POLL, and the chip's limits (mod.rs), UHD's tables (tables.rs), what a configuration sets as register words and its readback (target.rs), a recording Bus for tests (mock.rs)
+  units.rs        the typed quantities: whole hertz, rates, bandwidths, gain index, attenuation, channels, each built only in its range
+  sample.rs       the converter's 12-bit codes, I/Q pairs of them, and the channels a stream carries
+  prbs.rs         the AD9361's BIST pseudo-random sequence, checked against what the chip must have sent
   dsp.rs          spectra: window, scaling, Welch averaging, dBFS; the coherent test tone
-  capture.rs      one channel of I/Q on disk (i16 interleaved), per-channel files, the sidecar
+  capture.rs      one channel of I/Q on disk (i16 interleaved), per-channel files, their SigMF metadata
   quality.rs      signal quality: level, DC, I/Q balance, SNR, SINAD, SFDR, ENOB, findings
   bin/b210.rs     binary `b210`: load, state, read, write, monitor, rx-test, loop-test, capture
   bin/b210-plot.rs binary `b210-plot`: a capture's report, spectrum, waterfall, time, histogram, constellation in the terminal, and as PNG images (`--png`, with `--sheet` composing them into one image)
@@ -388,13 +391,13 @@ Each entry is a property the code relies on and the measurement behind it.
 - A stream that lost sample times is a splice and is not analysed.
   `capture` says whether the FPGA announced the drop (OVERFLOW headers:
   the host fell behind) or not (the data path lost it), writes the count
-  into the sidecar and exits 1; `b210-plot` marks such a file SPLICE.
+  into the SigMF metadata (`b210:lost`) and exits 1; `b210-plot` marks such a file SPLICE.
 - A capture is `seconds x rate` sample times counted from its first
   packet, not a stretch of wall time: the stream's start (the endpoint
   flush alone waited up to 100 ms) otherwise shortens the record. 0.1 s at
   61.44 MS/s kept 16,368 of 6,144,000 sample times by the clock, and
   keeps exactly 6,144,000 now.
-- The rate in the sidecar is the median of 7 one-millisecond windows
+- The rate in the metadata is the median of 7 one-millisecond windows
   (`board::sample_rate`). One window read 61,441 kS/s for 61.44 MS/s:
   16 ppm wrong in every frequency computed from the file.
 - The disk never stops the radio. The rx loop queues up to 1 GiB of

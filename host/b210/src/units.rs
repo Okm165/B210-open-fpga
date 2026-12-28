@@ -8,7 +8,7 @@
 //! in the driver's UHD-parity arithmetic and in measurements.
 //!
 //! Each type's text is what a reader writes: "2.45 GHz", "800 kHz",
-//! "55.5 dB", not raw floats or Rust syntax (U24): `hz` and `quantity`,
+//! "55.5 dB", not raw floats or Rust syntax: `hz` and `quantity`,
 //! which the types' `Display` use.
 //!
 //! The ranges are the chip's, with their sources at the constants
@@ -258,7 +258,7 @@ pub struct PollMs(pub u8);
 /// An rx gain: the index into the AD9361's full gain table, 0 ..= 76 (UG-570
 /// p. 37-38; UHD get_gain_range("RX") = 0 .. 76 step 1). **An index, not
 /// dB:** its nominal dB depends on the gain table's band, about i - 3 below
-/// 1.3 GHz, i - 5 for 1.3 .. 4 GHz, i - 14 above 4 GHz (theory-ad9361 3.1);
+/// 1.3 GHz, i - 5 for 1.3 .. 4 GHz, i - 14 above 4 GHz;
 /// a step is 1 dB, so index and dB agree in steps, and the configuration's
 /// key is `rx.chN.gain_db` (as UHD's `set_gain` names it). Registers 0x109
 /// (rx1) and 0x10C (rx2), bits 6:0.

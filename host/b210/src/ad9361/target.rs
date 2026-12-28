@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What a configuration sets, as register words, and what the registers
-//! hold, decoded: two pure values (h6-design 3.1). `Target::of(cfg)` is the
+//! hold, decoded: two pure values. `Target::of(cfg)` is the
 //! end state a configuration's `apply` leaves, from any state before it;
-//! `Readback::decode` reads the same words back from register values. Law
-//! L2: after `apply(cfg)` the registers read back as `Target::of(cfg)`
+//! `Readback::decode` reads the same words back from register values.
+//! After `apply(cfg)` the registers read back as `Target::of(cfg)`
 //! (`Readback::seen_as`). Neither is the SPI sequence, which stays the
 //! driver's (UHD's order and f64 arithmetic, pinned by the golden traces):
 //! `Target` is built from the deciders the sequence uses (`RfWords::for_lo`,
 //! `BbWords::for_adc`, the rate bands of `filters`), so the two cannot
-//! disagree on a word without L2 failing.
+//! disagree on a word without that failing.
 //!
 //! The bandwidth registers are not here: they hold calibration results,
 //! not words a configuration names.
@@ -41,7 +41,7 @@ pub struct Target {
     /// The chip's input and output ports (0x004 bits 5:0 and 6), as bands.
     pub rx_port: Option<RxBand>,
     pub tx_port: Option<TxBand>,
-    /// The FPGA's band-select switches (BANDS): the same bands (law L3f).
+    /// The FPGA's band-select switches (BANDS): the same bands.
     pub switch_rx: Option<RxBand>,
     pub switch_tx: Option<TxBand>,
     /// The FPGA's RADIO: out of reset, the data port in the configuration's
@@ -170,7 +170,7 @@ impl Readback {
     }
 
     /// What `t` sets, as these registers hold it: `Some(t)` exactly when
-    /// they hold every value `t` sets (law L2). None: the BBPLL words do
+    /// they hold every value `t` sets. None: the BBPLL words do
     /// not decode.
     pub fn seen_as(&self, t: &Target) -> Option<Target> {
         Some(Target {
@@ -207,7 +207,7 @@ mod tests {
             .collect()
     }
 
-    /// Law L3b: words <-> registers. For valid words (nfrac below the
+    /// Words <-> registers. For valid words (nfrac below the
     /// modulus, k in range, nint as the PLL takes it) decode(encode(w)) =
     /// w, and the registers read back give exactly what the words reach;
     /// words this driver never writes do not decode.
@@ -263,7 +263,7 @@ mod tests {
         }
     }
 
-    /// Law L3d: what the words reach is within half a step of the request,
+    /// What the words reach is within half a step of the request,
     /// exactly (rationals; a tie reaches the upper words). LOs: 70 MHz,
     /// 6 GHz, every divider's octave edge +-2 Hz and a spread; ADC clocks of
     /// every whole-hertz rate band edge and a spread of rates.

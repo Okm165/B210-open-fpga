@@ -120,8 +120,8 @@ impl std::ops::Deref for Codes {
 }
 
 /// The channels a stream carries: the data port's, channel 0 alone in 1R1T
-/// or both in 2R2T. "No channel" and "channel 1 alone" are no stream
-/// (ledger K8, HDR-1), unlike the wire's `Channels`, which is read from the
+/// or both in 2R2T. "No channel" and "channel 1 alone" are no stream,
+/// unlike the wire's `Channels`, which is read from the
 /// device and holds whatever it sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StreamChannels {
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(OutOfRange { index: 2, value: 3000 }.to_string(), "value 3000 at index 2 is no 12-bit code, expected -2048 to 2047");
     }
 
-    /// K8, HDR-1: a stream's channels are channel 0 or both; the wire's
+    /// A stream's channels are channel 0 or both; the wire's
     /// other two masks are no stream.
     #[test]
     fn a_stream_carries_channel_0_or_both() {

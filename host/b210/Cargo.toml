@@ -4,13 +4,14 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Driver for the B210 board running this repository's FPGA image"
+repository.workspace = true
+description = "Host driver and tools for the B210-Kintex-7 (USRP B210-compatible) SDR running the B210-open-fpga image, without UHD"
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
-# deflate for b210-plot's PNG files (pure Rust; U38: stored blocks made every 800 x 224 view 179 502 bytes)
+# deflate for b210-plot's PNG files (pure Rust; stored blocks made every 800 x 224 view 179 502 bytes)
 miniz_oxide = "0.9"
 nusb = "0.2"
 serde = { version = "1", features = ["derive"] }

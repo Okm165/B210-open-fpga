@@ -28,8 +28,8 @@ enables low and the RF switches in their off state (`fpga/rtl/b210.v`), so
 nothing is transmitted from the antenna ports.
 
 Not built: transmission over the air, per-burst antenna switching (ATR), an
-external 10 MHz reference (the ADF4001 is never programmed; the 40 MHz TCXO
-runs free), PPS. The host has been run on Linux only. The board must be on a
+external 10 MHz reference (the ADF4001 is set up as UHD sets it for the
+internal reference; the 40 MHz TCXO runs free), PPS. The host has been run on Linux only. The board must be on a
 USB 3 (SuperSpeed) port: on USB 2 the FX3 firmware's buffers are too small
 for this protocol.
 
@@ -43,7 +43,9 @@ What is checked, and how:
 - **On one board** (`docs/DESIGN.md`, "Measured on the board"): lossless
   streaming, the AD9361 data-port timing (BIST tone and PRBS), the gains,
   the capture path. These are measurements on one board at room
-  temperature, not guarantees.
+  temperature, not guarantees. `just usage` runs every tool and example on
+  a connected board, each step against the output it must show
+  (`just usage --tx` also transmits).
 - **Timing** comes from nextpnr's report, which does not time the I/O
   registers (IDDR/ODDR/IDELAY) or honour set_max_delay. `scripts/build.sh`
   checks the clock-domain crossings separately; the margins of the pin
@@ -60,8 +62,9 @@ What is checked, and how:
 | the mutation campaign (`just mutate`) | python3, besides the test requirements |
 | regenerating the golden traces (`just golden`) | g++ and the boost headers, after `just setup` |
 
-Without systemd-logind, give the board to a group instead: the rule in the
-justfile with `GROUP="plugdev", MODE="0660"` in place of `TAG+="uaccess"`.
+Without systemd-logind, give the board to a group instead: `just udev GROUP`
+(for example `just udev plugdev`) writes the rule with `GROUP="GROUP",
+MODE="0660"` in place of `TAG+="uaccess"`.
 
 ## Without a board: the tests
 
@@ -142,7 +145,8 @@ b210-plot FILE [--view ...] [--fft N] [--lo HZ] [--hi HZ] [--png PREFIX [--sheet
   (`b210-radio apply host/b210/examples/config.toml`, a TOML of radio state:
   rate, LO, bandwidth, gains), or a stream stops with "no sample clock".
 - `capture` writes exactly `--seconds` x rate sample times as interleaved
-  i16 I/Q, one file per channel plus a `.toml` sidecar any tool can read.
+  i16 I/Q, one file per channel, each with its SigMF metadata
+  (`.sigmf-meta`; the `b210` namespace is `host/b210/sigmf/b210.sigmf-ext.md`).
   It refuses a radio stream whose ADC saturated and refuses to analyse a
   stream that lost sample times (a splice); a digital source (`pattern`,
   `loopback`) is checked bit for bit instead.
