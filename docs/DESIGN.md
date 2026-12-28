@@ -85,7 +85,12 @@ way in.
   hash, the commit (a dirty tree is marked), the tool and chipdb hashes,
   the CDC lint's verdict, and the timing sign-off: Fmax per clock against
   its constraint and the two crossing bounds. A timing claim cites it, never a log in
-  build/fpga/logs/, which an earlier attempt may have left.
+  build/fpga/logs/, which an earlier attempt may have left. Its `protocol`,
+  `build` and `commit` lines are the identity the image reports, from the
+  parameters the build passed; `image::FpgaImage::open` checks the image's
+  SHA-256 and protocol against them before a load, `Board::load` the
+  identity after (a record older than the build and commit lines is checked
+  for what it has).
 
 Clocks (`b210.v`): one MMCM from the 40 MHz reference, VCO 1200 MHz:
 bus clock 100 MHz, IFCLK 100 MHz lagging it by 66 steps of 45 / 12
@@ -202,6 +207,7 @@ src/
   units.rs        the typed quantities: whole hertz, rates, bandwidths, gain index, attenuation, channels, each built only in its range
   sample.rs       the converter's 12-bit codes, I/Q pairs of them, and the channels a stream carries
   prbs.rs         the AD9361's BIST pseudo-random sequence, checked against what the chip must have sent
+  image.rs        an FPGA image and its build record: the SHA-256 and protocol checked before a load, the identity after
   dsp.rs          spectra: window, scaling, Welch averaging, dBFS; the coherent test tone
   capture.rs      one channel of I/Q on disk (i16 interleaved), per-channel files, their SigMF metadata
   quality.rs      signal quality: level, DC, I/Q balance, SNR, SINAD, SFDR, ENOB, findings

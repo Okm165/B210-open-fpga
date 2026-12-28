@@ -95,7 +95,14 @@ building and testing need no network: the containers run with `--network=none`.
 The build record (`build/fpga/b210.txt`) states what the image was built
 from: the image's SHA-256, the commit (and whether the tree was dirty), the
 nextpnr revision and hashes, the database revision and its patch, the Yosys
-version, the settings file's hash, and the timing per clock and crossing.
+version, the settings file's hash, the timing per clock and crossing, and the
+identity the image reports (protocol, build, commit;
+`scripts/build.sh --identity` prints those lines for the tree without
+building). `b210 load` reads the record beside the image (`NAME.txt` for
+`NAME.bin`): an image whose SHA-256 is not the record's, or built for another
+protocol, is refused before the board is touched, and a loaded image that
+reports another identity than the record's is refused after. An image with
+no record is loaded unchecked.
 
 After a power-up the FX3 is in its ROM bootloader (04b4:00f3); `b210 load`
 then first loads Ettus's stock FX3 firmware (`--firmware FILE.hex`, which

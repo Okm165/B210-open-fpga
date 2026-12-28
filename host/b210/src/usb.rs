@@ -237,6 +237,11 @@ pub enum Error {
     #[error("the FPGA image speaks protocol {image}, this host speaks {host}: load the matching image with \
              `b210 load IMAGE` (image build {build}, commit {commit:08x})")]
     Protocol { image: u16, build: u16, commit: u32, host: u16 },
+    /// Loading: the loaded image reports another identity than its build
+    /// record (`image::FpgaImage`) gives it.
+    #[error("the image loaded reports {loaded}, but its record {} says {recorded}: not the image the record \
+             describes", record.display())]
+    NotRecorded { loaded: crate::board::Image, record: PathBuf, recorded: crate::image::Recorded },
     #[error("command {sequence} returned {got} results for {want} operations")]
     ReplyCount { sequence: u16, got: usize, want: usize },
     #[error("a transport returned {got} results for {want} operations")]
@@ -1205,7 +1210,7 @@ pub fn parse_hex(text: &str) -> std::result::Result<FirmwareImage, HexError> {
 /// nothing else in the dependency tree computes SHA-256, the pin in
 /// scripts/env.sh is a SHA-256 (so a weaker or different hash cannot check
 /// it), and a hand-written SHA-256 would be unreviewed crypto code.
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }

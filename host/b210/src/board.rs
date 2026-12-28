@@ -35,6 +35,7 @@
 use crate::ad9361::{self, DataPortDelays, Test};
 use crate::config::{Change, RadioConfig};
 use crate::device::{self, Device, PollRecord, Probe, Stats};
+use crate::image::FpgaImage;
 use crate::proto::{Event, Header, Op};
 use crate::regs::{self, PortMode, RadioReg, RxSource};
 use crate::sample::StreamChannels;
@@ -329,17 +330,26 @@ impl<T: Transport> Board<T, Unidentified> {
         }
     }
 
-    /// Load an FPGA image, start the bus, wait until the image answers
-    /// (`Ctrl::sync`, reading its id) and identify it (an image of another
-    /// protocol is loaded, but refused: the board comes back unidentified).
+    /// Load an FPGA image ([`FpgaImage::open`] checked it against its
+    /// record), start the bus, wait until the image answers (`Ctrl::sync`,
+    /// reading its id) and identify it. An image of another protocol, or
+    /// whose identity is not its record's ([`usb::Error::NotRecorded`]), is
+    /// loaded, but refused: the board comes back unidentified.
     // the board comes back by value, as `Device::bring_up` gives back its
     // transport: no Box on the rare path
     #[allow(clippy::result_large_err)]
-    pub fn load(mut self, image: &[u8]) -> Result<Board<T>, (usb::Error, Self)> {
-        let loaded = self.ctrl.load_fpga(image).and_then(|_| self.ctrl.sync(Op::Read { addr: regs::ID }));
-        match loaded {
-            Ok(_) => self.identify(),
-            Err(e) => Err((e, self)),
+    pub fn load(mut self, image: &FpgaImage) -> Result<Board<T>, (usb::Error, Self)> {
+        let loaded = self.ctrl.load_fpga(image.bytes()).and_then(|_| self.ctrl.sync(Op::Read { addr: regs::ID }));
+        if let Err(e) = loaded {
+            return Err((e, self));
+        }
+        let board = self.identify()?;
+        match image.record() {
+            Some(r) if !r.identity.agrees(&board.image()) => {
+                let e = usb::Error::NotRecorded { loaded: board.image(), record: r.path.clone(), recorded: r.identity };
+                Err((e, board.with_state(Unidentified)))
+            }
+            _ => Ok(board),
         }
     }
 
@@ -1642,12 +1652,43 @@ mod tests {
         // loading an image identifies the one loaded
         let (link, h) = fake::link(Faults { version: 1 << 16, ..Faults::default() }, DEPTH);
         let b = Board::unidentified(link).unwrap();
-        let Err((e, b)) = b.load(&[0; 64]) else { panic!("a protocol-1 image accepted after its load") };
+        let Err((e, b)) = b.load(&unrecorded(64)) else { panic!("a protocol-1 image accepted after its load") };
         assert!(e.to_string().contains("speaks protocol 1, this host speaks 2"), "{e}");
         // refused, the board comes back unidentified, and loads again
         m(&h).faults.version = (regs::PROTOCOL_VERSION as u32) << 16 | 9;
-        let Ok(b) = b.load(&[0; 64]) else { panic!("this host's protocol refused") };
+        let Ok(b) = b.load(&unrecorded(64)) else { panic!("this host's protocol refused") };
         assert_eq!((b.image().protocol, b.image().build), (regs::PROTOCOL_VERSION, 9));
+    }
+
+    /// An image with no record beside it: nothing to check it against.
+    fn unrecorded(n: usize) -> FpgaImage {
+        FpgaImage::checked("t.bin".into(), vec![0; n], None).unwrap()
+    }
+
+    /// An image whose record gives it `build` and `commit` (protocol 2).
+    fn recorded(build: u16, commit: &str) -> FpgaImage {
+        let bytes = vec![0; 64];
+        let record = format!("image    {}\nprotocol 2 (PROTOCOL_VERSION)\nbuild    {build} (BUILD_NUMBER)\n\
+                              commit   {commit} (BUILD_COMMIT)\n", usb::sha256_hex(&bytes));
+        FpgaImage::checked("t.bin".into(), bytes, Some(("t.txt".into(), record))).unwrap()
+    }
+
+    /// The loaded image is the one its record describes, or the board is
+    /// refused: another build or commit than the record's (the fake's
+    /// image is build 9, commit 0744100e).
+    #[test]
+    fn a_loaded_image_is_the_one_its_record_describes() {
+        let (link, _h) = fake::link(Faults { version: (regs::PROTOCOL_VERSION as u32) << 16 | 9, ..Faults::default() }, DEPTH);
+        let mut b = Board::unidentified(link).unwrap();
+        for (build, commit) in [(10, "0744100e"), (9, "0744100f")] {
+            let Err((e, back)) = b.load(&recorded(build, commit)) else { panic!("build {build} commit {commit} accepted") };
+            assert_eq!(e.to_string(), format!("the image loaded reports protocol 2, build 9, commit 0744100e, but its \
+                                               record t.txt says protocol 2, build {build}, commit {commit}: not the \
+                                               image the record describes"));
+            b = back;
+        }
+        let Ok(b) = b.load(&recorded(9, "0744100e")) else { panic!("the recorded image refused") };
+        assert_eq!(b.image().to_string(), "protocol 2, build 9, commit 0744100e");
     }
 
     /// `bring_up` takes the configuration, so no radio is
@@ -1754,7 +1795,7 @@ mod tests {
         // the first three commands after the load go unanswered
         let (link, h) = fake::link(Faults { drop_results: vec![1, 2, 3], ..Faults::default() }, DEPTH);
         let Ok(b) = Board::unidentified(link) else { panic!() };
-        let Ok(b) = b.load(&[0; 1500]) else { panic!("the load") };
+        let Ok(b) = b.load(&unrecorded(1500)) else { panic!("the load") };
         assert_eq!(b.image().protocol, regs::PROTOCOL_VERSION);
         let m = m(&h);
         assert_eq!(m.commands.len(), 5, "three tries unanswered, the fourth answered, then one identifying the image");

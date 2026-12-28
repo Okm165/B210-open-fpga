@@ -21,6 +21,7 @@ use anyhow::{bail, Context, Result};
 use b210::ad9361::Test;
 use b210::board::{self, Board, Rx};
 use b210::dsp::TestTone;
+use b210::image::FpgaImage;
 use b210::proto::{self, Format};
 use b210::regs::{self, rx_source, Counters, RxSource};
 use b210::sample::{self, StreamChannels};
@@ -268,7 +269,7 @@ mod tests {
     /// such file or directory": the file, not the next step.
     #[test]
     fn a_missing_image_says_what_makes_one() {
-        let e = format!("{:#}", read_image(std::path::Path::new("build/fpga/b210.bin")).unwrap_err());
+        let e = format!("{:#}", anyhow::Error::from(FpgaImage::open(std::path::Path::new("build/fpga/b210.bin")).unwrap_err()));
         assert!(e.contains("build/fpga/b210.bin") && e.contains("just build") && e.contains("just load PATH"), "{e}");
     }
 
@@ -504,19 +505,16 @@ fn main() -> Result<()> {
 
 /// `b210 load`: from the FX3 bootloader or a running firmware to a running
 /// FPGA image, each step printed with its duration.
-/// An FPGA image's bytes; a missing one says what makes one.
-fn read_image(image: &std::path::Path) -> Result<Vec<u8>> {
-    std::fs::read(image).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => anyhow::anyhow!(
-            "no FPGA image at {}: `just build` makes build/fpga/b210.bin from fpga/rtl; to load another, give its \
-             path (`just load PATH`, `b210 load PATH`)", image.display()),
-        _ => anyhow::Error::new(e).context(image.display().to_string()),
-    })
-}
-
 fn load(image: &std::path::Path, setup: &Setup) -> Result<()> {
-    // Read the image first: a wrong path fails before the board is touched.
-    let bytes = read_image(image)?;
+    // Read the image and check it against its record first: a wrong path,
+    // or an image its record does not describe, fails before the board is
+    // touched.
+    let image = FpgaImage::open(image)?;
+    match image.record() {
+        Some(r) => println!("FPGA image: {}, SHA-256 as its record {} says; built as {}", image.path().display(),
+                            r.path.display(), r.identity),
+        None => println!("FPGA image: {}, no record beside it: loaded unchecked", image.path().display()),
+    }
     match usb::on_bus()? {
         OnBus::Running => println!("FX3 firmware: already running ({:04x}:{:04x})", usb::VID, usb::PID),
         OnBus::Bootloader(boot) => {
@@ -549,8 +547,9 @@ fn load(image: &std::path::Path, setup: &Setup) -> Result<()> {
     }
     let start = Instant::now();
     // identified once loaded: refused if not this project's or protocol
-    let i = board.load(&bytes).map_err(|(e, _)| e)?.image();
-    println!("loaded {} ({} bytes) in {:.1} s; {i}", image.display(), bytes.len(), start.elapsed().as_secs_f64());
+    let i = board.load(&image).map_err(|(e, _)| e)?.image();
+    println!("loaded {} ({} bytes) in {:.1} s; {i}{}", image.path().display(), image.bytes().len(),
+             start.elapsed().as_secs_f64(), if image.record().is_some() { ", as its record says" } else { "" });
     Ok(())
 }
 

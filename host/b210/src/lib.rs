@@ -42,6 +42,7 @@ pub mod ad9361;
 pub mod board;
 pub mod device;
 pub mod dsp;
+pub mod image;
 pub mod capture;
 pub mod quality;
 pub mod prbs;
