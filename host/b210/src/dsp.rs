@@ -515,4 +515,78 @@ mod tests {
         let s = welch(&[0; 4096], 256, 1e6, 4).unwrap();
         assert!(s.power.iter().all(|p| *p == 0.0) && dbfs(0.0) == -200.0);
     }
+
+    // -- the transform against its definition ------------------------------
+
+    /// X_k = sum_t x_t exp(-2 pi i k t / n), in f64, term by term.
+    fn dft(re: &[f64], im: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let n = re.len();
+        (0..n).map(|k| (0..n).fold((0.0, 0.0), |(a, b), t| {
+            let p = -2.0 * std::f64::consts::PI * ((k * t) % n) as f64 / n as f64;
+            (a + re[t] * p.cos() - im[t] * p.sin(), b + re[t] * p.sin() + im[t] * p.cos())
+        })).unzip()
+    }
+
+    /// Codes from a fixed sequence, every value -2048 ..= 2047.
+    fn codes(n: usize, seed: u64) -> Vec<i16> {
+        let mut x = seed | 1;
+        (0..n).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 52) as i16 - 2048
+        }).collect()
+    }
+
+    /// The root of the summed squared differences over the root of the
+    /// summed squares of `want`.
+    fn relative(got: impl Iterator<Item = f64>, want: impl Iterator<Item = f64>) -> f64 {
+        let (d, w) = got.zip(want).fold((0.0, 0.0), |(d, w), (g, x)| (d + (g - x).powi(2), w + x * x));
+        (d / w).sqrt()
+    }
+
+    /// The fast transform is the transform: for every size up to 2048
+    /// points, within f32 rounding, which grows with the stages.
+    #[test]
+    fn the_fft_is_the_dft() {
+        for stages in 0..=11 {
+            let n = 1usize << stages;
+            for seed in [1, 0x5EED] {
+                let x = codes(2 * n, seed + stages as u64);
+                let (re0, im0): (Vec<f64>, Vec<f64>) = x.chunks(2).map(|p| (f64::from(p[0]), f64::from(p[1]))).unzip();
+                let (want_re, want_im) = dft(&re0, &im0);
+                let (mut re, mut im): (Vec<f32>, Vec<f32>) = re0.iter().zip(&im0).map(|(a, b)| (*a as f32, *b as f32)).unzip();
+                fft(&mut re, &mut im).unwrap();
+                let err = relative(re.iter().chain(&im).map(|v| f64::from(*v)), want_re.iter().chain(&want_im).copied());
+                // measured: 1.2e-7 at most, at 2048 points
+                assert!(err < 2e-7 * f64::from(stages + 1), "{n} points: {err:.2e}");
+            }
+        }
+    }
+
+    /// A plan's spectrum is the windowed transform's power, scaled and
+    /// shifted as the module header says: one segment, every bin.
+    #[test]
+    fn a_plans_spectrum_is_the_windowed_dft() {
+        for stages in [4, 7, 10] {
+            let plan = Plan::new(1 << stages);
+            let n = plan.n();
+            let x = codes(2 * n, 7 + stages as u64);
+            let sp = plan.welch_read(n, 1e6, 1, |start, seg| seg.copy_from_slice(&x[2 * start..2 * start + seg.len()]));
+            let w = window(n);
+            let (re, im): (Vec<f64>, Vec<f64>) = x.chunks(2).zip(&w)
+                .map(|(p, w)| (f64::from(p[0]) * f64::from(*w), f64::from(p[1]) * f64::from(*w))).unzip();
+            let (xr, xi) = dft(&re, &im);
+            let scale = 1.0 / (n as f64 * w.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>());
+            let want: Vec<f64> = (0..n).map(|i| {
+                let k = (i + n / 2) % n; // bin i holds frequency i - n/2
+                (xr[k].powi(2) + xi[k].powi(2)) * scale
+            }).collect();
+            let err = relative(sp.power.iter().copied(), want.iter().copied());
+            // measured: 1.5e-7 at most, at 1024 points
+            assert!(err < 4e-7 * f64::from(stages + 1), "{n} points: {err:.2e}");
+            assert_eq!(sp.segments, 1);
+        }
+    }
+
 }

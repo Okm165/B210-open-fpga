@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result, bail};
 use b210::ad9361::{self, AdReg, Test};
+use b210::ad9361::diag::{poll_name, Status, STATUS_REGS};
 use b210::board::{Board, Progress, Radio};
 use b210::config::{Change, RadioConfig};
 use b210::device::{self, PollRecord, Probe, Stats};
@@ -225,46 +226,11 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// BBPLL lock (0x05E bit 7), rx and tx RF PLL lock (0x247, 0x287 bit 1),
-/// ENSM state (0x017 bits 3:0), calibrations running (0x016).
-const STATUS_REGS: [AdReg; 5] = [AdReg::new(0x05E), AdReg::new(0x247), AdReg::new(0x287), AdReg::new(0x017), AdReg::new(0x016)];
-
 /// The chip as it is after an error (its registers as read), for
 /// diagnosis.
 fn print_status_after_error<E>(read: std::result::Result<[u8; 5], E>) {
     if let Ok(v) = read {
-        println!("after the error: {}", status_line(v));
-    }
-}
-
-fn status_line([bb, rx, tx, ensm, cal]: [u8; 5]) -> String {
-    let lock = |v: u8, bit: u8| if v & bit != 0 { "locked" } else { "UNLOCKED" };
-    format!(
-        "BBPLL {} ({bb:#04x}), rx PLL {} ({rx:#04x}), tx PLL {} ({tx:#04x}), ENSM {:#x}, cal {cal:#04x}",
-        lock(bb, 0x80), lock(rx, 0x02), lock(tx, 0x02), ensm & 0x0F
-    )
-}
-
-/// What a driver poll waits for.
-fn poll_name(p: &PollRecord) -> String {
-    let cal = |m: u8| match m {
-        0x01 => "BB DC offset cal",
-        0x02 => "RF DC offset cal",
-        0x10 => "TX quadrature cal",
-        0x20 => "RX quadrature cal",
-        0x40 => "TX BB filter cal",
-        0x80 => "RX BB filter cal",
-        _ => "cal",
-    };
-    match p.reg {
-        0x05E => "BBPLL lock".into(),
-        0x244 => "rx charge pump cal".into(),
-        0x284 => "tx charge pump cal".into(),
-        0x247 => "rx RF PLL lock".into(),
-        0x287 => "tx RF PLL lock".into(),
-        0x016 => cal(p.mask).into(),
-        0x017 => format!("ENSM state {:#x}", p.want),
-        r => format!("reg {r:#05x}"),
+        println!("after the error: {}", Status(v));
     }
 }
 
@@ -272,7 +238,7 @@ fn print_polls(polls: Vec<PollRecord>) {
     for p in polls {
         println!(
             "    poll {:<20} {:#05x} & {:#04x} == {:#04x} within {:>5} ms: {} (read {:#04x})",
-            poll_name(&p), p.reg, p.mask, p.want, p.ms, if p.ok { "ok" } else { "TIMEOUT" }, p.value
+            poll_name(p.reg, p.mask, p.want), p.reg, p.mask, p.want, p.ms, if p.ok { "ok" } else { "TIMEOUT" }, p.value
         );
     }
 }
@@ -296,7 +262,7 @@ fn summary(cfg: &RadioConfig, rate_read: f64, status: [u8; 5]) -> Vec<String> {
         lines.push(format!("applied {}", parts.iter().map(Change::to_string).collect::<Vec<_>>().join(", ")));
     }
     lines.push(format!("rate {} applied, {} read back from the chip's registers; {}", cfg.rate(),
-                       b210::units::hz(rate_read), status_line(status)));
+                       b210::units::hz(rate_read), Status(status)));
     lines
 }
 
@@ -332,7 +298,7 @@ fn apply(board: Board, old: Option<&RadioConfig>, new: &RadioConfig, verbose: bo
             if verbose { print_polls(p) }
             match probe.read(STATUS_REGS) {
                 Ok(status) if verbose => println!("  {:.1} ms, {} packets, {} operations; {}", took.as_secs_f64() * 1e3,
-                                                  stats.packets, stats.ops, status_line(status)),
+                                                  stats.packets, stats.ops, Status(status)),
                 Ok(_) => println!("bring-up {:.0} ms", took.as_secs_f64() * 1e3),
                 Err(e) => report.failed = Some(e),
             }
@@ -411,7 +377,7 @@ impl Report {
                      s.packets - self.last.packets, s.ops - self.last.ops);
             print_polls(p);
             match probe.read(STATUS_REGS) {
-                Ok(v) => println!("      {}", status_line(v)),
+                Ok(v) => println!("      {}", Status(v)),
                 Err(e) => self.failed = Some(e),
             }
         }

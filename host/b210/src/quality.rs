@@ -802,22 +802,15 @@ impl Origin {
 /// a transient, a run is the edge of a burst. A digital source reaches the
 /// rails by construction (the pattern spans every code): the note says so,
 /// with no gain advice.
-pub fn clipping_note(l: &Level, origin: Origin) -> Option<String> {
-    let run = if l.longest_clip == 1 { "1 sample time".to_string() } else { format!("{} sample times", l.longest_clip) };
+pub fn clipping_note(l: &Level, origin: Origin) -> Option<Finding> {
+    let (fraction, longest) = (l.clipped_fraction, l.longest_clip);
     if origin == Origin::Digital {
-        return (l.clipped_fraction > 0.0).then(|| format!("AT THE RAILS: {:.4}% of I/Q values sit at the code \
-            limits, as a digital source's do by construction (longest run {run}); no gain applies to them, and \
-            the spectral numbers include them.", 100.0 * l.clipped_fraction));
+        return (fraction > 0.0).then_some(Finding::AtTheRails { fraction, longest });
     }
-    if l.clipped_fraction >= CLIP_REFUSE {
-        Some(format!("CLIPPING: {:.4}% of I/Q values sit at the code limits, so every spectral number is \
-            distorted; the longest clipped run is {run}. Lower the rx gain by at least {:.0} dB (crest factor \
-            + 3 dB headroom).",
-            100.0 * l.clipped_fraction, (l.peak_dbfs + l.crest_db + 3.0).max(3.0)))
-    } else if l.clipped_fraction > 0.0 {
-        Some(format!("CLIPPING, isolated: {:.1e} of I/Q values sit at the code limits, below the {:.0e} at which \
-            a capture is refused; the input exceeded full scale for those samples only (longest run {run}).",
-            l.clipped_fraction, CLIP_REFUSE))
+    if fraction >= CLIP_REFUSE {
+        Some(Finding::Clipping { fraction, longest, lower_db: (l.peak_dbfs + l.crest_db + 3.0).max(3.0) })
+    } else if fraction > 0.0 {
+        Some(Finding::ClippingIsolated { fraction, longest })
     } else {
         None
     }
@@ -830,86 +823,155 @@ pub const ALL_ZERO: &str = "ALL ZERO: every I/Q value is exactly 0, which no ADC
 
 /// What the numbers say, most serious first, each with its cause and fix;
 /// gain advice only for an ADC's values (`origin`).
-pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
+pub fn findings(r: &Report, origin: Origin) -> Vec<Finding> {
     let mut out = Vec::new();
     let l = &r.level;
     if r.floor == Floor::AllZero {
         // no signal to measure: every number below would describe nothing
-        return vec![ALL_ZERO.to_string()];
+        return vec![Finding::AllZero];
     }
     if let Some(note) = clipping_note(l, origin) {
         out.push(note);
     } else if origin == Origin::Adc && l.peak_dbfs < -40.0 {
-        out.push(format!("LOW LEVEL: the peak is {:.1} dBFS, {:.0} dB of the converter's range unused; \
-            raise the rx gain (aim for a peak near {:.0} dBFS).", l.peak_dbfs, -l.peak_dbfs, -l.crest_db.max(3.0) - 3.0));
+        out.push(Finding::LowLevel { peak_dbfs: l.peak_dbfs, aim_dbfs: -l.crest_db.max(3.0) - 3.0 });
     }
     // a fact of the source, less serious than clipping or the level
     if r.floor == Floor::None {
-        out.push(NO_FLOOR.to_string());
+        out.push(Finding::NoFloor);
     }
     if l.clipped_fraction == 0.0 && l.crest_db > 20.0 {
-        out.push(format!("IMPULSIVE: crest factor {:.1} dB (Gaussian noise is about 10-12 dB) - bursts or \
-            transients dominate the peak, while the rms and the floor describe the background between them; \
-            b210-plot --view time shows where they are.", l.crest_db));
+        out.push(Finding::Impulsive { crest_db: l.crest_db });
     }
     let dc_dbc = l.dc_dbfs - l.rms_dbfs;
     if l.dc_dbfs > -60.0 && dc_dbc > -40.0 {
-        out.push(format!("DC OFFSET: I {:+.1}, Q {:+.1} codes ({:.1} dBFS, {:.1} dB relative to the signal) - \
-            LO leakage or baseband offset; the AD9361's BB and RF DC tracking remove it.", l.dc_i, l.dc_q, l.dc_dbfs, dc_dbc));
+        out.push(Finding::DcOffset { i: l.dc_i, q: l.dc_q, dbfs: l.dc_dbfs, dbc: dc_dbc });
     }
     let b = &r.balance;
     if !b.circular {
-        out.push(format!("REAL-VALUED SIGNAL: I and Q are locked together (correlation {:+.3}), so the signal has a \
-            mirror image of itself at -f and I/Q balance cannot be judged from it. Expected for the FPGA test pattern \
-            (I = t, Q = ~t = -t - 1).", b.rho));
+        out.push(Finding::RealValued { rho: b.rho });
     } else if b.irr_db < 40.0 {
-        out.push(format!("I/Q IMBALANCE: gain {:+.2} dB, phase {:+.2} deg -> image rejection {:.1} dB; anything at +f \
-            appears at -f only {:.1} dB down. The AD9361 RX quadrature tracking corrects it.", b.gain_db, b.phase_deg, b.irr_db, b.irr_db));
+        out.push(Finding::IqImbalance { gain_db: b.gain_db, phase_deg: b.phase_deg, irr_db: b.irr_db });
     }
     if let Some(t) = r.tone.as_ref().filter(|t| t.figures.is_none()) {
         // the converter figures and every dBc below are relative to one tone
         // over its noise: of several components they describe none
-        out.push(format!("SEVERAL COMPONENTS: the strongest one ({:.3} kHz, {:.1} dBFS) holds only {:.0}% of the \
-            power, so the signal is not a single tone and has no SNR, SINAD, SFDR or ENOB; read the level, the \
-            floor and the spectrum.", t.freq / 1e3, t.dbfs, 100.0 * t.share));
+        out.push(Finding::SeveralComponents { freq_hz: t.freq, dbfs: t.dbfs, share: t.share });
     } else if let Some((t, x)) = r.tone.as_ref().and_then(|t| Some((t, t.figures?))) {
         // the quantisation limit of a 12-bit converter for a tone at this level
-        let limit = 6.02 * 12.0 + 1.76 + t.dbfs;
-        out.push(format!("TONE {:.3} kHz at {:.1} dBFS: SNR {:.1} dB, SINAD {:.1} dB, SFDR {:.1} dBc, ENOB {:.2} bits \
-            (an ideal 12-bit converter gives SNR {:.1} dB at this level).",
-            t.freq / 1e3, t.dbfs, x.snr_db, x.sinad_db, x.sfdr_dbc, x.enob, limit));
+        let limit_db = 6.02 * 12.0 + 1.76 + t.dbfs;
+        out.push(Finding::Tone { freq_hz: t.freq, dbfs: t.dbfs, snr_db: x.snr_db, sinad_db: x.sinad_db,
+                                 sfdr_dbc: x.sfdr_dbc, enob: x.enob, limit_db });
         if let Some(m) = x.mirror_dbc.filter(|m| b.circular && *m > -40.0) {
             // The mirror of a tone is either its I/Q image or a second signal
             // at that frequency; one capture cannot tell them apart (a crowded
             // band has both). Moving the LO separates them: the image keeps
             // the tone's offset mirrored, a real signal moves the other way.
-            out.push(format!("MIRROR at {:.3} kHz, {:.1} dBc: a component at the tone's mirror frequency - its I/Q \
-                image or a second signal there. The time-domain balance estimates {:.1} dB, which describes a \
-                single coherent tone only; move the LO: the image keeps the tone's offset mirrored, a real signal \
-                moves the other way.", -t.freq / 1e3, m, b.irr_db));
+            out.push(Finding::Mirror { freq_hz: -t.freq, dbc: m, irr_db: b.irr_db });
         }
         let harmonic = r.spurs.iter().find(|s| matches!(s.kind, SpurKind::Harmonic(_)) && s.db > -60.0);
         if let Some(s) = harmonic {
-            out.push(format!("HARMONIC ({}) at {:.3} kHz, {:.1} dBc: nonlinearity - an overdriven stage (too much \
-                gain before the ADC) or a test signal that is itself not a sine.", s.kind, s.freq / 1e3, s.db));
+            out.push(Finding::Harmonic { kind: s.kind.clone(), freq_hz: s.freq, dbc: s.db });
         }
         if let Some(s) = r.spurs.iter().find(|s| s.kind == SpurKind::Other && s.db > -60.0) {
-            out.push(format!("SPUR at {:.3} kHz, {:.1} dBc, not a harmonic or the image: an interferer, a clock \
-                product, or a second signal in the band.", s.freq / 1e3, s.db));
+            out.push(Finding::Spur { freq_hz: s.freq, dbc: s.db });
         }
     } else if let Some(b) = r.band.filter(|_| receiver_noise_only(r, origin)) {
-        out.push(format!("RECEIVER NOISE ONLY: nothing above the floor ({:.1} dBFS/Hz): no part of the band stands \
-            over its neighbours ({:+.2} dB, the most) and the power holds still ({:.2} dB from segment to segment), \
-            as the receiver's own noise does; raise the gain (CLIPPING is the limit).",
-            r.floor.dbfs_hz().unwrap_or(f64::NAN), b.local_db, b.swing_db));
+        out.push(Finding::ReceiverNoiseOnly { floor_dbfs_hz: r.floor.dbfs_hz().unwrap_or(f64::NAN),
+                                              local_db: b.local_db, swing_db: b.swing_db });
     } else {
-        out.push(match r.floor.dbfs_hz() {
-            Some(hz) => format!("NO TONE: no bin stands {TONE_DB:.0} dB above the floor ({hz:.1} dBFS/Hz); a noise-like \
-                or wideband signal - read the level, the floor and the spectrum's shape."),
-            None => "NO TONE: no bin stands out alone; several components and no floor - read the spectrum.".to_string(),
-        });
+        out.push(Finding::NoTone { floor_dbfs_hz: r.floor.dbfs_hz() });
     }
     out
+}
+
+/// One thing the numbers say, with its cause and what to do; its text
+/// (`Display`) is what the tools print. Most serious first in `findings`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Finding {
+    /// Every value exactly 0 ([`ALL_ZERO`]).
+    AllZero,
+    /// A digital source at the code limits, as by construction:
+    /// `fraction` of the values, the longest run of sample times.
+    AtTheRails { fraction: f64, longest: usize },
+    /// An ADC's values clipped at or above `CLIP_REFUSE`: a capture is
+    /// refused; the gain to lower by.
+    Clipping { fraction: f64, longest: usize, lower_db: f64 },
+    /// An ADC's values clipped below `CLIP_REFUSE`: reported, kept.
+    ClippingIsolated { fraction: f64, longest: usize },
+    /// An ADC's peak below -40 dBFS; the peak to aim for.
+    LowLevel { peak_dbfs: f64, aim_dbfs: f64 },
+    /// No noise floor between the components ([`NO_FLOOR`]).
+    NoFloor,
+    Impulsive { crest_db: f64 },
+    /// In codes, dBFS, and dB relative to the signal.
+    DcOffset { i: f64, q: f64, dbfs: f64, dbc: f64 },
+    /// I and Q correlated by `rho`: no balance to judge.
+    RealValued { rho: f64 },
+    IqImbalance { gain_db: f64, phase_deg: f64, irr_db: f64 },
+    /// The strongest component holds only `share` of the power.
+    SeveralComponents { freq_hz: f64, dbfs: f64, share: f64 },
+    /// One tone and the converter's figures; `limit_db` is an ideal 12-bit
+    /// converter's SNR at its level.
+    Tone { freq_hz: f64, dbfs: f64, snr_db: f64, sinad_db: f64, sfdr_dbc: f64, enob: f64, limit_db: f64 },
+    /// A component at the tone's mirror frequency.
+    Mirror { freq_hz: f64, dbc: f64, irr_db: f64 },
+    Harmonic { kind: SpurKind, freq_hz: f64, dbc: f64 },
+    Spur { freq_hz: f64, dbc: f64 },
+    ReceiverNoiseOnly { floor_dbfs_hz: f64, local_db: f64, swing_db: f64 },
+    /// No bin over the floor; None: no floor either.
+    NoTone { floor_dbfs_hz: Option<f64> },
+}
+
+impl std::fmt::Display for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let run = |longest: usize| if longest == 1 { "1 sample time".to_string() } else { format!("{longest} sample times") };
+        match *self {
+            Finding::AllZero => write!(f, "{ALL_ZERO}"),
+            Finding::AtTheRails { fraction, longest } => write!(f, "AT THE RAILS: {:.4}% of I/Q values sit at the code \
+                limits, as a digital source's do by construction (longest run {}); no gain applies to them, and \
+                the spectral numbers include them.", 100.0 * fraction, run(longest)),
+            Finding::Clipping { fraction, longest, lower_db } => write!(f, "CLIPPING: {:.4}% of I/Q values sit at the code limits, so every spectral number is \
+            distorted; the longest clipped run is {}. Lower the rx gain by at least {:.0} dB (crest factor \
+            + 3 dB headroom).", 100.0 * fraction, run(longest), lower_db),
+            Finding::ClippingIsolated { fraction, longest } => write!(f, "CLIPPING, isolated: {:.1e} of I/Q values sit at the code limits, below the {:.0e} at which \
+            a capture is refused; the input exceeded full scale for those samples only (longest run {}).",
+                fraction, CLIP_REFUSE, run(longest)),
+            Finding::LowLevel { peak_dbfs, aim_dbfs } => write!(f, "LOW LEVEL: the peak is {:.1} dBFS, {:.0} dB of the converter's range unused; \
+            raise the rx gain (aim for a peak near {:.0} dBFS).", peak_dbfs, -peak_dbfs, aim_dbfs),
+            Finding::NoFloor => write!(f, "{NO_FLOOR}"),
+            Finding::Impulsive { crest_db } => write!(f, "IMPULSIVE: crest factor {:.1} dB (Gaussian noise is about 10-12 dB) - bursts or \
+            transients dominate the peak, while the rms and the floor describe the background between them; \
+            b210-plot --view time shows where they are.", crest_db),
+            Finding::DcOffset { i, q, dbfs, dbc } => write!(f, "DC OFFSET: I {:+.1}, Q {:+.1} codes ({:.1} dBFS, {:.1} dB relative to the signal) - \
+            LO leakage or baseband offset; the AD9361's BB and RF DC tracking remove it.", i, q, dbfs, dbc),
+            Finding::RealValued { rho } => write!(f, "REAL-VALUED SIGNAL: I and Q are locked together (correlation {:+.3}), so the signal has a \
+            mirror image of itself at -f and I/Q balance cannot be judged from it. Expected for the FPGA test pattern \
+            (I = t, Q = ~t = -t - 1).", rho),
+            Finding::IqImbalance { gain_db, phase_deg, irr_db } => write!(f, "I/Q IMBALANCE: gain {:+.2} dB, phase {:+.2} deg -> image rejection {:.1} dB; anything at +f \
+            appears at -f only {:.1} dB down. The AD9361 RX quadrature tracking corrects it.", gain_db, phase_deg, irr_db, irr_db),
+            Finding::SeveralComponents { freq_hz, dbfs, share } => write!(f, "SEVERAL COMPONENTS: the strongest one ({:.3} kHz, {:.1} dBFS) holds only {:.0}% of the \
+            power, so the signal is not a single tone and has no SNR, SINAD, SFDR or ENOB; read the level, the \
+            floor and the spectrum.", freq_hz / 1e3, dbfs, 100.0 * share),
+            Finding::Tone { freq_hz, dbfs, snr_db, sinad_db, sfdr_dbc, enob, limit_db } => write!(f, "TONE {:.3} kHz at {:.1} dBFS: SNR {:.1} dB, SINAD {:.1} dB, SFDR {:.1} dBc, ENOB {:.2} bits \
+            (an ideal 12-bit converter gives SNR {:.1} dB at this level).",
+            freq_hz / 1e3, dbfs, snr_db, sinad_db, sfdr_dbc, enob, limit_db),
+            Finding::Mirror { freq_hz, dbc, irr_db } => write!(f, "MIRROR at {:.3} kHz, {:.1} dBc: a component at the tone's mirror frequency - its I/Q \
+                image or a second signal there. The time-domain balance estimates {:.1} dB, which describes a \
+                single coherent tone only; move the LO: the image keeps the tone's offset mirrored, a real signal \
+                moves the other way.", freq_hz / 1e3, dbc, irr_db),
+            Finding::Harmonic { ref kind, freq_hz, dbc } => write!(f, "HARMONIC ({}) at {:.3} kHz, {:.1} dBc: nonlinearity - an overdriven stage (too much \
+                gain before the ADC) or a test signal that is itself not a sine.", kind, freq_hz / 1e3, dbc),
+            Finding::Spur { freq_hz, dbc } => write!(f, "SPUR at {:.3} kHz, {:.1} dBc, not a harmonic or the image: an interferer, a clock \
+                product, or a second signal in the band.", freq_hz / 1e3, dbc),
+            Finding::ReceiverNoiseOnly { floor_dbfs_hz, local_db, swing_db } => write!(f, "RECEIVER NOISE ONLY: nothing above the floor ({:.1} dBFS/Hz): no part of the band stands \
+            over its neighbours ({:+.2} dB, the most) and the power holds still ({:.2} dB from segment to segment), \
+            as the receiver's own noise does; raise the gain (CLIPPING is the limit).",
+            floor_dbfs_hz, local_db, swing_db),
+            Finding::NoTone { floor_dbfs_hz: Some(hz) } => write!(f, "NO TONE: no bin stands {TONE_DB:.0} dB above the floor ({hz:.1} dBFS/Hz); a noise-like \
+                or wideband signal - read the level, the floor and the spectrum's shape."),
+            Finding::NoTone { floor_dbfs_hz: None } => write!(f, "NO TONE: no bin stands out alone; several components and no floor - read the spectrum."),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1033,10 +1095,10 @@ mod tests {
         assert!((r.level.dc_i - 30.0).abs() < 0.2 && (r.level.dc_q + 40.0).abs() < 0.2);
         // |dc| = 50 codes: 20 log10(50 / 2048) = -32.2 dBFS
         assert!((r.level.dc_dbfs + 32.25).abs() < 0.1, "{}", r.level.dc_dbfs);
-        assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("DC OFFSET")));
+        assert!(findings(&r, Origin::Adc).iter().any(|f| matches!(f, Finding::DcOffset { .. })));
         // negative control: no offset, no finding
         let r0 = analyze(&signal(1 << 16, 0.05, 800.0, 1.0, 0.0, (0.0, 0.0), 2.0), 1e6, 4096).unwrap();
-        assert!(!findings(&r0, Origin::Adc).iter().any(|f| f.starts_with("DC OFFSET")));
+        assert!(!findings(&r0, Origin::Adc).iter().any(|f| matches!(f, Finding::DcOffset { .. })));
     }
 
     #[test]
@@ -1055,7 +1117,7 @@ mod tests {
         let m = t.figures.unwrap().mirror_dbc.expect("the tone is far from DC: a measurable mirror");
         assert!((m + want).abs() < 0.5, "mirror {m} dBc, want {}", -want);
         assert!(r.spurs.first().is_some_and(|s| s.kind == SpurKind::Mirror));
-        assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("I/Q IMBALANCE")));
+        assert!(findings(&r, Origin::Adc).iter().any(|f| matches!(f, Finding::IqImbalance { .. })));
     }
 
     fn raw_file(name: &str, s: &[i16]) -> std::path::PathBuf {
@@ -1106,10 +1168,10 @@ mod tests {
         // isolated: reported, kept, and with no gain advice that a single
         // rail code cannot support
         let sparse = clipping_note(&level(limit / 10.0), Origin::Adc).unwrap();
-        assert!(sparse.contains("isolated") && !sparse.contains("Lower the rx gain"), "{sparse}");
-        assert!(sparse.contains("longest run 1 sample time"), "{sparse}");
+        assert!(sparse.to_string().contains("isolated") && !sparse.to_string().contains("Lower the rx gain"), "{sparse}");
+        assert!(sparse.to_string().contains("longest run 1 sample time"), "{sparse}");
         // material: the saturated-capture text, with the headroom advice
-        assert!(clipping_note(&level(0.01), Origin::Adc).unwrap().contains("Lower the rx gain"));
+        assert!(clipping_note(&level(0.01), Origin::Adc).unwrap().to_string().contains("Lower the rx gain"));
     }
 
     #[test]
@@ -1118,13 +1180,13 @@ mod tests {
         for k in 10..15 { s[2 * k] = 2047; } // five consecutive
         let r = analyze(&s, 1e6, 64).unwrap();
         assert_eq!(r.level.longest_clip, 5);
-        assert!(clipping_note(&r.level, Origin::Adc).unwrap().contains("longest clipped run is 5 sample times"));
+        assert!(clipping_note(&r.level, Origin::Adc).unwrap().to_string().contains("longest clipped run is 5 sample times"));
         // one value at the other rail: a run of one sample time
         s[2 * 10..2 * 15].fill(0);
         s[2 * 50] = -2048;
         let r = analyze(&s, 1e6, 64).unwrap();
         assert_eq!(r.level.longest_clip, 1);
-        assert!(clipping_note(&r.level, Origin::Adc).unwrap().contains("longest clipped run is 1 sample time"));
+        assert!(clipping_note(&r.level, Origin::Adc).unwrap().to_string().contains("longest clipped run is 1 sample time"));
         // negative control: nothing at a rail, no note
         s[2 * 50] = 0;
         let r = analyze(&s, 1e6, 64).unwrap();
@@ -1156,7 +1218,7 @@ mod tests {
         let s: Vec<i16> = (0..1u32 << 14).map(|k| if k.wrapping_mul(2654435761) >> 31 == 0 { 2047 } else { -2048 }).collect();
         let r = analyze(&s, 30.72e6, 4096).unwrap();
         let note = clipping_note(&r.level, Origin::of("radio", Some("prbs"))).unwrap();
-        assert!(note.starts_with("AT THE RAILS"), "{note}");
+        assert!(matches!(note, Finding::AtTheRails { .. }), "{note}");
     }
 
     /// Every value exactly 0 is no level. An ADC's output always moves
@@ -1168,13 +1230,13 @@ mod tests {
         let r = analyze(&vec![0i16; 2 << 14], 30.72e6, 4096).unwrap();
         for origin in [Origin::Adc, Origin::Digital] {
             let f = findings(&r, origin);
-            assert!(f[0].starts_with("ALL ZERO"), "{f:?}");
-            assert!(f.iter().all(|n| !n.contains("rx gain") && !n.contains("dBFS")), "{f:?}");
+            assert!(matches!(f[0], Finding::AllZero), "{f:?}");
+            assert!(f.iter().all(|n| !n.to_string().contains("rx gain") && !n.to_string().contains("dBFS")), "{f:?}");
         }
         // negative control: one code of noise is a level
         let mut s = vec![0i16; 2 << 14];
         s[1000] = 1;
-        assert!(!findings(&analyze(&s, 30.72e6, 4096).unwrap(), Origin::Adc)[0].starts_with("ALL ZERO"));
+        assert!(!matches!(findings(&analyze(&s, 30.72e6, 4096).unwrap(), Origin::Adc)[0], Finding::AllZero));
     }
 
     #[test]
@@ -1184,11 +1246,11 @@ mod tests {
         let r = analyze(&s, 1e6, 4096).unwrap();
         assert!(r.level.clipped_fraction > 0.1);
         let f = findings(&r, Origin::Adc);
-        assert!(f[0].starts_with("CLIPPING"), "{f:?}");
+        assert!(matches!(f[0], Finding::Clipping { .. } | Finding::ClippingIsolated { .. }), "{f:?}");
         // capture refuses a clipped stream through the same note
         let note = clipping_note(&r.level, Origin::Adc).expect("clipped: a note");
         assert_eq!(note, f[0]);
-        assert!(note.contains(&format!("{:.4}%", 100.0 * r.level.clipped_fraction)), "{note}");
+        assert!(note.to_string().contains(&format!("{:.4}%", 100.0 * r.level.clipped_fraction)), "{note}");
         assert!(r.tone.as_ref().unwrap().figures.unwrap().sfdr_dbc < 40.0);
     }
 
@@ -1202,7 +1264,7 @@ mod tests {
         let r = analyze(&s, 30.72e6, 4096).unwrap();
         assert!(!r.balance.circular && r.balance.rho < -0.99);
         let f = findings(&r, Origin::Adc);
-        assert!(f.iter().any(|x| x.starts_with("REAL-VALUED")) && !f.iter().any(|x| x.starts_with("I/Q IMBALANCE")));
+        assert!(f.iter().any(|x| matches!(x, Finding::RealValued { .. })) && !f.iter().any(|x| matches!(x, Finding::IqImbalance { .. })));
     }
 
     #[test]
@@ -1211,12 +1273,12 @@ mod tests {
         let mut s = signal(1 << 16, 0.03, 0.0, 1.0, 0.0, (0.0, 0.0), 100.0);
         let r = analyze(&s, 1e6, 4096).unwrap();
         assert!(r.level.crest_db < 20.0, "noise crest {}", r.level.crest_db);
-        assert!(!findings(&r, Origin::Adc).iter().any(|f| f.starts_with("IMPULSIVE")));
+        assert!(!findings(&r, Origin::Adc).iter().any(|f| matches!(f, Finding::Impulsive { .. })));
         // four samples at +2000 codes raise the peak, not the rms
         for k in 0..4 { s[2 * (1000 + k)] = 2000; }
         let r = analyze(&s, 1e6, 4096).unwrap();
         assert!(r.level.crest_db > 20.0, "burst crest {}", r.level.crest_db);
-        assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("IMPULSIVE")), "{:?}", findings(&r, Origin::Adc));
+        assert!(findings(&r, Origin::Adc).iter().any(|f| matches!(f, Finding::Impulsive { .. })), "{:?}", findings(&r, Origin::Adc));
     }
 
     #[test]
@@ -1249,7 +1311,7 @@ mod tests {
         let t = r.tone.as_ref().unwrap();
         assert!(t.figures.unwrap().mirror_dbc.is_none(), "mirror {:?} from DC leakage", t.figures.unwrap().mirror_dbc);
         let f = findings(&r, Origin::Adc);
-        assert!(!f.iter().any(|x| x.starts_with("MIRROR")), "{f:#?}");
+        assert!(!f.iter().any(|x| matches!(x, Finding::Mirror { .. })), "{f:#?}");
         assert!(!r.spurs.iter().any(|s| s.kind == SpurKind::Mirror), "{:?}", r.spurs);
         // just outside the reach: 2 x LOBE = 16 bins from DC, the mirror is
         // still over the DC lobe; 17 bins and it is measurable
@@ -1286,7 +1348,7 @@ mod tests {
         let t = r.tone.as_ref().unwrap();
         assert!(t.share < 0.9, "share {}", t.share);
         assert!(t.figures.is_none(), "several components: no converter figures");
-        assert!(findings(&r, Origin::Adc).iter().any(|f| f.starts_with("SEVERAL COMPONENTS")));
+        assert!(findings(&r, Origin::Adc).iter().any(|f| matches!(f, Finding::SeveralComponents { .. })));
         // negative control: a clean tone is one component
         let r1 = analyze(&signal(1 << 16, 0.1, 1500.0, 1.0, 0.0, (0.0, 0.0), 1.0), 1e6, 4096).unwrap();
         assert!(r1.tone.unwrap().share > 0.99);
@@ -1310,12 +1372,12 @@ mod tests {
         let r = analyze(&s, 1e6, 4096).unwrap();
         assert!(r.tone.as_ref().unwrap().share < 0.3);
         let f = findings(&r, Origin::Adc);
-        assert!(f.iter().any(|x| x.starts_with("SEVERAL COMPONENTS")), "{f:?}");
+        assert!(f.iter().any(|x| matches!(x, Finding::SeveralComponents { .. })), "{f:?}");
         // no figure: no TONE line, nothing in dBc of a tone that is not the signal
-        assert!(f.iter().all(|x| !x.starts_with("TONE") && !x.contains("dBc")), "{f:?}");
+        assert!(f.iter().all(|x| !matches!(x, Finding::Tone { .. }) && !x.to_string().contains("dBc")), "{f:?}");
         // negative control: one carrier alone gets them
         let one = signal(1 << 16, 0.05, 1200.0, 1.0, 0.0, (0.0, 0.0), 1.0);
-        assert!(findings(&analyze(&one, 1e6, 4096).unwrap(), Origin::Adc).iter().any(|x| x.starts_with("TONE")));
+        assert!(findings(&analyze(&one, 1e6, 4096).unwrap(), Origin::Adc).iter().any(|x| matches!(x, Finding::Tone { .. })));
     }
 
     /// rf_tone's peak columns were NaN at every gain: a tone 20 dB
@@ -1347,8 +1409,8 @@ mod tests {
         let r = analyze(&s, 30.72e6, 4096).unwrap();
         assert_eq!(r.floor, Floor::None);
         let f = findings(&r, Origin::Digital);
-        assert!(f.iter().any(|x| x.starts_with("NO NOISE FLOOR")), "{f:?}");
-        assert!(f.iter().all(|x| !x.contains("dBFS/Hz")), "{f:?}");
+        assert!(f.iter().any(|x| matches!(x, Finding::NoFloor)), "{f:?}");
+        assert!(f.iter().all(|x| !x.to_string().contains("dBFS/Hz")), "{f:?}");
         assert!(r.tone.is_some(), "the tone is still measured");
         // controls: a floor with a code of noise, and a tone not periodic in the record
         let noisy = signal(1 << 16, 1.0 / 32.0, a, 1.0, 0.0, (0.0, 0.0), 1.0);
@@ -1370,7 +1432,7 @@ mod tests {
         let t = r.tone.as_ref().expect("30 dB over the floor bin: a tone");
         assert!(t.share < 0.5 && t.figures.is_none(), "share {}: {:?}", t.share, t.figures);
         assert!(!tone_line(t).contains("ENOB "), "{}", tone_line(t));
-        assert!(findings(&r, Origin::Adc).iter().all(|f| !f.starts_with("TONE") && !f.contains("dBc")));
+        assert!(findings(&r, Origin::Adc).iter().all(|f| !matches!(f, Finding::Tone { .. }) && !f.to_string().contains("dBc")));
     }
 
     #[test]
@@ -1394,10 +1456,10 @@ mod tests {
         let r = analyze(&x, 30.72e6, 4096).unwrap();
         assert!(r.level.clipped_fraction > 0.0);
         let f = findings(&r, Origin::Digital);
-        assert!(f.iter().all(|n| !n.contains("rx gain")), "{f:?}");
-        assert!(f[0].starts_with("AT THE RAILS"), "{f:?}");
+        assert!(f.iter().all(|n| !n.to_string().contains("rx gain")), "{f:?}");
+        assert!(matches!(f[0], Finding::AtTheRails { .. }), "{f:?}");
         // negative control: the same values as an ADC's get the advice
-        assert!(findings(&r, Origin::Adc)[0].contains("Lower the rx gain"));
+        assert!(findings(&r, Origin::Adc)[0].to_string().contains("Lower the rx gain"));
         assert_eq!((Origin::of("radio", None), Origin::of("pattern", None), Origin::of("loopback", None)),
                    (Origin::Adc, Origin::Digital, Origin::Digital));
     }
@@ -1449,8 +1511,8 @@ mod tests {
         out
     }
 
-    fn noise_finding(fs: &[String]) -> bool {
-        fs.iter().any(|f| f.starts_with("RECEIVER NOISE ONLY"))
+    fn noise_finding(fs: &[Finding]) -> bool {
+        fs.iter().any(|f| matches!(f, Finding::ReceiverNoiseOnly { .. }))
     }
 
     /// n78 at gain 60 was the receiver's noise alone (rms = the floor
@@ -1461,9 +1523,9 @@ mod tests {
         let (rate, frames) = (61.44e6, 64 * 4096);
         let r = analyze(&codes(&gaussian(frames, 20.0, 1)), rate, 4096).unwrap();
         let fs = findings(&r, Origin::Adc);
-        assert!(noise_finding(&fs) && fs[0].contains("raise the gain") && fs[0].contains("CLIPPING is the limit"),
+        assert!(noise_finding(&fs) && fs[0].to_string().contains("raise the gain") && fs[0].to_string().contains("CLIPPING is the limit"),
                 "{fs:#?} {:?}", r.band);
-        assert!(!fs.iter().any(|f| f.starts_with("NO TONE")), "{fs:#?}");
+        assert!(!fs.iter().any(|f| matches!(f, Finding::NoTone { .. })), "{fs:#?}");
         // a digital source's values get no gain advice
         assert!(!noise_finding(&findings(&r, Origin::Digital)));
         // forty other draws of noise: each called noise (the limits sit at a
@@ -1579,4 +1641,21 @@ mod tests {
         let r = analyze(&codes(&x), rate, 4096).unwrap();
         assert!(!noise_finding(&findings(&r, Origin::Adc)), "{:?}", r.band);
     }
+
+    /// A finding is matched by its kind; its words are what the tools
+    /// printed when findings were strings, character for character.
+    #[test]
+    fn a_finding_reads_as_the_tools_print_it() {
+        assert_eq!(Finding::LowLevel { peak_dbfs: -52.3, aim_dbfs: -13.0 }.to_string(),
+                   "LOW LEVEL: the peak is -52.3 dBFS, 52 dB of the converter's range unused; raise the rx gain (aim for a peak near -13 dBFS).");
+        assert_eq!(Finding::DcOffset { i: 40.04, q: -25.0, dbfs: -36.1, dbc: -2.5 }.to_string(),
+                   "DC OFFSET: I +40.0, Q -25.0 codes (-36.1 dBFS, -2.5 dB relative to the signal) - LO leakage or baseband offset; the AD9361's BB and RF DC tracking remove it.");
+        assert_eq!(Finding::ClippingIsolated { fraction: 4.8e-7, longest: 2 }.to_string(),
+                   "CLIPPING, isolated: 4.8e-7 of I/Q values sit at the code limits, below the 1e-6 at which a capture is refused; the input exceeded full scale for those samples only (longest run 2 sample times).");
+        assert_eq!(Finding::NoTone { floor_dbfs_hz: None }.to_string(),
+                   "NO TONE: no bin stands out alone; several components and no floor - read the spectrum.");
+        assert_eq!(Finding::AllZero.to_string(), ALL_ZERO);
+        assert_eq!(Finding::NoFloor.to_string(), NO_FLOOR);
+    }
+
 }

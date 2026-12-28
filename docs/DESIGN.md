@@ -198,7 +198,7 @@ src/
   config.rs       the TOML schema, its limits, and the ordered operations from one state to another
   device.rs       the AD9361 on the board: its Bus over the FPGA's operations (a failed command never resent), the RESETB bring-up, a configuration applied, down after any error, the transmitter muted
   fake.rs         tests only: the FX3 and the FPGA as a model (registers, rx_ctrl, the AD9361's registers and PLL locks) with faults injected
-  ad9361/         the AD9361 driver over a Bus of SPI, WAIT, POLL, and the chip's limits (mod.rs), UHD's tables (tables.rs), what a configuration sets as register words and its readback (target.rs), a recording Bus for tests (mock.rs)
+  ad9361/         the AD9361 driver over a Bus of SPI, WAIT, POLL, and the chip's limits (mod.rs), its steps by subject (sequence.rs, clocks.rs, synth.rs, gain.rs, filters.rs, cal.rs), UHD's tables (tables.rs), what a configuration sets as register words and its readback (target.rs), the status registers and polls in words (diag.rs), a recording Bus for tests (mock.rs)
   units.rs        the typed quantities: whole hertz, rates, bandwidths, gain index, attenuation, channels, each built only in its range
   sample.rs       the converter's 12-bit codes, I/Q pairs of them, and the channels a stream carries
   prbs.rs         the AD9361's BIST pseudo-random sequence, checked against what the chip must have sent
@@ -468,7 +468,9 @@ On the board at 1 x 61.44 MS/s, sc12, on a 32-core host:
   the view's centre.
 - The FFT's butterflies as equal slices, with twiddles and window computed
   once per size (`dsp::Plan`): 16384 points went from 76 to 112 MS/s a core
-  (loop alone), bit-identical output.
+  (loop alone), bit-identical output. The transform is checked against
+  its definition, a direct DFT in f64, at every size up to 2048 points
+  (`dsp` tests).
 - With the device opened from a real-time thread (Transport), the default
   view lost samples in 0 of 15 runs on a loaded host, 2 of 15 before:
   suggestive, not proof.
