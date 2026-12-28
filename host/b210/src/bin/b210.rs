@@ -759,6 +759,12 @@ fn first_n(first: u64, n: u64) -> (u64, u64) {
 /// because only there is the data a measurement of an input.
 /// A stream that lost sample times is not analysed at all: the file is a
 /// splice, and its metadata (b210:lost) says so for `b210-plot`.
+/// The capture's file writer ended before the stream (its own error is
+/// the one `capture` returns).
+#[derive(Debug, thiserror::Error)]
+#[error("the file writer stopped")]
+struct WriterStopped;
+
 fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
     use b210::{capture, quality};
     use std::io::Write;
@@ -887,7 +893,7 @@ fn capture(board: &mut Board, a: &StreamArgs, c: &CaptureArgs) -> Result<()> {
                 // takes its place: no copy on the thread that must keep up
                 let buffer = std::mem::replace(v, spare.try_recv().unwrap_or_default());
                 if queue.send((h.time, buffer)).is_err() {
-                    return Err(stream::Error::Sink("the file writer stopped"));
+                    return Err(stream::Error::Sink(Box::new(WriterStopped)));
                 }
             }
             let end = match burst { Some((_, to)) => to + tail, None => c.first.map_or(u64::MAX, |f| first_n(f, n).1) };

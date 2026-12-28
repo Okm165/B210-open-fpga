@@ -379,7 +379,7 @@ struct Report {
     /// The bus's counts after the last change.
     last: Stats,
     /// A status read after a change that failed (the apply itself did not).
-    failed: Option<ad9361::Error>,
+    failed: Option<device::Error>,
     polls_ok: bool,
 }
 

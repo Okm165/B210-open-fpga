@@ -326,61 +326,119 @@ fn present(ch0: bool, ch1: bool) -> Channels {
 
 // -- the rules ----------------------------------------------------------------
 
+/// Why a configuration is refused (TYP-C4b): where in the file, or which
+/// keys, and the rule. The messages are U24's.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
-pub enum Error {
-    /// Not TOML, or not this schema (unknown key, wrong type, missing key).
-    #[error("configuration: {0}")]
-    Toml(String),
-    /// `key` = `value` lies outside `min` to `max` (inclusive), in `unit`.
-    #[error("{key} = {}: outside {} to {}", units::quantity(*.value, .unit), units::quantity(*.min, .unit),
-            units::quantity(*.max, .unit))]
-    Range { key: String, value: f64, min: f64, max: f64, unit: &'static str },
-    /// `key` = `value` dB is not a multiple of `step` dB.
-    #[error("{key} = {value}: not a multiple of {step} dB")]
-    Step { key: String, value: f64, step: f64 },
-    /// `key` = `value` is not a whole number of hertz (every frequency the
-    /// chip is asked for is: a fraction would be truncated unseen).
-    #[error("{key} = {value}: not a whole number of hertz")]
-    NotWholeHz { key: String, value: f64 },
-    /// rate_hz above what `channels` channels in a direction allow.
-    #[error(
-        "rate_hz = {rate_hz}: above {max_hz} Hz, the most with two channels in a direction \
-         (one data port carries both)"
-    )]
-    RateForChannels { rate_hz: f64, max_hz: f64 },
-    /// `key` (a bandwidth) above rate_hz.
-    #[error("{key} = {bandwidth_hz}: above rate_hz = {rate_hz}; the AD9361's filter is clipped to the sample rate")]
-    BandwidthAboveRate { key: &'static str, bandwidth_hz: f64, rate_hz: f64 },
-    /// A section with no channel.
-    #[error("[{0}] has no channel: add ch0 and/or ch1, or remove the section")]
-    NoChannel(&'static str),
-    /// ch1 alone: a one-channel direction carries channel 0.
-    #[error("[{0}] enables only ch1, but a one-channel direction carries channel 0: use ch0, or ch0 and ch1")]
-    OnlyChannel1(&'static str),
-    /// An edit of a channel or section the configuration does not have.
-    #[error("{0}: not in the configuration")]
-    NotInConfig(String),
+pub enum ConfigError {
+    /// Not TOML, or not this schema (unknown key, wrong type, missing key):
+    /// where (line and column from 1, the column in characters; 0 when
+    /// the parser gives no position) and what.
+    #[error("configuration{}: {message}", at(*.line, *.column))]
+    Syntax { line: usize, column: usize, message: String },
+    /// The value at `path` breaks a rule of its own.
+    #[error("{path} = {}", rule.said(*.value))]
+    Field { path: String, value: f64, rule: FieldRule },
+    /// The values at `paths` break a rule between them.
+    #[error("{}", rule.said(.paths))]
+    Cross { paths: [&'static str; 2], rule: CrossRule },
     /// `key` = `value` names something this FPGA image cannot do yet.
     #[error("{key} = \"{value}\": not built yet ({why})")]
     NotBuilt { key: &'static str, value: &'static str, why: &'static str },
+    /// An edit of a channel or section the configuration does not have.
+    #[error("{0}: not in the configuration")]
+    NotInConfig(String),
+}
+
+/// A rule of one value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FieldRule {
+    /// From `min` to `max` (inclusive), in `unit`.
+    Range { min: f64, max: f64, unit: &'static str },
+    /// A multiple of `step` dB.
+    Step { step: f64 },
+    /// A whole number of hertz (every frequency the chip is asked for is:
+    /// a fraction would be truncated unseen).
+    WholeHz,
+}
+
+impl FieldRule {
+    /// `value` and how it breaks the rule.
+    fn said(self, value: f64) -> String {
+        match self {
+            FieldRule::Range { min, max, unit } => format!("{}: outside {} to {}", units::quantity(value, unit),
+                                                           units::quantity(min, unit), units::quantity(max, unit)),
+            FieldRule::Step { step } => format!("{value}: not a multiple of {step} dB"),
+            FieldRule::WholeHz => format!("{value}: not a whole number of hertz"),
+        }
+    }
+}
+
+/// A rule between two keys.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CrossRule {
+    /// rate_hz above what two channels in a direction allow (paths:
+    /// rate_hz, the direction's ch1).
+    RateForChannels { rate_hz: f64, max_hz: f64 },
+    /// A bandwidth above rate_hz (paths: the bandwidth, rate_hz).
+    BandwidthAboveRate { bandwidth_hz: f64, rate_hz: f64 },
+    /// A section with neither channel (paths: its ch0, ch1).
+    NoChannel,
+    /// ch1 alone: a one-channel direction carries channel 0 (paths: its
+    /// ch0, ch1).
+    OnlyChannel1,
+}
+
+impl CrossRule {
+    fn said(self, paths: &[&'static str; 2]) -> String {
+        let section = paths[0].split('.').next().unwrap_or(paths[0]);
+        match self {
+            CrossRule::RateForChannels { rate_hz, max_hz } => format!(
+                "rate_hz = {rate_hz}: above {max_hz} Hz, the most with two channels in a direction (one data port carries both)"),
+            CrossRule::BandwidthAboveRate { bandwidth_hz, rate_hz } => format!(
+                "{} = {bandwidth_hz}: above rate_hz = {rate_hz}; the AD9361's filter is clipped to the sample rate", paths[0]),
+            CrossRule::NoChannel => format!("[{section}] has no channel: add ch0 and/or ch1, or remove the section"),
+            CrossRule::OnlyChannel1 => format!(
+                "[{section}] enables only ch1, but a one-channel direction carries channel 0: use ch0, or ch0 and ch1"),
+        }
+    }
+}
+
+/// ", line L, column C", or nothing for no position.
+fn at(line: usize, column: usize) -> String {
+    if line == 0 { String::new() } else { format!(", line {line}, column {column}") }
+}
+
+/// toml's refusal of `text`, at the line and column its span begins.
+fn syntax(text: &str, e: &toml::de::Error) -> ConfigError {
+    let (line, column) = e.span().map_or((0, 0), |span| {
+        let before = &text[..span.start.min(text.len())];
+        let line_start = before.rfind('\n').map_or(0, |k| k + 1);
+        (before.matches('\n').count() + 1, before[line_start..].chars().count() + 1)
+    });
+    ConfigError::Syntax { line, column, message: e.message().trim_end().to_string() }
+}
+
+/// A direction's ch0 and ch1 keys.
+fn channel_paths(dir: &'static str) -> [&'static str; 2] {
+    if dir == "rx" { ["rx.ch0", "rx.ch1"] } else { ["tx.ch0", "tx.ch1"] }
 }
 
 /// A unit's refusal, under the key that holds the value.
-fn field<T>(key: &str, r: Result<T, UnitError>) -> Result<T, Error> {
+fn field<T>(key: &str, r: Result<T, UnitError>) -> Result<T, ConfigError> {
     r.map_err(|e| match e {
-        UnitError::Range { value, min, max, unit } => Error::Range { key: key.into(), value, min, max, unit },
-        UnitError::Step { value, step, .. } => Error::Step { key: key.into(), value, step },
-        UnitError::NotWholeHz(value) => Error::NotWholeHz { key: key.into(), value },
+        UnitError::Range { value, min, max, unit } => ConfigError::Field { path: key.into(), value, rule: FieldRule::Range { min, max, unit } },
+        UnitError::Step { value, step, .. } => ConfigError::Field { path: key.into(), value, rule: FieldRule::Step { step } },
+        UnitError::NotWholeHz(value) => ConfigError::Field { path: key.into(), value, rule: FieldRule::WholeHz },
     })
 }
 
 /// A direction's channels from the file's two keys: channel 0 alone or
 /// both, each gain through `gain`; the shape is judged before the gains.
 fn chans<G>(dir: &'static str, ch: [Option<f64>; 2], gain: impl Fn(f64) -> Result<G, UnitError>)
-    -> Result<impl FnOnce() -> Result<Chans<G>, Error>, Error> {
+    -> Result<impl FnOnce() -> Result<Chans<G>, ConfigError>, ConfigError> {
     let shape = Chans::from_options(ch[0], ch[1]).map_err(|e| match e {
-        ChansError::NoChannel => Error::NoChannel(dir),
-        ChansError::OnlyChannel1 => Error::OnlyChannel1(dir),
+        ChansError::NoChannel => ConfigError::Cross { paths: channel_paths(dir), rule: CrossRule::NoChannel },
+        ChansError::OnlyChannel1 => ConfigError::Cross { paths: channel_paths(dir), rule: CrossRule::OnlyChannel1 },
     })?;
     Ok(move || {
         let g = |c: Ch, db: f64| field(&format!("{dir}.{c}.gain_db"), gain(db));
@@ -394,12 +452,12 @@ fn chans<G>(dir: &'static str, ch: [Option<f64>; 2], gain: impl Fn(f64) -> Resul
 /// The one place the rules are checked, in the module doc's order; the
 /// first one broken. `parse` and every edit come through here.
 impl TryFrom<RawConfig> for RadioConfig {
-    type Error = Error;
+    type Error = ConfigError;
 
-    fn try_from(r: RawConfig) -> Result<RadioConfig, Error> {
+    fn try_from(r: RawConfig) -> Result<RadioConfig, ConfigError> {
         let rate = field("rate_hz", RateHz::from_f64(r.rate_hz))?;
         if r.reference == Reference::External {
-            return Err(Error::NotBuilt {
+            return Err(ConfigError::NotBuilt {
                 key: "reference",
                 value: "external",
                 why: "the ADF4001's lock output reaches no FPGA input in this image, so a lock to REF cannot be confirmed; the host does not yet write its charge pump to normal mode",
@@ -411,11 +469,18 @@ impl TryFrom<RawConfig> for RadioConfig {
             tx: r.tx.as_ref().map_or(Channels::NONE, |d| on(d.ch0.map(|c| c.gain_db), d.ch1.map(|c| c.gain_db))),
         };
         if rate > chains.max_rate() {
-            return Err(Error::RateForChannels { rate_hz: rate.as_f64(), max_hz: chains.max_rate().as_f64() });
+            let two = if chains.rx_count() == 2 { "rx.ch1" } else { "tx.ch1" };
+            return Err(ConfigError::Cross {
+                paths: ["rate_hz", two],
+                rule: CrossRule::RateForChannels { rate_hz: rate.as_f64(), max_hz: chains.max_rate().as_f64() },
+            });
         }
         let below_rate = |key: &'static str, hz: u64| {
             if hz > rate.get() {
-                return Err(Error::BandwidthAboveRate { key, bandwidth_hz: hz as f64, rate_hz: rate.as_f64() });
+                return Err(ConfigError::Cross {
+                    paths: [key, "rate_hz"],
+                    rule: CrossRule::BandwidthAboveRate { bandwidth_hz: hz as f64, rate_hz: rate.as_f64() },
+                });
             }
             Ok(())
         };
@@ -461,8 +526,8 @@ impl From<&RadioConfig> for RawConfig {
 impl RadioConfig {
     /// A configuration from TOML text: the file's shape (serde), then the
     /// rules (`try_from`).
-    pub fn parse(text: &str) -> Result<RadioConfig, Error> {
-        let raw: RawConfig = toml::from_str(text).map_err(|e| Error::Toml(e.to_string()))?;
+    pub fn parse(text: &str) -> Result<RadioConfig, ConfigError> {
+        let raw: RawConfig = toml::from_str(text).map_err(|e| syntax(text, &e))?;
         RadioConfig::try_from(raw)
     }
 
@@ -500,14 +565,14 @@ impl RadioConfig {
     }
 
     /// An edit of the file, through the rules again.
-    fn edit(&self, f: impl FnOnce(&mut RawConfig) -> Result<(), Error>) -> Result<RadioConfig, Error> {
+    fn edit(&self, f: impl FnOnce(&mut RawConfig) -> Result<(), ConfigError>) -> Result<RadioConfig, ConfigError> {
         let mut raw = RawConfig::from(self);
         f(&mut raw)?;
         RadioConfig::try_from(raw)
     }
 
     /// Another rate: refused when the channels or a bandwidth do not allow it.
-    pub fn with_rate(&self, rate: RateHz) -> Result<RadioConfig, Error> {
+    pub fn with_rate(&self, rate: RateHz) -> Result<RadioConfig, ConfigError> {
         self.edit(|r| {
             r.rate_hz = rate.as_f64();
             Ok(())
@@ -515,27 +580,27 @@ impl RadioConfig {
     }
 
     /// Another rx LO; an error without an `[rx]`.
-    pub fn with_rx_lo(&self, lo: LoHz) -> Result<RadioConfig, Error> {
+    pub fn with_rx_lo(&self, lo: LoHz) -> Result<RadioConfig, ConfigError> {
         self.edit(|r| {
-            r.rx.as_mut().ok_or_else(|| Error::NotInConfig("[rx]".into()))?.lo_hz = lo.as_f64();
+            r.rx.as_mut().ok_or_else(|| ConfigError::NotInConfig("[rx]".into()))?.lo_hz = lo.as_f64();
             Ok(())
         })
     }
 
     /// Another rx filter setting: refused above the rate.
-    pub fn with_rx_bandwidth(&self, bandwidth: RxBandwidthHz) -> Result<RadioConfig, Error> {
+    pub fn with_rx_bandwidth(&self, bandwidth: RxBandwidthHz) -> Result<RadioConfig, ConfigError> {
         self.edit(|r| {
-            r.rx.as_mut().ok_or_else(|| Error::NotInConfig("[rx]".into()))?.bandwidth_hz = bandwidth.as_f64();
+            r.rx.as_mut().ok_or_else(|| ConfigError::NotInConfig("[rx]".into()))?.bandwidth_hz = bandwidth.as_f64();
             Ok(())
         })
     }
 
     /// Another gain of rx channel `c`; an error for a channel not in use.
-    pub fn with_rx_gain(&self, c: Ch, gain: RxGainIndex) -> Result<RadioConfig, Error> {
+    pub fn with_rx_gain(&self, c: Ch, gain: RxGainIndex) -> Result<RadioConfig, ConfigError> {
         self.edit(|r| {
-            let rx = r.rx.as_mut().ok_or_else(|| Error::NotInConfig("[rx]".into()))?;
+            let rx = r.rx.as_mut().ok_or_else(|| ConfigError::NotInConfig("[rx]".into()))?;
             let ch = match c { Ch::Ch0 => &mut rx.ch0, Ch::Ch1 => &mut rx.ch1 };
-            ch.as_mut().ok_or_else(|| Error::NotInConfig(format!("rx.{c}")))?.gain_db = gain.gain_db();
+            ch.as_mut().ok_or_else(|| ConfigError::NotInConfig(format!("rx.{c}")))?.gain_db = gain.gain_db();
             Ok(())
         })
     }
@@ -818,13 +883,13 @@ mod tests {
     type Config = RawConfig;
 
     impl RawConfig {
-        fn parse(text: &str) -> Result<RawConfig, Error> {
-            let r: RawConfig = toml::from_str(text).map_err(|e| Error::Toml(e.to_string()))?;
+        fn parse(text: &str) -> Result<RawConfig, ConfigError> {
+            let r: RawConfig = toml::from_str(text).map_err(|e| syntax(text, &e))?;
             r.validate()?;
             Ok(r)
         }
 
-        fn validate(&self) -> Result<(), Error> {
+        fn validate(&self) -> Result<(), ConfigError> {
             RadioConfig::try_from(self.clone()).map(drop)
         }
 
@@ -882,7 +947,7 @@ mod tests {
         .unwrap()
     }
 
-    fn with(f: impl FnOnce(&mut Config)) -> Result<(), Error> {
+    fn with(f: impl FnOnce(&mut Config)) -> Result<(), ConfigError> {
         let mut c = base();
         f(&mut c);
         c.validate()
@@ -897,9 +962,9 @@ mod tests {
     }
 
     /// The Range error's key and value, or a panic.
-    fn range_of(r: Result<(), Error>) -> (String, f64) {
+    fn range_of(r: Result<(), ConfigError>) -> (String, f64) {
         match r {
-            Err(Error::Range { key, value, .. }) => (key, value),
+            Err(ConfigError::Field { path, value, rule: FieldRule::Range { .. } }) => (path, value),
             other => panic!("expected a range error, got {other:?}"),
         }
     }
@@ -951,14 +1016,14 @@ mod tests {
     fn what_this_image_cannot_run_is_rejected() {
         let external = MINIMAL.replace("rate_hz = 1e6", "rate_hz = 1e6\nreference = \"external\"");
         let e = Config::parse(&external).unwrap_err();
-        assert!(matches!(e, Error::NotBuilt { key: "reference", value: "external", .. }), "{e:?}");
+        assert!(matches!(e, ConfigError::NotBuilt { key: "reference", value: "external", .. }), "{e:?}");
         assert_eq!(e.to_string(),
                    "reference = \"external\": not built yet (the ADF4001's lock output reaches no FPGA input in this image, so a lock to REF cannot be confirmed; the host does not yet write its charge pump to normal mode)");
         // negative control: internal, written out, is fine
         assert!(Config::parse(&MINIMAL.replace("rate_hz = 1e6", "rate_hz = 1e6\nreference = \"internal\"")).is_ok());
         // no antenna key: the switches are not driven
         match Config::parse(&MINIMAL.replace("gain_db = 30", "gain_db = 30, antenna = \"RX2\"")) {
-            Err(Error::Toml(m)) => assert!(m.contains("unknown field `antenna`"), "{m}"),
+            Err(ConfigError::Syntax { message: m, .. }) => assert!(m.contains("unknown field `antenna`"), "{m}"),
             other => panic!("{other:?}"),
         }
     }
@@ -978,10 +1043,35 @@ mod tests {
         ];
         for (text, needle) in cases {
             match Config::parse(&text) {
-                Err(Error::Toml(m)) => assert!(m.contains(needle), "{needle:?} not in {m:?}"),
+                Err(ConfigError::Syntax { message: m, .. }) => assert!(m.contains(needle), "{needle:?} not in {m:?}"),
                 other => panic!("{text}\n-> {other:?}"),
             }
         }
+    }
+
+    /// TYP-C4b: toml's refusal keeps its place, the line and column (from
+    /// 1, the column in characters) where its span begins.
+    #[test]
+    fn a_syntax_error_names_its_line_and_column() {
+        let unknown = MINIMAL.replace("rate_hz = 1e6", "rate_hz = 1e6\ngain = 3");
+        let Err(ConfigError::Syntax { line, column, message }) = RadioConfig::parse(&unknown) else { panic!("accepted") };
+        assert_eq!((line, column), (2, 1), "{message}");
+        assert!(message.starts_with("unknown field `gain`"), "{message}");
+        let e = RadioConfig::parse(&unknown).unwrap_err().to_string();
+        assert!(e.starts_with("configuration, line 2, column 1: unknown field `gain`"), "{e}");
+        // a value of the wrong type, inside an inline table: its column
+        let typed = MINIMAL.replace("gain_db = 30", "gain_db = \"thirty\"");
+        let Err(ConfigError::Syntax { line, column, message }) = RadioConfig::parse(&typed) else { panic!("accepted") };
+        assert_eq!((line, column), (5, 19), "{message}");
+        // a column counts characters, not bytes: two-byte characters before
+        // the error, on its line, move it as far as ASCII ones do
+        let at = |key: &str| {
+            let text = MINIMAL.replace("rate_hz = 1e6", &format!("rate_hz = 1e6\n\"{key}\" = 1 2"));
+            let Err(ConfigError::Syntax { line, column, .. }) = RadioConfig::parse(&text) else { panic!("accepted") };
+            (line, column)
+        };
+        assert_eq!(at("\u{b5}\u{b5}"), at("uu"));
+        assert_eq!(at("uu").0, 2);
     }
 
     // -- limits, each at its boundary ---------------------------------------
@@ -999,15 +1089,16 @@ mod tests {
         };
         assert_eq!(with(|c| low(c, MIN_RATE)), Ok(()));
         assert_eq!(range_of(with(|c| low(c, MIN_RATE - 1.0))), ("rate_hz".into(), MIN_RATE - 1.0));
-        assert!(matches!(with(|c| c.rate_hz = f64::NAN), Err(Error::NotWholeHz { .. })));
+        assert!(matches!(with(|c| c.rate_hz = f64::NAN), Err(ConfigError::Field { rule: FieldRule::WholeHz, .. })));
         // 2 channels in either direction: 30.72 MS/s
         let two_rx = |c: &mut Config| rx(c).ch1 = Some(RxChannel { gain_db: 0.0 });
         let two_tx = |c: &mut Config| tx(c).ch1 = Some(TxChannel { gain_db: 0.0 });
-        for two in [two_rx as fn(&mut Config), two_tx] {
+        for (two, ch1) in [(two_rx as fn(&mut Config), "rx.ch1"), (two_tx, "tx.ch1")] {
             assert_eq!(with(|c| { two(c); c.rate_hz = 30.72e6 }), Ok(()));
             assert_eq!(
                 with(|c| { two(c); c.rate_hz = 30_720_001.0 }),
-                Err(Error::RateForChannels { rate_hz: 30_720_001.0, max_hz: 30.72e6 })
+                Err(ConfigError::Cross { paths: ["rate_hz", ch1],
+                                         rule: CrossRule::RateForChannels { rate_hz: 30_720_001.0, max_hz: 30.72e6 } })
             );
         }
     }
@@ -1041,7 +1132,7 @@ mod tests {
             assert_eq!(with(|c| set(c, 10e6)), Ok(()));
             assert_eq!(
                 with(|c| set(c, 10_000_001.0)),
-                Err(Error::BandwidthAboveRate { key, bandwidth_hz: 10_000_001.0, rate_hz: 10e6 })
+                Err(ConfigError::Cross { paths: [key, "rate_hz"], rule: CrossRule::BandwidthAboveRate { bandwidth_hz: 10_000_001.0, rate_hz: 10e6 } })
             );
         }
         // the tx maximum below the rx one: 41 MHz is rx-only
@@ -1058,7 +1149,7 @@ mod tests {
             assert_eq!(range_of(with(set(db))), ("rx.ch0.gain_db".into(), db));
         }
         for db in [30.5, 0.25, 75.75] {
-            assert_eq!(with(set(db)), Err(Error::Step { key: "rx.ch0.gain_db".into(), value: db, step: 1.0 }));
+            assert_eq!(with(set(db)), Err(ConfigError::Field { path: "rx.ch0.gain_db".into(), value: db, rule: FieldRule::Step { step: 1.0 } }));
         }
         // the key names the channel
         let ch1 = with(|c| rx(c).ch1 = Some(RxChannel { gain_db: 77.0 }));
@@ -1075,18 +1166,18 @@ mod tests {
             assert_eq!(range_of(with(set(db))), ("tx.ch0.gain_db".into(), db));
         }
         for db in [0.1, 30.3, 89.7] {
-            assert_eq!(with(set(db)), Err(Error::Step { key: "tx.ch0.gain_db".into(), value: db, step: 0.25 }));
+            assert_eq!(with(set(db)), Err(ConfigError::Field { path: "tx.ch0.gain_db".into(), value: db, rule: FieldRule::Step { step: 0.25 } }));
         }
     }
 
     #[test]
     fn a_section_needs_a_channel_and_a_one_channel_direction_is_channel_0() {
-        assert_eq!(with(|c| rx(c).ch0 = None), Err(Error::NoChannel("rx")));
-        assert_eq!(with(|c| tx(c).ch0 = None), Err(Error::NoChannel("tx")));
+        assert_eq!(with(|c| rx(c).ch0 = None), Err(ConfigError::Cross { paths: ["rx.ch0", "rx.ch1"], rule: CrossRule::NoChannel }));
+        assert_eq!(with(|c| tx(c).ch0 = None), Err(ConfigError::Cross { paths: ["tx.ch0", "tx.ch1"], rule: CrossRule::NoChannel }));
         assert_eq!(with(|c| c.tx = None), Ok(())); // the whole section away: tx off
         // ch1 alone would run as a one-channel port carrying channel 0
-        assert_eq!(with(|c| { let ch0 = rx(c).ch0.take(); rx(c).ch1 = ch0; }), Err(Error::OnlyChannel1("rx")));
-        assert_eq!(with(|c| { let ch0 = tx(c).ch0.take(); tx(c).ch1 = ch0; }), Err(Error::OnlyChannel1("tx")));
+        assert_eq!(with(|c| { let ch0 = rx(c).ch0.take(); rx(c).ch1 = ch0; }), Err(ConfigError::Cross { paths: ["rx.ch0", "rx.ch1"], rule: CrossRule::OnlyChannel1 }));
+        assert_eq!(with(|c| { let ch0 = tx(c).ch0.take(); tx(c).ch1 = ch0; }), Err(ConfigError::Cross { paths: ["tx.ch0", "tx.ch1"], rule: CrossRule::OnlyChannel1 }));
         // ch0 alone, or both, are the one- and two-channel cases
         assert_eq!(with(|c| rx(c).ch1 = None), Ok(()));
         assert_eq!(with(|c| { rx(c).ch1 = Some(RxChannel { gain_db: 0.0 }); }), Ok(()));
@@ -1094,7 +1185,7 @@ mod tests {
 
     #[test]
     fn messages_name_the_key_the_value_and_the_way_out() {
-        let text = |r: Result<(), Error>| r.unwrap_err().to_string();
+        let text = |r: Result<(), ConfigError>| r.unwrap_err().to_string();
         assert_eq!(text(with(|c| rx(c).lo_hz = 6_000_000_001.0)), "rx.lo_hz = 6.000000001 GHz: outside 70 MHz to 6 GHz");
         assert_eq!(text(with(|c| tx(c).ch0.as_mut().unwrap().gain_db = 0.1)), "tx.ch0.gain_db = 0.1: not a multiple of 0.25 dB");
         assert_eq!(text(with(|c| rx(c).ch0 = None)), "[rx] has no channel: add ch0 and/or ch1, or remove the section");
@@ -1679,8 +1770,8 @@ mod tests {
             ("rx.bandwidth_hz", |c, hz| rx(c).bandwidth_hz = hz),
             ("tx.bandwidth_hz", |c, hz| tx(c).bandwidth_hz = hz),
         ] {
-            assert_eq!(with(|c| set(c, 2e6 + 0.5)), Err(Error::NotWholeHz { key: key.into(), value: 2e6 + 0.5 }), "{key}");
-            assert!(matches!(with(|c| set(c, f64::NAN)), Err(Error::NotWholeHz { .. })), "{key}");
+            assert_eq!(with(|c| set(c, 2e6 + 0.5)), Err(ConfigError::Field { path: key.into(), value: 2e6 + 0.5, rule: FieldRule::WholeHz }), "{key}");
+            assert!(matches!(with(|c| set(c, f64::NAN)), Err(ConfigError::Field { rule: FieldRule::WholeHz, .. })), "{key}");
         }
         let e = Config::parse(&MINIMAL.replace("lo_hz = 100e6", "lo_hz = 100000000.5")).unwrap_err();
         assert_eq!(e.to_string(), "rx.lo_hz = 100000000.5: not a whole number of hertz");
@@ -1710,21 +1801,21 @@ mod tests {
         let two = RadioConfig::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 145e6\nbandwidth_hz = 20e6\n\
                                       ch0 = { gain_db = 35 }\nch1 = { gain_db = 76 }\n").unwrap();
         let rate = |hz| RateHz::new(hz).unwrap();
-        assert_eq!(two.with_rate(rate(30_720_001)), Err(Error::RateForChannels { rate_hz: 30_720_001.0, max_hz: 30.72e6 }));
+        assert_eq!(two.with_rate(rate(30_720_001)), Err(ConfigError::Cross { paths: ["rate_hz", "rx.ch1"], rule: CrossRule::RateForChannels { rate_hz: 30_720_001.0, max_hz: 30.72e6 } }));
         assert_eq!(two.with_rate(rate(15_360_000)).unwrap_err(),
-                   Error::BandwidthAboveRate { key: "rx.bandwidth_hz", bandwidth_hz: 20e6, rate_hz: 15.36e6 });
+                   ConfigError::Cross { paths: ["rx.bandwidth_hz", "rate_hz"], rule: CrossRule::BandwidthAboveRate { bandwidth_hz: 20e6, rate_hz: 15.36e6 } });
         let half = two.with_rx_bandwidth(RxBandwidthHz::new(15_360_000).unwrap()).unwrap().with_rate(rate(15_360_000)).unwrap();
         assert_eq!((half.rate().get(), half.rx().unwrap().bandwidth().get(), half.rx().unwrap().lo()), (15_360_000, 15_360_000, two.rx().unwrap().lo()));
-        assert!(matches!(two.with_rx_bandwidth(RxBandwidthHz::new(30_720_001).unwrap()), Err(Error::BandwidthAboveRate { .. })));
+        assert!(matches!(two.with_rx_bandwidth(RxBandwidthHz::new(30_720_001).unwrap()), Err(ConfigError::Cross { rule: CrossRule::BandwidthAboveRate { .. }, .. })));
         let g = two.with_rx_gain(Ch::Ch1, RxGainIndex::new(34).unwrap()).unwrap();
         assert_eq!(g.rx().unwrap().chans(), &Chans::Both([RxGainIndex::new(35).unwrap(), RxGainIndex::new(34).unwrap()]));
         let lo = two.with_rx_lo(LoHz::new(433_000_000).unwrap()).unwrap();
         assert_eq!((lo.rx().unwrap().lo().get(), lo.rate()), (433_000_000, two.rate()));
         // what the configuration does not have is not created by an edit
         let one = RadioConfig::parse(MINIMAL).unwrap();
-        assert_eq!(one.with_rx_gain(Ch::Ch1, RxGainIndex::new(1).unwrap()), Err(Error::NotInConfig("rx.ch1".into())));
+        assert_eq!(one.with_rx_gain(Ch::Ch1, RxGainIndex::new(1).unwrap()), Err(ConfigError::NotInConfig("rx.ch1".into())));
         let none = RadioConfig::parse("rate_hz = 1e6\n").unwrap();
-        assert_eq!(none.with_rx_lo(LoHz::MIN), Err(Error::NotInConfig("[rx]".into())));
+        assert_eq!(none.with_rx_lo(LoHz::MIN), Err(ConfigError::NotInConfig("[rx]".into())));
         // muted: every tx channel at the most attenuation; receive_only: no tx
         let ex = RadioConfig::parse(EXAMPLE).unwrap();
         assert_eq!(ex.muted().tx().unwrap().chans(), &Chans::Both([TxAtten::MUTE; 2]));

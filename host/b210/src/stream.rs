@@ -75,10 +75,10 @@ pub const REPORTED: usize = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("{0}")]
+    /// The link, a transfer's error among them (`usb::Error::Transfer`:
+    /// one path for every USB failure, TYP-C4b).
+    #[error(transparent)]
     Usb(#[from] usb::Error),
-    #[error("USB transfer: {0}")]
-    Transfer(#[from] TransferError),
     #[error("no rx transfer within {0:?}")]
     RxStalled(Duration),
     #[error("the rx stream did not start: no START_OF_BURST packet within {wait:?} \
@@ -101,8 +101,10 @@ pub enum Error {
     Refused { rx_ctrl: u32, cause: Option<&'static str>, format: Format, channels: u8, port: &'static str },
     #[error("tx packet: {0}")]
     TxPacket(proto::Error),
-    #[error("{0}")]
-    Sink(&'static str),
+    /// The consumer's error, which ended the stream (its own type, for
+    /// the caller that made it to match).
+    #[error(transparent)]
+    Sink(Box<dyn std::error::Error + Send + Sync>),
     /// rate x bytes per sample time is not below the bus's 400 MB/s.
     #[error("stream {rate_hz} Hz x {channels} channel(s) at {format}: {bytes_per_s} B/s is not below \
              the bus's {BUS_BYTES_PER_SEC} B/s; use sc12, fewer channels or a lower rate")]
@@ -111,6 +113,13 @@ pub enum Error {
     #[error("the data port is {port}, but the stream asks for {channels} channel(s): apply a \
              configuration with the same channel count")]
     Port { channels: usize, port: &'static str },
+}
+
+/// A transfer's error is the link's: `Usb(usb::Error::Transfer(..))`.
+impl From<TransferError> for Error {
+    fn from(e: TransferError) -> Error {
+        Error::Usb(usb::Error::Transfer(e))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

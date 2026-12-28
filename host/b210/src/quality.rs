@@ -890,8 +890,7 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
             out.push(format!("SPUR at {:.3} kHz, {:.1} dBc, not a harmonic or the image: an interferer, a clock \
                 product, or a second signal in the band.", s.freq / 1e3, s.db));
         }
-    } else if receiver_noise_only(r, origin) {
-        let b = r.band.expect("receiver_noise_only has a band");
+    } else if let Some(b) = r.band.filter(|_| receiver_noise_only(r, origin)) {
         out.push(format!("RECEIVER NOISE ONLY: nothing above the floor ({:.1} dBFS/Hz): no part of the band stands \
             over its neighbours ({:+.2} dB, the most) and the power holds still ({:.2} dB from segment to segment), \
             as the receiver's own noise does; raise the gain (CLIPPING is the limit).",
@@ -1431,7 +1430,7 @@ mod tests {
                 re[*k] = amp as f32 * bit() / std::f32::consts::SQRT_2;
                 im[*k] = -(amp as f32 * bit() / std::f32::consts::SQRT_2);
             }
-            dsp::fft(&mut re, &mut im);
+            dsp::fft(&mut re, &mut im).unwrap();
             for t in 0..n {
                 out.extend([re[t] as f64 / n as f64 * (n as f64).sqrt(), -im[t] as f64 / n as f64 * (n as f64).sqrt()]);
             }
@@ -1490,7 +1489,7 @@ mod tests {
     fn board_noise(frames: usize, sigma: f64, seed: u64, rate: f64) -> Vec<f64> {
         let x = gaussian(frames, sigma, seed);
         let (mut re, mut im): (Vec<f32>, Vec<f32>) = x.as_chunks::<2>().0.iter().map(|p| (p[0] as f32, p[1] as f32)).unzip();
-        dsp::fft(&mut re, &mut im);
+        dsp::fft(&mut re, &mut im).unwrap();
         let w = BOARD_NOISE_DB.len();
         for k in 0..frames {
             let f = if k < frames / 2 { k as f64 } else { k as f64 - frames as f64 } / frames as f64;
@@ -1504,7 +1503,7 @@ mod tests {
         }
         // the inverse by the forward transform: x = conj(FFT(conj(X))) / n
         im.iter_mut().for_each(|v| *v = -*v);
-        dsp::fft(&mut re, &mut im);
+        dsp::fft(&mut re, &mut im).unwrap();
         re.iter().zip(&im).flat_map(|(r, i)| [*r as f64 / frames as f64, -*i as f64 / frames as f64]).collect()
     }
 

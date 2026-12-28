@@ -35,9 +35,28 @@
 use crate::sample::Code12;
 
 /// In-place iterative radix-2 FFT, unnormalised (a DC input of A gives N A
-/// in bin 0), negative frequencies in the upper half.
-pub fn fft(re: &mut [f32], im: &mut [f32]) {
-    fft_with(&twiddles(re.len()), re, im);
+/// in bin 0), negative frequencies in the upper half; two slices of one
+/// power-of-two length, else `FftLen` and nothing changed (STR-S8H).
+pub fn fft(re: &mut [f32], im: &mut [f32]) -> Result<(), FftLen> {
+    let n = re.len();
+    if !n.is_power_of_two() || im.len() != n {
+        return Err(FftLen { re: n, im: im.len() });
+    }
+    fft_with(&twiddles(n), re, im);
+    Ok(())
+}
+
+/// An FFT's input that is not two slices of one power-of-two length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("an FFT of {re} and {im} values: it needs two slices of one power-of-two length")]
+pub struct FftLen {
+    pub re: usize,
+    pub im: usize,
+}
+
+#[cfg(test)]
+fn fft_unchecked(re: &mut [f32], im: &mut [f32]) {
+    fft(re, im).expect("a power-of-two FFT");
 }
 
 /// The twiddles of an n-point FFT, stage by stage (len = 2, 4 .. n): at stage
@@ -56,8 +75,9 @@ fn twiddles(n: usize) -> Vec<Vec<(f32, f32)>> {
 
 fn fft_with(twiddles: &[Vec<(f32, f32)>], re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
-    assert!(n.is_power_of_two() && im.len() == n, "power-of-two FFT");
-    assert!(1 << twiddles.len() == n, "the twiddles of this size");
+    // the callers' sizes: `fft` checks them, the plans make them
+    debug_assert!(n.is_power_of_two() && im.len() == n, "power-of-two FFT");
+    debug_assert!(1 << twiddles.len() == n, "the twiddles of this size");
     // bit reversal: index i is read from the index with i's bits reversed
     let mut j = 0usize;
     for i in 1..n {
@@ -200,8 +220,11 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// `n`: a power of two.
+    /// `n` points, a power of two: another `n` is reduced to the largest
+    /// power of two below it, at least 16, as `welch` reduces its `n`
+    /// (`Plan::n` says which; STR-S8H).
     pub fn new(n: usize) -> Plan {
+        let n = 1usize << n.max(16).ilog2();
         let window = window(n);
         let scale = 1.0 / (n as f64 * window.iter().map(|v| (*v as f64).powi(2)).sum::<f64>());
         Plan { window, twiddles: twiddles(n), scale }
@@ -335,6 +358,21 @@ mod tests {
         }).collect()
     }
 
+    /// STR-S8H: a size the transform cannot take is an error, the values
+    /// untouched; a plan's size is a power of two (welch's rule).
+    #[test]
+    fn a_size_the_fft_cannot_take_is_refused() {
+        for (r, i) in [(12, 12), (16, 8), (0, 0)] {
+            let (mut re, mut im) = (vec![1.0f32; r], vec![0.0f32; i]);
+            assert_eq!(fft(&mut re, &mut im), Err(FftLen { re: r, im: i }));
+            assert!(re.iter().all(|&v| v == 1.0));
+        }
+        assert_eq!(fft(&mut [1.0; 16], &mut [0.0; 16]), Ok(()));
+        for (n, planned) in [(1000, 512), (1024, 1024), (3, 16), (0, 16)] {
+            assert_eq!(Plan::new(n).n(), planned, "{n}");
+        }
+    }
+
     #[test]
     fn a_tone_lands_in_its_own_bin_and_nowhere_else() {
         let n = 1024;
@@ -343,7 +381,7 @@ mod tests {
                 let a = 2.0 * std::f64::consts::PI * (k * t % n) as f64 / n as f64;
                 (a.cos() as f32, a.sin() as f32)
             }).unzip();
-            fft(&mut re, &mut im);
+            fft_unchecked(&mut re, &mut im);
             for i in 0..n {
                 let p = (re[i] * re[i] + im[i] * im[i]) as f64;
                 if i == k { assert!((p - (n * n) as f64).abs() < 1e-3 * (n * n) as f64, "k={k}: {p}"); }
@@ -360,7 +398,7 @@ mod tests {
         let (re, im): (Vec<f32>, Vec<f32>) = (0..n).map(|_| (r(), r())).unzip();
         let time: f64 = re.iter().chain(&im).map(|v| (*v as f64).powi(2)).sum();
         let (mut xr, mut xi) = (re, im);
-        fft(&mut xr, &mut xi);
+        fft_unchecked(&mut xr, &mut xi);
         let freq: f64 = xr.iter().chain(&xi).map(|v| (*v as f64).powi(2)).sum::<f64>() / n as f64;
         assert!((time - freq).abs() < 1e-4 * time);
     }
@@ -426,7 +464,7 @@ mod tests {
         let f = 100.5 / n as f64;
         let (mut re, mut im) = exact(n, f, 1.0);
         for t in 0..n { re[t] *= w[t]; im[t] *= w[t]; }
-        fft(&mut re, &mut im);
+        fft_unchecked(&mut re, &mut im);
         let p: Vec<f64> = (0..n).map(|k| (re[k] as f64).powi(2) + (im[k] as f64).powi(2)).collect();
         let peak = p.iter().cloned().fold(0.0, f64::max);
         for (k, v) in p.iter().enumerate() {
@@ -436,7 +474,7 @@ mod tests {
         // the per-bin peak of a bin-centred tone matches the closed form
         let (mut re, mut im) = exact(n, 100.0 / n as f64, 1.0);
         for t in 0..n { re[t] *= w[t]; im[t] *= w[t]; }
-        fft(&mut re, &mut im);
+        fft_unchecked(&mut re, &mut im);
         let sw2: f64 = w.iter().map(|v| (*v as f64).powi(2)).sum();
         let peak_db = 10.0 * (((re[100] as f64).powi(2) + (im[100] as f64).powi(2)) / (n as f64 * sw2)).log10();
         assert!((peak_db - peak_bin_db()).abs() < 1e-3, "{peak_db} vs {}", peak_bin_db());
@@ -449,7 +487,7 @@ mod tests {
     fn noise_bins_is_the_sum_of_the_bins_power_correlations() {
         let n = 4096;
         let (mut re, mut im): (Vec<f32>, Vec<f32>) = window(n).iter().map(|v| (v * v, 0.0)).unzip();
-        fft(&mut re, &mut im);
+        fft_unchecked(&mut re, &mut im);
         let at = |m: usize| (re[m] as f64).powi(2) + (im[m] as f64).powi(2);
         let sum: f64 = (0..n).map(|m| at(m) / at(0)).sum();
         assert!((sum - noise_bins(n)).abs() < 1e-4, "{sum} vs {}", noise_bins(n));

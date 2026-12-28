@@ -21,7 +21,7 @@ pub struct Chip<B: Bus = Mock> {
 
 impl<B: Bus> Chip<B> {
     /// `Ad9361::init` on `bus`.
-    pub fn init(mut bus: B) -> Result<Chip<B>> {
+    pub fn init(mut bus: B) -> Result<Chip<B>, B::Error> {
         let ad = Ad9361::init(&mut bus)?;
         Ok(Chip { ad, bus })
     }
@@ -100,6 +100,8 @@ impl Mock {
 }
 
 impl Bus for Mock {
+    type Error = std::convert::Infallible;
+
     fn write(&mut self, reg: AdReg, value: u8) -> Result<()> {
         let reg = reg.get();
         self.queued += 1;

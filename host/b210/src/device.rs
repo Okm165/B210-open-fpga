@@ -172,8 +172,16 @@ pub struct Spi<E: Exec> {
     pub stats: Stats,
 }
 
-fn bus_error(e: impl std::error::Error + Send + Sync + 'static) -> ad9361::Error {
-    ad9361::Error::Bus(Box::new(e))
+/// The FPGA's SPI path failing, as the driver's bus error (`Bus::Error`
+/// of [`Spi`]): a command packet whose result never came, or an operation
+/// the FPGA answered with an error status. [`Error`] takes it apart into
+/// its `Lost` and its `Usb`.
+#[derive(Debug, thiserror::Error)]
+pub enum BusError {
+    #[error(transparent)]
+    Lost(#[from] Lost),
+    #[error(transparent)]
+    Usb(#[from] usb::Error),
 }
 
 fn status_error(r: &Reply) -> usb::Error {
@@ -186,10 +194,12 @@ fn status_error(r: &Reply) -> usb::Error {
 /// are named so that the reader knows what the chip may or may not have
 /// done.
 #[derive(Debug, thiserror::Error)]
-#[error("{source}; {} operation(s) lost, not sent again: {}", ops.len(), describe(ops))]
+#[error("{usb}; {} operation(s) lost, not sent again: {}", ops.len(), describe(ops))]
 pub struct Lost {
     pub ops: Vec<Op>,
-    source: usb::Error,
+    /// Why the result did not come (in the message, so not a `source`:
+    /// it is said once).
+    pub usb: usb::Error,
 }
 
 /// Operations as a reader names them, the first `NAMED`, then how many more.
@@ -228,7 +238,7 @@ impl<E: Exec> Spi<E> {
         &mut self.ctrl
     }
 
-    fn push(&mut self, op: Op, tag: Tag) -> ad9361::Result<()> {
+    fn push(&mut self, op: Op, tag: Tag) -> ad9361::Result<(), BusError> {
         if self.queue.len() == proto::MAX_OPS {
             self.run()?;
         }
@@ -246,7 +256,7 @@ impl<E: Exec> Spi<E> {
     /// Execute the queue as one command packet and sort its results. The
     /// packet leaves the queue before it is sent: whatever becomes of it,
     /// it is never sent again.
-    fn run(&mut self) -> ad9361::Result<()> {
+    fn run(&mut self) -> ad9361::Result<(), BusError> {
         if self.queue.is_empty() {
             return Ok(());
         }
@@ -256,7 +266,7 @@ impl<E: Exec> Spi<E> {
             Ok(r) => r,
             Err(source) => {
                 self.forget();
-                return Err(bus_error(Lost { ops, source }));
+                return Err(ad9361::Error::Bus(Lost { ops, usb: source }.into()));
             }
         };
         self.stats.packets += 1;
@@ -274,7 +284,7 @@ impl<E: Exec> Spi<E> {
                 (Tag::Read, Status::Ok) => self.values.push(r.data as u8),
                 _ => {
                     self.forget();
-                    return Err(bus_error(status_error(r)));
+                    return Err(ad9361::Error::Bus(status_error(r).into()));
                 }
             }
         }
@@ -282,22 +292,24 @@ impl<E: Exec> Spi<E> {
     }
 
     /// Run the queue; the first POLL timeout not yet reported.
-    fn run_checked(&mut self) -> ad9361::Result<()> {
+    fn run_checked(&mut self) -> ad9361::Result<(), BusError> {
         self.run()?;
-        self.failed.take().map_or(Ok(()), Err)
+        self.failed.take().map_or(Ok(()), |e| Err(e.on()))
     }
 }
 
 impl<E: Exec> Bus for Spi<E> {
-    fn write(&mut self, reg: AdReg, value: u8) -> ad9361::Result<()> {
+    type Error = BusError;
+
+    fn write(&mut self, reg: AdReg, value: u8) -> ad9361::Result<(), BusError> {
         self.push(Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_write(reg, value) }, Tag::Plain)
     }
 
-    fn wait(&mut self, us: u32) -> ad9361::Result<()> {
+    fn wait(&mut self, us: u32) -> ad9361::Result<(), BusError> {
         self.push(Op::Wait { us: Micros(us) }, Tag::Plain)
     }
 
-    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> ad9361::Result<()> {
+    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> ad9361::Result<(), BusError> {
         self.push(Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_read(reg) }, Tag::Plain)?;
         // ms = 0: one POLL of one try; else ceil(ms / 255) POLLs
         let n = ms.div_ceil(POLL_MAX_MS).max(1);
@@ -310,7 +322,7 @@ impl<E: Exec> Bus for Spi<E> {
         Ok(())
     }
 
-    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> ad9361::Result<[u8; N]> {
+    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> ad9361::Result<[u8; N], BusError> {
         self.values.clear();
         for reg in regs {
             self.push(Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_read(reg) }, Tag::Read)?;
@@ -321,7 +333,7 @@ impl<E: Exec> Bus for Spi<E> {
         Ok(std::array::from_fn(|k| v[k]))
     }
 
-    fn flush(&mut self) -> ad9361::Result<()> {
+    fn flush(&mut self) -> ad9361::Result<(), BusError> {
         self.run_checked()
     }
 }
@@ -418,12 +430,17 @@ pub fn hold_reset<E: Exec>(ctrl: &mut E) -> usb::Result<()> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("{0}")]
+    #[error(transparent)]
     Usb(#[from] usb::Error),
-    #[error("{0}")]
+    /// A command packet whose result never came, on the way to the chip.
+    #[error(transparent)]
+    Lost(#[from] Lost),
+    /// What the chip answered (no bus in it: the bus's errors are `Usb`
+    /// and `Lost`).
+    #[error(transparent)]
     Ad9361(#[from] ad9361::Error),
-    #[error("{0}")]
-    Config(#[from] config::Error),
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
     #[error("AD9361 product id register {PRODUCT_ID:#05x} = {0:#04x} after reset, expected product 0x08 in bits 7:3 (any revision)")]
     ProductId(u8),
     #[error("the AD9361 is not configured after an earlier error or a reset; `apply` a configuration (it brings the chip up again) first")]
@@ -438,6 +455,18 @@ pub enum Error {
     /// reset instead (the transmitter off), else that failed too.
     #[error("muting the transmitter failed ({mute}); {}", held(.reset.as_deref()))]
     QuiesceFailed { mute: Box<Error>, reset: Option<Box<Error>> },
+}
+
+/// The driver's error on the FPGA's SPI path, taken apart: the bus's own
+/// as `Usb` or `Lost`, the chip's as `Ad9361`.
+impl From<ad9361::Error<BusError>> for Error {
+    fn from(e: ad9361::Error<BusError>) -> Error {
+        match e.split() {
+            Ok(chip) => Error::Ad9361(chip),
+            Err(BusError::Lost(l)) => Error::Lost(l),
+            Err(BusError::Usb(u)) => Error::Usb(u),
+        }
+    }
 }
 
 fn held(reset: Option<&Error>) -> String {
@@ -463,8 +492,8 @@ impl<E: Exec> Probe<'_, E> {
     }
 
     /// AD9361 registers, read over SPI.
-    pub fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> ad9361::Result<[u8; N]> {
-        self.0.read(regs)
+    pub fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N], Error> {
+        Ok(self.0.read(regs)?)
     }
 }
 
@@ -546,7 +575,7 @@ impl<E: Exec> Device<E> {
     }
 
     /// Run `f` on the driver; any error leaves the chip down.
-    fn on_chip<T>(&mut self, f: impl FnOnce(&mut Session<'_, Spi<E>>) -> ad9361::Result<T>) -> Result<T, Error> {
+    fn on_chip<T>(&mut self, f: impl FnOnce(&mut Session<'_, Spi<E>>) -> ad9361::Result<T, BusError>) -> Result<T, Error> {
         let r = f(&mut self.ad()?);
         r.map_err(|e| {
             self.poison();
@@ -955,6 +984,39 @@ mod tests {
             assert!(e.to_string().contains("results for 1 operations"), "more {more}: {e}");
             assert!(Device::bring_up(m).is_err(), "more {more}");
         }
+    }
+
+    /// TYP-C4b: a USB failure on the way to the chip is the link's error,
+    /// matched without a downcast: a disconnect during an apply is `Lost`
+    /// with the transfer's error in it; and a wrapper says its error once
+    /// (`transparent`: no source that repeats its message).
+    #[test]
+    fn a_disconnect_during_an_apply_is_matched_without_a_downcast() {
+        struct Unplugged { fpga: Fpga, gone: bool }
+        impl Exec for Unplugged {
+            fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies> {
+                if self.gone {
+                    return Err(usb::Error::Transfer(nusb::transfer::TransferError::Disconnected));
+                }
+                self.fpga.exec(ops)
+            }
+        }
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
+        let Ok(mut d) = Device::bring_up(Unplugged { fpga: Fpga::new(mock::settled), gone: false }) else { panic!("bring-up") };
+        d.ctrl().gone = true;
+        let e = d.apply(&example).unwrap_err();
+        let Error::Lost(Lost { usb: usb::Error::Transfer(nusb::transfer::TransferError::Disconnected), ops }) = &e else {
+            panic!("{e:?}")
+        };
+        assert!(!ops.is_empty(), "the operations lost are named");
+        // the chip's own errors carry no bus
+        let poll = ad9361::Error::<BusError>::Poll { reg: 0x247, mask: 2, want: 2, value: 0 };
+        assert!(matches!(Error::from(poll), Error::Ad9361(ad9361::Error::Poll { reg: 0x247, .. })));
+        // said once
+        let inner = usb::Error::Fx3State { state: 3, want: 4 };
+        let outer = Error::from(usb::Error::Fx3State { state: 3, want: 4 });
+        assert_eq!(outer.to_string(), inner.to_string());
+        assert!(std::error::Error::source(&outer).is_none(), "{outer}: its source repeats it");
     }
 
     #[test]
@@ -1417,7 +1479,7 @@ mod tests {
         d.apply(&example).unwrap();
         // a rate the driver cannot reach with 2 channels is no
         // configuration: it never reaches apply (TFo-R5b)
-        assert!(matches!(example.with_rate(crate::units::RateHz::new(40_000_000).unwrap()), Err(config::Error::RateForChannels { .. })));
+        assert!(matches!(example.with_rate(crate::units::RateHz::new(40_000_000).unwrap()), Err(config::ConfigError::Cross { rule: config::CrossRule::RateForChannels { .. }, .. })));
         assert_eq!(d.config(), Some(&example));
         // a change failing on the chip
         let other = example.with_rx_lo(crate::units::LoHz::new(915_000_000).unwrap()).unwrap();

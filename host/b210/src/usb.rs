@@ -386,7 +386,8 @@ pub fn open(depth_ms: f64) -> Result<Link<Nusb>> {
     std::thread::spawn(move || {
         let _ = realtime();
         open_here(depth_ms)
-    }).join().expect("the opening thread")
+    // a panic there is the caller's panic, not a second one (STR-S8H)
+    }).join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn open_here(depth_ms: f64) -> Result<Link<Nusb>> {

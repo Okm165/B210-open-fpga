@@ -69,7 +69,7 @@ impl std::fmt::Display for Image {
 /// What reading the board's clock and time can find besides a USB error.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("{0}")]
+    #[error(transparent)]
     Usb(#[from] usb::Error),
     #[error("the board measures {got} S/s (the FPGA's rate register, median of 7 windows of 1 ms), the configuration says {want}")]
     Rate { got: f64, want: f64 },
@@ -868,9 +868,12 @@ mod tests {
         let mut n = 0;
         let r = b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| {
             n += 1;
-            if n == 2 { Err(StreamError::Sink("the file writer stopped")) } else { Ok(false) }
+            if n == 2 { Err(StreamError::Sink(Box::new(std::io::Error::other("the file writer stopped")))) } else { Ok(false) }
         });
-        assert!(matches!(r, Err(StreamError::Sink(_))));
+        // the consumer's own error, its type kept (TYP-C4b)
+        let Err(StreamError::Sink(e)) = r else { panic!("{r:?}") };
+        assert_eq!(e.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::Other));
+        assert_eq!(StreamError::Sink(e).to_string(), "the file writer stopped");
         closed(&b, &h, 1);
         // a panic in the consumer, unwinding through the stream
         let (mut b, h) = board(Faults::default());
@@ -890,7 +893,7 @@ mod tests {
         // a transfer that fails
         let (mut b, h) = board(Faults { rx_errors: vec![4], ..Faults::default() });
         let r = b.rx().stream(TWO, RxSource::Pattern).unwrap().run(&mut Check::default(), &pattern, |_, _| Ok(false));
-        assert!(matches!(r, Err(StreamError::Transfer(nusb::transfer::TransferError::Fault))), "{r:?}");
+        assert!(matches!(r, Err(StreamError::Usb(usb::Error::Transfer(nusb::transfer::TransferError::Fault)))), "{r:?}");
         closed(&b, &h, 1);
         // headers that do not decode, BAD_TRANSFERS_IN_A_ROW transfers in a
         // row: the stream cannot be read (one fewer: it goes on, below)
@@ -1557,7 +1560,7 @@ mod tests {
         let (mut b, h) = board(Faults { tx_errors: vec![2], ..Faults::default() });
         let (_, mut tx) = b.split_unowned();
         let r = tx.send(burst(s, 1000, n, value), Duration::ZERO);
-        assert!(matches!(r, Err(StreamError::Transfer(_))), "{r:?}");
+        assert!(matches!(r, Err(StreamError::Usb(usb::Error::Transfer(_)))), "{r:?}");
         let end = *m(&h).tx.last().unwrap();
         assert_eq!((end.length, end.kind, end.flags), (proto::Length::MIN, Kind::Tx, Flags::END_OF_BURST), "a header-only END_OF_BURST");
         assert_eq!((end.format, end.channels), (Some(s.format()), s.channels().wire()));

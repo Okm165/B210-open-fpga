@@ -210,6 +210,7 @@ pub mod target;
 #[cfg(any(test, feature = "testing"))]
 pub mod mock;
 
+use std::convert::Infallible;
 use std::f64::consts::{LN_2, PI};
 use tables::GainTable;
 
@@ -229,12 +230,18 @@ macro_rules! parity {
     };
 }
 
-pub type Result<T> = std::result::Result<T, Error>;
+/// A result of the driver on a bus whose errors are `B` (none: a check
+/// that needs no bus).
+pub type Result<T, B = Infallible> = std::result::Result<T, Error<B>>;
 
+/// The driver's errors: the bus's own (`B`, `Bus::Error`: matched without
+/// a downcast, TYP-C4b), or what the chip answered. `Error` alone (no bus)
+/// is a check that needs none (`ProductId::parse`, the parity layer's
+/// ranges); `on` makes it any bus's error.
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
+pub enum Error<B = Infallible> {
     #[error("bus: {0}")]
-    Bus(Box<dyn std::error::Error + Send + Sync>),
+    Bus(B),
     #[error("AD9361 register {reg:#05x} = {value:#04x}: (value & {mask:#04x}) != {want:#04x} within the time limit")]
     Poll { reg: u16, mask: u8, want: u8, value: u8 },
     #[error("AD9361 product id register 0x037 & 0xf8 = {0:#04x}, expected product 0x08 in bits 7:3")]
@@ -247,6 +254,37 @@ pub enum Error {
     CalTone { tone: f64, bandwidth: f64 },
     #[error("tx quadrature calibration of TX port {port} did not converge at any of the 32 RX NCO phases: status 0x0A7 = {:#04x}, 0x0A8 = {:#04x} (bits 1:0 LO leakage, sideband converged)", status[0], status[1])]
     TxQuadCal { port: char, status: [u8; 2] },
+}
+
+impl Error {
+    /// The same error, as the error of a driver on a bus whose errors are
+    /// `B`.
+    pub fn on<B>(self) -> Error<B> {
+        match self {
+            Error::Bus(never) => match never {},
+            Error::Poll { reg, mask, want, value } => Error::Poll { reg, mask, want, value },
+            Error::ProductId(p) => Error::ProductId(p),
+            Error::State(s) => Error::State(s),
+            Error::Range { what, value, min, max } => Error::Range { what, value, min, max },
+            Error::CalTone { tone, bandwidth } => Error::CalTone { tone, bandwidth },
+            Error::TxQuadCal { port, status } => Error::TxQuadCal { port, status },
+        }
+    }
+}
+
+impl<B> Error<B> {
+    /// The bus's error, or the chip's error with no bus in it.
+    pub fn split(self) -> std::result::Result<Error, B> {
+        Ok(match self {
+            Error::Bus(b) => return Err(b),
+            Error::Poll { reg, mask, want, value } => Error::Poll { reg, mask, want, value },
+            Error::ProductId(p) => Error::ProductId(p),
+            Error::State(s) => Error::State(s),
+            Error::Range { what, value, min, max } => Error::Range { what, value, min, max },
+            Error::CalTone { tone, bandwidth } => Error::CalTone { tone, bandwidth },
+            Error::TxQuadCal { port, status } => Error::TxQuadCal { port, status },
+        })
+    }
 }
 
 /// The AD9361's product id register.
@@ -298,33 +336,37 @@ impl ProductId {
 ///   the queue, one `exec`, the low 8 bits of the last N results;
 /// - a queue reaching 126 operations (`proto::MAX_OPS`) is executed first.
 pub trait Bus {
+    /// What the bus itself can fail with (the chip's answers are
+    /// `Error`'s other variants).
+    type Error: std::error::Error + Send + Sync + 'static;
     /// Queue a write of `value` to register `reg`.
-    fn write(&mut self, reg: AdReg, value: u8) -> Result<()>;
+    fn write(&mut self, reg: AdReg, value: u8) -> Result<(), Self::Error>;
     /// Queue a wait of `us` microseconds.
-    fn wait(&mut self, us: u32) -> Result<()>;
+    fn wait(&mut self, us: u32) -> Result<(), Self::Error>;
     /// Queue a read of `reg` repeated until `value & mask == want`, for at
     /// most `ms` milliseconds (0: one read).
-    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> Result<()>;
+    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> Result<(), Self::Error>;
     /// Run the queue, then read `regs` in order.
-    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N]>;
+    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N], Self::Error>;
     /// Run the queue.
-    fn flush(&mut self) -> Result<()>;
+    fn flush(&mut self) -> Result<(), Self::Error>;
 }
 
 impl<B: Bus> Bus for &mut B {
-    fn write(&mut self, reg: AdReg, value: u8) -> Result<()> {
+    type Error = B::Error;
+    fn write(&mut self, reg: AdReg, value: u8) -> Result<(), B::Error> {
         (**self).write(reg, value)
     }
-    fn wait(&mut self, us: u32) -> Result<()> {
+    fn wait(&mut self, us: u32) -> Result<(), B::Error> {
         (**self).wait(us)
     }
-    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> Result<()> {
+    fn poll(&mut self, reg: AdReg, mask: u8, want: u8, ms: u32) -> Result<(), B::Error> {
         (**self).poll(reg, mask, want, ms)
     }
-    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N]> {
+    fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N], B::Error> {
         (**self).read(regs)
     }
-    fn flush(&mut self) -> Result<()> {
+    fn flush(&mut self) -> Result<(), B::Error> {
         (**self).flush()
     }
 }
@@ -954,7 +996,7 @@ impl Ad9361 {
     /// TX1 enabled at maximum attenuation, FDD. The driver holds no bus:
     /// each call borrows one (`on`), so whatever fails, the caller still
     /// has it (THT-11).
-    pub fn init<B: Bus>(bus: &mut B) -> Result<Ad9361> {
+    pub fn init<B: Bus>(bus: &mut B) -> Result<Ad9361, B::Error> {
         let mut st = Ad9361 {
             vcodivs: 0x00,
             inputsel: 0x30,
@@ -1045,7 +1087,7 @@ impl<B: Bus> Session<'_, B> {
     /// Run one public call's operations and the queue: its requests are
     /// remembered only if every operation and poll passed; any error
     /// forgets every request (module doc, Invariants).
-    fn op<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    fn op<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, B::Error>) -> Result<T, B::Error> {
         self.st.staged = self.st.req;
         let r = f(self).and_then(|v| self.bus.flush().map(|()| v));
         self.st.req = if r.is_ok() { self.st.staged } else { Requests::UNKNOWN };
@@ -1056,7 +1098,7 @@ impl<B: Bus> Session<'_, B> {
     /// words and the decimation reach, exactly. All calibrations run again
     /// (UHD set_clock_rate). The sequence of `uhd_set_rate` on the same
     /// value (law L3c).
-    pub fn set_rate(&mut self, rate: RateHz) -> Result<Reached> {
+    pub fn set_rate(&mut self, rate: RateHz) -> Result<Reached, B::Error> {
         self.uhd_set_rate(rate.as_f64())?;
         Ok(self.st.bb_words.expect("a rate set has BBPLL words").rate(self.st.rxfilt))
     }
@@ -1064,9 +1106,9 @@ impl<B: Bus> Session<'_, B> {
     parity! {
         /// Set the rate (samples per second per channel); the rate reached.
         /// All calibrations run again (UHD set_clock_rate).
-        fn uhd_set_rate(&mut self, rate: f64) -> Result<f64> {
+        fn uhd_set_rate(&mut self, rate: f64) -> Result<f64, B::Error> {
             let n = self.st.channels.iter().map(|c| c.count()).max().unwrap_or(1).max(1);
-            check("rate", rate, MIN_RATE, MAX_RATE / n as f64)?;
+            check("rate", rate, MIN_RATE, MAX_RATE / n as f64).map_err(Error::on)?;
             self.op(|d| d.clock_rate(rate))
         }
     }
@@ -1076,12 +1118,12 @@ impl<B: Bus> Session<'_, B> {
         /// calibration if a tx channel is on (UHD set_active_chains). Two
         /// channels on a side need rate <= 30.72 MS/s. Crate-visible: tx
         /// chains change only through `Device::change` running a plan (h6-design 5).
-        fn set_channels(&mut self, rx: Channels, tx: Channels) -> Result<()> {
+        fn set_channels(&mut self, rx: Channels, tx: Channels) -> Result<(), B::Error> {
             if rx == Channels::BOTH || tx == Channels::BOTH {
                 // the rate as requested: the one reached is off by a fraction of a
                 // BBPLL step (30.72 MS/s comes out 0.02 Hz high)
                 // an unknown rate is in no range (NaN only in the message)
-                check("rate for 2 channels", self.st.req.rate.unwrap_or(f64::NAN), MIN_RATE, MAX_RATE_2CH)?;
+                check("rate for 2 channels", self.st.req.rate.unwrap_or(f64::NAN), MIN_RATE, MAX_RATE_2CH).map_err(Error::on)?;
             }
             self.op(|d| d.chains(rx, tx))
         }
@@ -1093,36 +1135,36 @@ impl<B: Bus> Session<'_, B> {
     /// calls it where UHD's tune() would have. Measured on the board: off
     /// gave image rejection 49.3 dB where on gave 78.9 dB (same station,
     /// 30.72 MS/s, 50 dB gain).
-    pub fn enable_rx_iq_tracking(&mut self) -> Result<()> {
+    pub fn enable_rx_iq_tracking(&mut self) -> Result<(), B::Error> {
         self.op(|d| d.w(0x169, 0xCF))
     }
 
     /// Tune the rx or tx LO; the LO the synthesizer's words reach, exactly
     /// (within half a step of the request: 80 MHz / 8 388 593 / 2^(k + 1)).
     /// The sequence of `uhd_set_lo` on the same value (law L3c).
-    pub fn set_lo(&mut self, dir: Dir, lo: LoHz) -> Result<Reached> {
+    pub fn set_lo(&mut self, dir: Dir, lo: LoHz) -> Result<Reached, B::Error> {
         self.uhd_set_lo(dir, lo.as_f64())?;
         Ok(self.st.rf_words[dir as usize].expect("a tuned LO has words").reached())
     }
 
     parity! {
         /// Tune the rx or tx LO; the frequency reached (UHD tune()).
-        fn uhd_set_lo(&mut self, dir: Dir, lo: f64) -> Result<f64> {
-            check(["rx LO", "tx LO"][dir as usize], lo, MIN_LO, MAX_LO)?;
+        fn uhd_set_lo(&mut self, dir: Dir, lo: f64) -> Result<f64, B::Error> {
+            check(["rx LO", "tx LO"][dir as usize], lo, MIN_LO, MAX_LO).map_err(Error::on)?;
             self.op(|d| d.tune(dir, lo))
         }
     }
 
     /// Set an rx channel's gain index (its gain in dB in the table of the
     /// rx LO's band, `GainBand`). The sequence of `uhd_set_gain` (law L3c).
-    pub fn set_rx_gain(&mut self, ch: Ch, gain: RxGainIndex) -> Result<()> {
+    pub fn set_rx_gain(&mut self, ch: Ch, gain: RxGainIndex) -> Result<(), B::Error> {
         self.uhd_set_gain(Dir::Rx, ch.index(), gain.gain_db()).map(drop)
     }
 
     /// Set a tx channel's attenuation. Crate-visible: the tx side changes
     /// only through `Device::change` running a plan (h6-design 5). The
     /// sequence of `uhd_set_gain` with 89.75 dB - the attenuation (law L3c).
-    pub(crate) fn set_tx_atten(&mut self, ch: Ch, atten: TxAtten) -> Result<()> {
+    pub(crate) fn set_tx_atten(&mut self, ch: Ch, atten: TxAtten) -> Result<(), B::Error> {
         self.uhd_set_gain(Dir::Tx, ch.index(), atten.gain_db()).map(drop)
     }
 
@@ -1130,10 +1172,10 @@ impl<B: Bus> Session<'_, B> {
         /// Set the gain of a channel: rx the gain index (dB, 0 .. 76, fractions
         /// truncated), tx in dB (0 .. 89.75, 0 = maximum attenuation); the gain
         /// set (UHD set_gain).
-        fn uhd_set_gain(&mut self, dir: Dir, channel: usize, gain: f64) -> Result<f64> {
-            check("channel", channel as f64, 0.0, 1.0)?;
+        fn uhd_set_gain(&mut self, dir: Dir, channel: usize, gain: f64) -> Result<f64, B::Error> {
+            check("channel", channel as f64, 0.0, 1.0).map_err(Error::on)?;
             let max = [MAX_RX_GAIN, MAX_TX_GAIN][dir as usize];
-            check(["rx gain", "tx gain"][dir as usize], gain, 0.0, max)?;
+            check(["rx gain", "tx gain"][dir as usize], gain, 0.0, max).map_err(Error::on)?;
             self.op(|d| d.gain(dir, channel, gain))
         }
     }
@@ -1143,8 +1185,8 @@ impl<B: Bus> Session<'_, B> {
         /// bandwidth taken. Each filter is limited to the rate and its range.
         /// After an rx filter the ADC is set up for it (ADI; module header,
         /// changes from UHD).
-        fn set_bandwidth(&mut self, dir: Dir, bandwidth: f64) -> Result<f64> {
-            check(["rx bandwidth", "tx bandwidth"][dir as usize], bandwidth, MIN_BANDWIDTH, MAX_BANDWIDTH)?;
+        fn set_bandwidth(&mut self, dir: Dir, bandwidth: f64) -> Result<f64, B::Error> {
+            check(["rx bandwidth", "tx bandwidth"][dir as usize], bandwidth, MIN_BANDWIDTH, MAX_BANDWIDTH).map_err(Error::on)?;
             self.op(|d| {
                 let bw = d.bw_filter(dir, bandwidth)?;
                 if dir == Dir::Rx {
@@ -1156,7 +1198,7 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// Select a digital test mode; only registers that change are written.
-    pub fn set_test(&mut self, test: Test) -> Result<()> {
+    pub fn set_test(&mut self, test: Test) -> Result<(), B::Error> {
         let (bist, loopback) = match test {
             Test::None => (0, 0),
             Test::Tone => (BIST_ENABLE | BIST_TONE | BIST_AT_RX_PORT | BIST_MINUS_6DB, 0),
@@ -1178,49 +1220,49 @@ impl<B: Bus> Session<'_, B> {
 
     /// Set the data port delays (registers 0x006, 0x007), for an eye scan;
     /// `init` sets the board's (UHD set_interface_delays).
-    pub fn set_delays(&mut self, rx: u8, tx: u8) -> Result<()> {
+    pub fn set_delays(&mut self, rx: u8, tx: u8) -> Result<(), B::Error> {
         self.op(|d| d.writes(&[(0x006, rx), (0x007, tx)]))
     }
 
     // -- the sequence -------------------------------------------------------------
 
-    fn w(&mut self, reg: u16, value: u8) -> Result<()> {
+    fn w(&mut self, reg: u16, value: u8) -> Result<(), B::Error> {
         self.bus.write(AdReg::new(reg), value)
     }
 
-    fn poll_reg(&mut self, reg: u16, mask: u8, want: u8, ms: u32) -> Result<()> {
+    fn poll_reg(&mut self, reg: u16, mask: u8, want: u8, ms: u32) -> Result<(), B::Error> {
         self.bus.poll(AdReg::new(reg), mask, want, ms)
     }
 
-    fn read_regs<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N]> {
+    fn read_regs<const N: usize>(&mut self, regs: [u16; N]) -> Result<[u8; N], B::Error> {
         self.bus.read(regs.map(AdReg::new))
     }
 
-    fn writes(&mut self, list: &[(u16, u8)]) -> Result<()> {
+    fn writes(&mut self, list: &[(u16, u8)]) -> Result<(), B::Error> {
         list.iter().try_for_each(|&(reg, value)| self.w(reg, value))
     }
 
-    fn wait_ms(&mut self, ms: u32) -> Result<()> {
+    fn wait_ms(&mut self, ms: u32) -> Result<(), B::Error> {
         self.bus.wait(ms * 1000)
     }
 
     /// Fail unless `reg & mask == want` now (a single-try POLL).
-    fn check(&mut self, reg: u16, mask: u8, want: u8) -> Result<()> {
+    fn check(&mut self, reg: u16, mask: u8, want: u8) -> Result<(), B::Error> {
         self.poll_reg(reg, mask, want, 0)
     }
 
     /// Start a calibration and wait for its bit in 0x016 to clear.
-    fn calibrate(&mut self, bit: u8, limit_ms: u32) -> Result<()> {
+    fn calibrate(&mut self, bit: u8, limit_ms: u32) -> Result<(), B::Error> {
         self.w(CAL_CTRL, bit)?;
         self.poll_reg(CAL_CTRL, bit, 0, limit_ms)
     }
 
-    fn ensm_state(&mut self) -> Result<u8> {
+    fn ensm_state(&mut self) -> Result<u8, B::Error> {
         Ok(self.read_regs([ENSM_STATE])?[0] & 0x0F)
     }
 
     /// UHD initialize(), from the reset on.
-    fn initialize(&mut self) -> Result<()> {
+    fn initialize(&mut self) -> Result<(), B::Error> {
         // soft reset (0x000 bit 0), UHD's; kept for the golden traces, the
         // RESETB pulse before init (device::reset) being the reset that
         // counts: ADI's driver writes 0x81 here (bits 7 and 0, mirrored) and
@@ -1230,7 +1272,7 @@ impl<B: Bus> Session<'_, B> {
         // over the FPGA's SPI master)
         self.writes(&[(0x000, 0x01), (0x000, 0x00)])?;
         self.wait_ms(20)?;
-        ProductId::parse(self.read_regs([PRODUCT_ID.get()])?[0])?;
+        ProductId::parse(self.read_regs([PRODUCT_ID.get()])?[0]).map_err(Error::on)?;
         self.writes(&[
             (0x3DF, 0x01), // undocumented; UHD: "There is not a WAT big enough for this."
             (0x2A6, 0x0E), // enable master bias
@@ -1299,7 +1341,7 @@ impl<B: Bus> Session<'_, B> {
     /// Dual synthesizer mode with synthesizer enable control (0x015), the
     /// ENSM forced to ALERT with TX on (0x014), the ENSM enabled in FDD mode
     /// (0x013), 1 ms to settle.
-    fn enter_alert(&mut self) -> Result<()> {
+    fn enter_alert(&mut self) -> Result<(), B::Error> {
         self.writes(&[(0x015, 0x04), (ENSM_CTRL, FORCE_ALERT), (0x013, 0x01)])?;
         self.wait_ms(1)
     }
@@ -1307,7 +1349,7 @@ impl<B: Bus> Session<'_, B> {
     /// The end of every full calibration: rx DC offset (0x18B) and IQ
     /// (0x169) tracking on, calibration points noted, the port in CMOS
     /// (0x012), FDD mode (0x013), dual synthesizers (0x015).
-    fn after_calibrations(&mut self) -> Result<()> {
+    fn after_calibrations(&mut self) -> Result<(), B::Error> {
         self.w(0x18B, 0xAD)?;
         self.w(0x169, 0xCF)?;
         self.st.cal_lo = self.st.lo;
@@ -1315,7 +1357,7 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// UHD set_clock_rate(), past its range check.
-    fn clock_rate(&mut self, rate: f64) -> Result<f64> {
+    fn clock_rate(&mut self, rate: f64) -> Result<f64, B::Error> {
         if nearly_equal(rate, self.st.staged.rate) {
             return Ok(self.st.rate);
         }
@@ -1358,12 +1400,12 @@ impl<B: Bus> Session<'_, B> {
 
     /// UHD set_active_chains(tx1, tx2, rx1, rx2), for a configuration: tx
     /// channels on need a TX quadrature calibration that converges.
-    fn chains(&mut self, rx: Channels, tx: Channels) -> Result<()> {
+    fn chains(&mut self, rx: Channels, tx: Channels) -> Result<(), B::Error> {
         self.chains_with(rx, tx, Need::Converge)
     }
 
     /// `chains`, the calibration's need given.
-    fn chains_with(&mut self, rx: Channels, tx: Channels, need: Need) -> Result<()> {
+    fn chains_with(&mut self, rx: Channels, tx: Channels, need: Need) -> Result<(), B::Error> {
         self.st.channels = [rx, tx];
         let bits = |c: Channels| if c.contains(0) { CHAIN1 } else { 0 } | if c.contains(1) { CHAIN2 } else { 0 };
         self.st.txfilt = self.st.txfilt & 0x3F | bits(tx);
@@ -1390,7 +1432,7 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// UHD tune().
-    fn tune(&mut self, dir: Dir, value: f64) -> Result<f64> {
+    fn tune(&mut self, dir: Dir, value: f64) -> Result<f64, B::Error> {
         let d = dir as usize;
         if nearly_equal(value, self.st.staged.lo[d]) {
             return Ok(self.st.lo[d]);
@@ -1433,7 +1475,7 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// UHD set_gain().
-    fn gain(&mut self, dir: Dir, channel: usize, value: f64) -> Result<f64> {
+    fn gain(&mut self, dir: Dir, channel: usize, value: f64) -> Result<f64, B::Error> {
         self.st.gain[dir as usize][channel] = value;
         match dir {
             Dir::Rx => {
@@ -1460,7 +1502,7 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// The stored gains again (the gain table may have changed).
-    fn reprogram_gains(&mut self) -> Result<()> {
+    fn reprogram_gains(&mut self) -> Result<(), B::Error> {
         for (dir, ch) in [(Dir::Rx, 0), (Dir::Rx, 1), (Dir::Tx, 0), (Dir::Tx, 1)] {
             self.gain(dir, ch, self.st.gain[dir as usize][ch])?;
         }
@@ -1468,7 +1510,7 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// UHD set_bw_filter(), the bandwidth clamped to its range.
-    fn bw_filter(&mut self, dir: Dir, rf_bw: f64) -> Result<f64> {
+    fn bw_filter(&mut self, dir: Dir, rf_bw: f64) -> Result<f64, B::Error> {
         let bw = rf_bw.clamp(MIN_BANDWIDTH, MAX_BANDWIDTH);
         match dir {
             Dir::Rx => {
@@ -1493,7 +1535,7 @@ impl<B: Bus> Session<'_, B> {
 
     /// UHD _setup_rates(): the filter stages for the rate band, the BBPLL for
     /// f_adc = rate x D_rx, the DAC divider, the FIRs.
-    fn setup_rates(&mut self, rate: f64) -> Result<()> {
+    fn setup_rates(&mut self, rate: f64) -> Result<(), B::Error> {
         self.st.staged.rate = Some(rate);
         let all = CHAIN1 | CHAIN2; // every chain on for the calibrations
         let (rx, tx, fir) = filters(rate);
@@ -1518,7 +1560,7 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// UHD _tune_bbvco(): the BBPLL for ADC clock `f`; the ADC clock reached.
-    fn adc_clock(&mut self, f: f64) -> Result<f64> {
+    fn adc_clock(&mut self, f: f64) -> Result<f64, B::Error> {
         if nearly_equal(f, self.st.staged.adc) {
             return Ok(self.st.adc_freq);
         }
@@ -1558,7 +1600,7 @@ impl<B: Bus> Session<'_, B> {
     /// UHD _program_fir_filter() for both chains of `dir`, with the
     /// coefficients of `fir` for at most `max_taps` (UG-671 "FIR", the
     /// indirect programming ADI recommends).
-    fn program_fir(&mut self, dir: Dir, fir: Fir, max_taps: usize) -> Result<()> {
+    fn program_fir(&mut self, dir: Dir, fir: Fir, max_taps: usize) -> Result<(), B::Error> {
         let coeffs = tables::fir(fir, max_taps);
         let taps = coeffs.len();
         let base = [0x0F0, 0x060][dir as usize];
@@ -1595,7 +1637,7 @@ impl<B: Bus> Session<'_, B> {
 
     /// UHD _tune_helper(): the rx or tx synthesizer for the LO `value`; the LO
     /// reached.
-    fn tune_lo(&mut self, dir: Dir, value: f64) -> Result<f64> {
+    fn tune_lo(&mut self, dir: Dir, value: f64) -> Result<f64, B::Error> {
         let what = ["rx LO", "tx LO"][dir as usize];
         let range = Error::Range { what, value, min: RF_VCO_MIN / 128.0, max: MAX_LO };
         // the nearest words (UHD 3.15 truncates the fraction: module header,
@@ -1652,7 +1694,7 @@ impl<B: Bus> Session<'_, B> {
 
     /// UHD _setup_synth(): VCO and loop filter settings for the VCO band of
     /// `vco` (rx registers + `o`); the fixed upper bits are UHD's.
-    fn setup_synth(&mut self, o: u16, vco: f64) -> Result<()> {
+    fn setup_synth(&mut self, o: u16, vco: f64) -> Result<(), B::Error> {
         let band = tables::VCO_BAND.iter().position(|&edge| vco > edge).unwrap_or(tables::VCO_BAND.len() - 1);
         let [level, varactor, bias_ref, bias_tcf, cal_offset, varactor_ref, icp, c2, c1, r1, c3, r3] = tables::SYNTH[band];
         self.writes(&[
@@ -1672,7 +1714,7 @@ impl<B: Bus> Session<'_, B> {
 
     /// UHD _calibrate_synth_charge_pumps(), in ALERT: rx, then tx; UHD checks
     /// the done bit (0x244 / 0x284 bit 7) 6 times, 1 ms apart.
-    fn calibrate_charge_pumps(&mut self) -> Result<()> {
+    fn calibrate_charge_pumps(&mut self) -> Result<(), B::Error> {
         self.check(ENSM_STATE, 0x0F, STATE_ALERT)?;
         for o in [0, 0x40] {
             self.w(0x23D + o, 0x04)?;
@@ -1685,7 +1727,7 @@ impl<B: Bus> Session<'_, B> {
     // -- gain ----------------------------------------------------------------------
 
     /// UHD _program_mixer_gm_subtable().
-    fn program_mixer_gm(&mut self) -> Result<()> {
+    fn program_mixer_gm(&mut self) -> Result<(), B::Error> {
         self.w(0x13F, 0x02)?; // table clock on
         for (index, &(gain, gm)) in (0..16u8).rev().zip(&tables::MIXER_GM) {
             // index, gain, 0, GM, clock + write, two strobes
@@ -1697,7 +1739,7 @@ impl<B: Bus> Session<'_, B> {
 
     /// UHD _program_gain_table(): the rx LO's band's table, if not loaded;
     /// rows 77 .. 90 zero.
-    fn program_gain_table(&mut self) -> Result<()> {
+    fn program_gain_table(&mut self) -> Result<(), B::Error> {
         let band = GainBand::of(self.st.lo[0]);
         if self.st.gain_table == Some(band) {
             return Ok(());
@@ -1714,7 +1756,7 @@ impl<B: Bus> Session<'_, B> {
     }
 
     /// UHD _setup_gain_control(false): manual gain, both channels.
-    fn setup_gain_control(&mut self) -> Result<()> {
+    fn setup_gain_control(&mut self) -> Result<(), B::Error> {
         self.writes(&[
             (0x0FA, 0xE0), // gain control mode: manual
             (0x0FB, 0x08), // table, digital gain, manual gain control
@@ -1742,7 +1784,7 @@ impl<B: Bus> Session<'_, B> {
 
     /// UHD _calibrate_baseband_rx_analog_filter(): corner 1.4 bbbw, bbbw in
     /// [143 kHz, 28 MHz] (the filter's 200 kHz .. 39.2 MHz / 1.4); the bbbw.
-    fn calibrate_rx_bb_filter(&mut self, rf_bw: f64) -> Result<f64> {
+    fn calibrate_rx_bb_filter(&mut self, rf_bw: f64) -> Result<f64, B::Error> {
         let bbbw = self.bbbw(rf_bw, RX_BB_BBBW);
         let tune_clk = 1.4 * bbbw * 2.0 * PI / LN_2;
         self.st.rx_tune_div = c_u16((self.st.bbpll_freq / tune_clk).ceil()).min(511);
@@ -1770,7 +1812,7 @@ impl<B: Bus> Session<'_, B> {
     /// UHD _calibrate_rx_TIAs(): the TIA capacitor from the calibrated rx
     /// filter's R and C, so that its corner is at 2.5 bbbw where the filter's
     /// is at 1.4 bbbw; bbbw in [400 kHz, 28 MHz] (1 .. 70 MHz / 2.5).
-    fn calibrate_rx_tia(&mut self, rf_bw: f64) -> Result<()> {
+    fn calibrate_rx_tia(&mut self, rf_bw: f64) -> Result<(), B::Error> {
         let [c3_msb, c3_lsb, r2346] = self.read_regs([0x1EB, 0x1EC, 0x1E6])?;
         let bbbw = self.bbbw(rf_bw, RX_TIA_BBBW);
         let ceil_mhz = (bbbw / 1e6).ceil();
@@ -1798,7 +1840,7 @@ impl<B: Bus> Session<'_, B> {
 
     /// UHD _calibrate_baseband_tx_analog_filter(): corner 1.6 bbbw, bbbw in
     /// [391 kHz, 20 MHz] (625 kHz .. 32 MHz / 1.6).
-    fn calibrate_tx_bb_filter(&mut self, rf_bw: f64) -> Result<()> {
+    fn calibrate_tx_bb_filter(&mut self, rf_bw: f64) -> Result<(), B::Error> {
         let bbbw = self.bbbw(rf_bw, TX_BB_BBBW);
         let tune_clk = 1.6 * bbbw * 2.0 * PI / LN_2;
         let div = c_u16((self.st.bbpll_freq / tune_clk).ceil()).min(511);
@@ -1813,7 +1855,7 @@ impl<B: Bus> Session<'_, B> {
     /// [540 kHz, 20 MHz] (2.7 .. 100 MHz / 5). The RC: R from 100 ohms
     /// doubling until C = 1 / (2 pi corner R) fits the 12 .. 75 pF array
     /// (code C / 1 pF - 12, at most 63).
-    fn calibrate_tx_secondary_filter(&mut self, rf_bw: f64) -> Result<()> {
+    fn calibrate_tx_secondary_filter(&mut self, rf_bw: f64) -> Result<(), B::Error> {
         let bbbw = self.bbbw(rf_bw, TX_SECONDARY_BBBW);
         let mhz = bbbw / 1e6;
         let corner = 5.0 * mhz * 2.0 * PI; // rad/us
@@ -1847,7 +1889,7 @@ impl<B: Bus> Session<'_, B> {
     /// clock and the rx filter's bandwidth and R, C. UHD: "DO NOT TOUCH THIS
     /// UNLESS YOU KNOW EXACTLY WHAT YOU ARE DOING"; the formulas are ADI's,
     /// kept operation for operation.
-    fn setup_adc(&mut self) -> Result<()> {
+    fn setup_adc(&mut self) -> Result<(), B::Error> {
         // the rx filter's bandwidth as tuned: f_bbpll / div x ln 2 / (1.4 x 2 pi), MHz
         let bbbw_mhz = ((self.st.bbpll_freq / 1e6) / self.st.rx_tune_div as f64 * LN_2 / (1.4 * 2.0 * PI)).clamp(0.20, 28.0);
         let [c3_msb, c3_lsb, r2346] = self.read_regs([0x1EB, 0x1EC, 0x1E6])?;
@@ -1913,7 +1955,7 @@ impl<B: Bus> Session<'_, B> {
 
     /// UHD _calibrate_baseband_dc_offset(): RF DC tracking flag reset (0x18B),
     /// settings, tracking coefficient; UHD checks 101 times, 5 ms apart.
-    fn calibrate_bb_dc(&mut self) -> Result<()> {
+    fn calibrate_bb_dc(&mut self) -> Result<(), B::Error> {
         self.writes(&[(0x18B, 0x83), (0x193, 0x3F), (0x190, 0x0F), (0x194, 0x01)])?;
         self.calibrate(CAL_BB_DC, uhd_limit(101, 5))
     }
@@ -1921,7 +1963,7 @@ impl<B: Bus> Session<'_, B> {
     /// UHD _calibrate_rf_dc_offset(): counts by band (below / from 4 GHz),
     /// wait count, tracking off; UHD checks 201 times, 50 ms apart; then RF DC
     /// tracking on.
-    fn calibrate_rf_dc(&mut self) -> Result<()> {
+    fn calibrate_rf_dc(&mut self) -> Result<(), B::Error> {
         let counts = if self.st.lo[0] < 4e9 { [0x32, 0x24, 0x05] } else { [0x28, 0x34, 0x06] };
         self.writes(&[(0x186, counts[0]), (0x187, counts[1]), (0x188, counts[2])])?;
         self.writes(&[(0x185, 0x20), (0x18B, 0x83), (0x189, 0x30)])?;
@@ -1934,7 +1976,7 @@ impl<B: Bus> Session<'_, B> {
     /// amplitude, tx mixer down (0x057), tracking off; the tx LO moved into
     /// the rx passband (rx LO + rx filter bandwidth / 2) for the calibration;
     /// UHD checks 1001 times, 5 ms apart.
-    fn calibrate_rx_quadrature(&mut self) -> Result<()> {
+    fn calibrate_rx_quadrature(&mut self) -> Result<(), B::Error> {
         self.writes(&[(0x168, 0x03), (0x16E, 0x25), (0x16A, 0x75), (0x16B, 0x95), (0x057, 0x33), (0x169, 0xC0)])?;
         let tx = self.st.lo[1];
         self.tune_lo(Dir::Tx, self.st.lo[0] + self.st.rx_bb_bw / 2.0)?;
@@ -1955,7 +1997,7 @@ impl<B: Bus> Session<'_, B> {
     /// filter). On an error nothing is restored: the chip is then reset
     /// before its next use (`device`).
     /// Only a register with a chain off is written.
-    fn with_chains_on(&mut self, dir: Dir, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+    fn with_chains_on(&mut self, dir: Dir, f: impl FnOnce(&mut Self) -> Result<(), B::Error>) -> Result<(), B::Error> {
         let all = CHAIN1 | CHAIN2;
         let mut off: Vec<(u16, u8)> = Vec::with_capacity(2);
         if dir == Dir::Tx && self.st.txfilt & all != all {
@@ -1979,7 +2021,7 @@ impl<B: Bus> Session<'_, B> {
     /// phase, `Error::TxQuadCal` if none does. Every other calibration is
     /// UHD's one, and the first that missed is recorded
     /// (`tx_quadrature_miss`).
-    fn calibrate_tx_quadrature(&mut self, need: Need) -> Result<()> {
+    fn calibrate_tx_quadrature(&mut self, need: Need) -> Result<(), B::Error> {
         self.check(ENSM_STATE, 0x0F, STATE_ALERT)?;
         self.st.tx_quad_miss = None;
         let in_use = self.st.inputsel & 0x40;
@@ -2017,7 +2059,7 @@ impl<B: Bus> Session<'_, B> {
     /// UHD: the status on the tx channels `on`, and if `judged` and not
     /// converged ADI's search over the RX NCO phase (module header,
     /// changes from UHD). The status of the last calibration run.
-    fn tx_quadrature_routine(&mut self, on: Channels, judged: bool) -> Result<[u8; 2]> {
+    fn tx_quadrature_routine(&mut self, on: Channels, judged: bool) -> Result<[u8; 2], B::Error> {
         let nco = self.read_regs([0x0A3])?[0] & 0xC0;
         // 0x0A0: rx NCO frequency bits 6:5, phase offset bits 4:0
         let phase_word = |phase: u8| phase | nco >> 1;
@@ -2072,7 +2114,7 @@ impl<B: Bus> Session<'_, B> {
     /// converged (UG-671 via ADI's ad9361_regs.h REG_QUAD_CAL_STATUS_TX1/2,
     /// TX1_LO_CONV, TX1_SSB_CONV). Both channels are on while it runs
     /// (`with_chains_on`), so both are read, as ADI does with two.
-    fn tx_quadrature_status(&mut self) -> Result<[u8; 2]> {
+    fn tx_quadrature_status(&mut self) -> Result<[u8; 2], B::Error> {
         self.read_regs([0x0A7, 0x0A8])
     }
 }

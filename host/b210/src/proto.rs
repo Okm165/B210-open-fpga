@@ -369,7 +369,7 @@ pub enum Error {
     #[error("a packet of {bytes} bytes, expected at most {DATA_BUFFER} (one data buffer)")]
     TooLong { bytes: usize },
     /// A value that is no 12-bit code: the first, and its index.
-    #[error("{0}")]
+    #[error(transparent)]
     NotACode(#[from] OutOfRange),
     /// An event record whose channel byte is no channel mask (bits above 1).
     #[error("event record channel byte {0:#04x}, expected a channel mask (0 to 3)")]
