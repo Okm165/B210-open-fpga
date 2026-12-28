@@ -168,8 +168,8 @@ pub struct Spi<E: Exec> {
     /// The first POLL timeout not yet reported.
     failed: Option<ad9361::Error>,
     /// Every poll's outcome, in order; the owner drains it.
-    pub polls: Vec<PollRecord>,
-    pub stats: Stats,
+    pub(crate) polls: Vec<PollRecord>,
+    pub(crate) stats: Stats,
 }
 
 /// The FPGA's SPI path failing, as the driver's bus error (`Bus::Error`
@@ -504,7 +504,7 @@ impl<E: Exec> Probe<'_, E> {
 /// confirmed it.
 pub(crate) struct Device<E: Exec> {
     /// The bus: the driver borrows it per call (`Ad9361::on`), so the
-    /// device always holds it, whatever failed (THT-11).
+    /// device always holds it, whatever failed.
     spi: Spi<E>,
     /// The chip up: the driver's state, known up to `config`. None: down
     /// (after an error, a reset held, or a failed bring-up), when the next
@@ -522,7 +522,7 @@ impl<E: Exec> Device<E> {
     /// Reset the chip, require its product id, run `Ad9361::init` (UHD
     /// initialize(): every calibration, FDD, TX1 on at maximum attenuation).
     /// On an error the transport comes back with it.
-    pub fn bring_up(ctrl: E) -> Result<Self, (Error, E)> {
+    pub(crate) fn bring_up(ctrl: E) -> Result<Self, (Error, E)> {
         let mut d = Device { spi: Spi::new(ctrl), chip: None, config: None, bands: None, radio: None };
         match d.restart() {
             Ok(()) => Ok(d),
@@ -538,7 +538,7 @@ impl<E: Exec> Device<E> {
     }
 
     /// The chip is down: the next `apply` resets it first.
-    pub fn is_down(&self) -> bool {
+    pub(crate) fn is_down(&self) -> bool {
         self.chip.is_none()
     }
 
@@ -546,7 +546,7 @@ impl<E: Exec> Device<E> {
     /// ADF4001 for the internal reference (`ADF4001_INTERNAL`, as UHD on
     /// every open), init, the band switches for init's LOs (UHD sets them
     /// at open). Down on an error.
-    pub fn restart(&mut self) -> Result<(), Error> {
+    pub(crate) fn restart(&mut self) -> Result<(), Error> {
         self.poison();
         // the reset writes RADIO twice; known again once it has answered
         self.radio = None;
@@ -593,7 +593,7 @@ impl<E: Exec> Device<E> {
     /// The transport, for FPGA register access outside the chip (streams,
     /// counters). Nothing is queued between public calls, so the order is
     /// kept.
-    pub fn ctrl(&mut self) -> &mut E {
+    pub(crate) fn ctrl(&mut self) -> &mut E {
         self.spi().ctrl()
     }
 
@@ -629,17 +629,17 @@ impl<E: Exec> Device<E> {
     }
 
     /// The transport back (every public call leaves nothing queued).
-    pub fn into_ctrl(self) -> E {
+    pub(crate) fn into_ctrl(self) -> E {
         self.spi.into_ctrl()
     }
 
     /// A probe of the chip (its bus counts, polls and registers).
-    pub fn probe(&mut self) -> Probe<'_, E> {
+    pub(crate) fn probe(&mut self) -> Probe<'_, E> {
         Probe(&mut self.spi)
     }
 
     /// The configuration the chip holds, if known.
-    pub fn config(&self) -> Option<&RadioConfig> {
+    pub(crate) fn config(&self) -> Option<&RadioConfig> {
         self.config.as_ref()
     }
 
@@ -647,7 +647,7 @@ impl<E: Exec> Device<E> {
     /// earlier error (the chip down) through a bring-up first. Any error
     /// leaves the chip down.
     #[cfg(test)]
-    pub fn apply(&mut self, new: &RadioConfig) -> Result<(), Error> {
+    pub(crate) fn apply(&mut self, new: &RadioConfig) -> Result<(), Error> {
         // `board::Radio::apply` goes through `apply_with` (it stops a
         // stream left running before a reset)
         self.apply_with(new, |_, _, _| {})
@@ -655,7 +655,7 @@ impl<E: Exec> Device<E> {
 
     /// `apply`, calling `after` with each change, its duration and a probe
     /// of the chip once it has run.
-    pub fn apply_with(&mut self, new: &RadioConfig, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, E>)) -> Result<(), Error> {
+    pub(crate) fn apply_with(&mut self, new: &RadioConfig, mut after: impl FnMut(&Change, Duration, &mut Probe<'_, E>)) -> Result<(), Error> {
         if self.chip.is_none() {
             self.restart()?;
         }
@@ -722,35 +722,35 @@ impl<E: Exec> Device<E> {
     /// Select a digital test mode at the chip's data port (`Ad9361::set_test`);
     /// it stays until the chip is reset. Not a configuration value: the
     /// configuration is unchanged.
-    pub fn set_test(&mut self, test: Test) -> Result<(), Error> {
+    pub(crate) fn set_test(&mut self, test: Test) -> Result<(), Error> {
         self.on_chip(|ad| ad.set_test(test))
     }
 
     /// Set the chip's data port delays (`Ad9361::set_delays`).
-    pub fn set_delays(&mut self, rx: u8, tx: u8) -> Result<(), Error> {
+    pub(crate) fn set_delays(&mut self, rx: u8, tx: u8) -> Result<(), Error> {
         self.on_chip(|ad| ad.set_delays(rx, tx))
     }
 
     /// AD9361 registers, read over SPI, up or down (a read changes nothing
     /// the device remembers): for diagnosis.
-    pub fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N], Error> {
+    pub(crate) fn read<const N: usize>(&mut self, regs: [AdReg; N]) -> Result<[u8; N], Error> {
         Ok(self.spi().read(regs)?)
     }
 
     /// The bus's counts.
-    pub fn stats(&mut self) -> Stats {
+    pub(crate) fn stats(&mut self) -> Stats {
         self.spi().stats
     }
 
     /// Every poll's outcome since the last call.
-    pub fn take_polls(&mut self) -> Vec<PollRecord> {
+    pub(crate) fn take_polls(&mut self) -> Vec<PollRecord> {
         std::mem::take(&mut self.spi().polls)
     }
 
     /// The last TX quadrature calibration, if it did not converge with
     /// nothing transmitting (`Ad9361::tx_quadrature_miss`): for the caller
     /// to report. None with the chip down.
-    pub fn tx_quadrature_miss(&mut self) -> Option<ad9361::TxQuadMiss> {
+    pub(crate) fn tx_quadrature_miss(&mut self) -> Option<ad9361::TxQuadMiss> {
         self.chip.as_ref()?.tx_quadrature_miss()
     }
 
@@ -761,7 +761,7 @@ impl<E: Exec> Device<E> {
     /// step (a channel may be left at its gain) also holds the chip in
     /// reset, and is reported as `Error::QuiesceFailed`: the transmitter
     /// ends muted or in reset, never neither, unless the reset fails too.
-    pub fn quiesce(&mut self) -> Result<(), Error> {
+    pub(crate) fn quiesce(&mut self) -> Result<(), Error> {
         if self.chip.is_none() {
             return self.hold_reset();
         }
@@ -782,7 +782,7 @@ impl<E: Exec> Device<E> {
 
     /// Hold the chip in reset (regs::RADIO = 0): down, the configuration
     /// lost; the next `apply` brings it up.
-    pub fn hold_reset(&mut self) -> Result<(), Error> {
+    pub(crate) fn hold_reset(&mut self) -> Result<(), Error> {
         self.poison();
         self.radio = None;
         let spi = self.spi();

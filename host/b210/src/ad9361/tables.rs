@@ -23,7 +23,7 @@
 
 /// Half-band, 128 taps (127 + one zero): round(2^16 halfgen4(0.9/4, 32)),
 /// centre tap set to 32767 (UHD's design note).
-pub const HB127: [i16; 128] = [
+pub(crate) const HB127: [i16; 128] = [
     0, 0, 1, 0, -2, 0, 3, 0, -5, 0, 8, 0, -11, 0, 17, 0, -24, 0, 33, 0, -45, 0, 61, 0, -80, 0, 104, 0, -134, 0, 169, 0,
     -213, 0, 264, 0, -327, 0, 401, 0, -489, 0, 595, 0, -724, 0, 880, 0, -1075, 0, 1323, 0, -1652, 0, 2114, 0, -2819, 0,
     4056, 0, -6883, 0, 20837, 32767, 20837, 0, -6883, 0, 4056, 0, -2819, 0, 2114, 0, -1652, 0, 1323, 0, -1075, 0, 880,
@@ -32,7 +32,7 @@ pub const HB127: [i16; 128] = [
 ];
 
 /// Half-band, 96 taps: round(2^16 halfgen4(0.9/4, 24)), centre 32767.
-pub const HB95: [i16; 96] = [
+pub(crate) const HB95: [i16; 96] = [
     -4, 0, 8, 0, -14, 0, 23, 0, -36, 0, 52, 0, -75, 0, 104, 0, -140, 0, 186, 0, -243, 0, 314, 0, -400, 0, 505, 0, -634,
     0, 793, 0, -993, 0, 1247, 0, -1585, 0, 2056, 0, -2773, 0, 4022, 0, -6862, 0, 20830, 32767, 20830, 0, -6862, 0,
     4022, 0, -2773, 0, 2056, 0, -1585, 0, 1247, 0, -993, 0, 793, 0, -634, 0, 505, 0, -400, 0, 314, 0, -243, 0, 186, 0,
@@ -40,14 +40,14 @@ pub const HB95: [i16; 96] = [
 ];
 
 /// Half-band, 64 taps: round(2^16 halfgen4(0.9/4, 16)), centre 32767.
-pub const HB63: [i16; 64] = [
+pub(crate) const HB63: [i16; 64] = [
     -58, 0, 83, 0, -127, 0, 185, 0, -262, 0, 361, 0, -488, 0, 648, 0, -853, 0, 1117, 0, -1466, 0, 1954, 0, -2689, 0,
     3960, 0, -6825, 0, 20818, 32767, 20818, 0, -6825, 0, 3960, 0, -2689, 0, 1954, 0, -1466, 0, 1117, 0, -853, 0, 648,
     0, -488, 0, 361, 0, -262, 0, 185, 0, -127, 0, 83, 0, -58, 0,
 ];
 
 /// Low-pass for x4, 128 taps: round(2^16 fir1(127, 0.25)).
-pub const FIR128_X4: [i16; 128] = [
+pub(crate) const FIR128_X4: [i16; 128] = [
     -15, -27, -23, -6, 17, 33, 31, 9, -23, -47, -45, -13, 34, 69, 67, 21, -49, -102, -99, -32, 69, 146, 143, 48, -96,
     -204, -200, -69, 129, 278, 275, 97, -170, -372, -371, -135, 222, 494, 497, 187, -288, -654, -665, -258, 376, 875,
     902, 363, -500, -1201, -1265, -530, 699, 1748, 1906, 845, -1089, -2922, -3424, -1697, 2326, 7714, 12821, 15921,
@@ -74,10 +74,10 @@ pub(super) fn fir(fir: super::Fir, max_taps: usize) -> &'static [i16] {
 }
 
 /// Receive gain table rows: (0x131, 0x132, 0x133) per gain index.
-pub type GainTable = [[u8; 3]; 77];
+pub(crate) type GainTable = [[u8; 3]; 77];
 
 /// Receive gain table below 1300 MHz.
-pub const GAIN_SUB_1300MHZ: GainTable = [
+pub(crate) const GAIN_SUB_1300MHZ: GainTable = [
     [0x00, 0x00, 0x20], [0x00, 0x00, 0x00], [0x00, 0x00, 0x00], [0x00, 0x01, 0x00], [0x00, 0x02, 0x00],
     [0x00, 0x03, 0x00], [0x00, 0x04, 0x00], [0x00, 0x05, 0x00], [0x01, 0x03, 0x20], [0x01, 0x04, 0x00],
     [0x01, 0x05, 0x00], [0x01, 0x06, 0x00], [0x01, 0x07, 0x00], [0x01, 0x08, 0x00], [0x01, 0x09, 0x00],
@@ -97,7 +97,7 @@ pub const GAIN_SUB_1300MHZ: GainTable = [
 ];
 
 /// Receive gain table from 1300 MHz to below 4000 MHz.
-pub const GAIN_1300MHZ_TO_4000MHZ: GainTable = [
+pub(crate) const GAIN_1300MHZ_TO_4000MHZ: GainTable = [
     [0x00, 0x00, 0x20], [0x00, 0x00, 0x00], [0x00, 0x00, 0x00], [0x00, 0x01, 0x00], [0x00, 0x02, 0x00],
     [0x00, 0x03, 0x00], [0x00, 0x04, 0x00], [0x00, 0x05, 0x00], [0x01, 0x03, 0x20], [0x01, 0x04, 0x00],
     [0x01, 0x05, 0x00], [0x01, 0x06, 0x00], [0x01, 0x07, 0x00], [0x01, 0x08, 0x00], [0x01, 0x09, 0x00],
@@ -117,7 +117,7 @@ pub const GAIN_1300MHZ_TO_4000MHZ: GainTable = [
 ];
 
 /// Receive gain table from 4000 MHz to 6000 MHz.
-pub const GAIN_4000MHZ_TO_6000MHZ: GainTable = [
+pub(crate) const GAIN_4000MHZ_TO_6000MHZ: GainTable = [
     [0x00, 0x00, 0x20], [0x00, 0x00, 0x00], [0x00, 0x00, 0x00], [0x00, 0x00, 0x00], [0x00, 0x00, 0x00],
     [0x00, 0x01, 0x00], [0x00, 0x02, 0x00], [0x00, 0x03, 0x00], [0x01, 0x01, 0x20], [0x01, 0x02, 0x00],
     [0x01, 0x03, 0x00], [0x01, 0x04, 0x20], [0x01, 0x05, 0x00], [0x01, 0x06, 0x00], [0x01, 0x07, 0x00],
@@ -139,7 +139,7 @@ pub const GAIN_4000MHZ_TO_6000MHZ: GainTable = [
 /// Mixer GM subtable (UHD `_program_mixer_gm_subtable`, "fixed for all
 /// frequency settings"): (gain 0x139, GM 0x13B) for subtable index
 /// 15, 14, .. 0 in that order of writing.
-pub const MIXER_GM: [(u8, u8); 16] = [
+pub(crate) const MIXER_GM: [(u8, u8); 16] = [
     (0x78, 0x00), (0x74, 0x0D), (0x70, 0x15), (0x6C, 0x1B), (0x68, 0x21), (0x64, 0x25), (0x60, 0x29), (0x5C, 0x2C),
     (0x58, 0x2F), (0x54, 0x31), (0x50, 0x33), (0x4C, 0x34), (0x48, 0x35), (0x30, 0x3A), (0x18, 0x3D), (0x00, 0x3E),
 ];
@@ -147,7 +147,7 @@ pub const MIXER_GM: [(u8, u8); 16] = [
 /// Lower edges (Hz) of the RF VCO bands: band k covers VCO frequencies
 /// above `VCO_BAND[k]` (and at most `VCO_BAND[k - 1]`); a VCO frequency at or
 /// below every edge uses the last band.
-pub const VCO_BAND: [f64; 53] = [
+pub(crate) const VCO_BAND: [f64; 53] = [
     12605000000.0, 12245000000.0, 11906000000.0, 11588000000.0, 11288000000.0, 11007000000.0, 10742000000.0,
     10492000000.0, 10258000000.0, 10036000000.0, 9827800000.0, 9631100000.0, 9445300000.0, 9269800000.0,
     9103600000.0, 8946300000.0, 8797000000.0, 8655300000.0, 8520600000.0, 8392300000.0, 8269900000.0, 8153100000.0,
@@ -160,7 +160,7 @@ pub const VCO_BAND: [f64; 53] = [
 /// RF synthesizer settings per VCO band (80 MHz reference), in UHD's column
 /// order: VCO output level, varactor, bias ref, bias tcf, cal offset,
 /// varactor ref, charge pump current, loop filter C2, C1, R1, C3, R3.
-pub const SYNTH: [[u8; 12]; 53] = [
+pub(crate) const SYNTH: [[u8; 12]; 53] = [
     [10, 0, 4, 0, 15, 8, 8, 13, 4, 13, 15, 9],
     [10, 0, 4, 0, 15, 8, 9, 13, 4, 13, 15, 9],
     [10, 0, 4, 0, 15, 8, 10, 13, 4, 13, 15, 9],

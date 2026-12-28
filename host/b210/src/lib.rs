@@ -32,6 +32,11 @@
 //! radio.close()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+
+// A library prints nothing: what it has to say goes to its caller, as an
+// error, a warning or a value, for the caller to say.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 pub mod config;
 pub mod ad9361;
 pub mod board;

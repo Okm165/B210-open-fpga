@@ -8,8 +8,10 @@ repository.workspace = true
 description = "Host driver and tools for the B210-Kintex-7 (USRP B210-compatible) SDR running the B210-open-fpga image, without UHD"
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4", features = ["derive", "env"] }
+# the binaries' and the examples' command lines and errors (the `cli`
+# feature); the library uses neither
+anyhow = { version = "1", optional = true }
+clap = { version = "4", features = ["derive", "env"], optional = true }
 libc = "0.2"
 # deflate for b210-plot's PNG files (pure Rust; stored blocks made every 800 x 224 view 179 502 bytes)
 miniz_oxide = "0.9"
@@ -22,7 +24,15 @@ sha2 = "0.11"
 thiserror = "2"
 toml = "1"
 
+[lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "warn"
+
 [features]
+default = ["cli"]
+# the binaries and the examples; `--no-default-features` builds the library
+# alone, without clap and anyhow
+cli = ["dep:anyhow", "dep:clap"]
 # the driver's UHD-parity f64 layer (`Ad9361::uhd_set_*`, `bus`) and its
 # register-file mock, public for the golden test (tests/ad9361_golden.rs);
 # off in every build of the library and the binaries
@@ -35,7 +45,33 @@ b210 = { path = ".", features = ["testing"] }
 # fails (no default features: no fork, no failure files)
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 
+[[bin]]
+name = "b210"
+required-features = ["cli"]
+
+[[bin]]
+name = "b210-radio"
+required-features = ["cli"]
+
+[[bin]]
+name = "b210-live"
+required-features = ["cli"]
+
+[[bin]]
+name = "b210-plot"
+required-features = ["cli"]
+
 # its config handling has unit tests: cargo test runs them
 [[example]]
 name = "rf_tone"
 test = true
+required-features = ["cli"]
+
+[[example]]
+name = "stream"
+required-features = ["cli"]
+
+# runs the binaries
+[[test]]
+name = "usage_identity"
+required-features = ["cli"]

@@ -64,6 +64,11 @@
 //!             0.70, the exponential's ln 2 = 0.69). Density = mean bin /
 //!             bin width, dBFS/Hz.
 
+// The casts here turn sample codes and bin indices into numbers: one that
+// could lose a bit or a sign, or that `From` would write, is refused; each
+// deliberate one is allowed where it is made, with the reason.
+#![deny(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_lossless)]
+
 use crate::dsp::{self, Spectrum};
 use std::fs::File;
 use std::io::{self, Read};
@@ -345,6 +350,9 @@ const NEIGHBOUR_BINS: usize = 32;
 impl Band {
     /// Of `sp` (bin n/2 = DC); None without a floor (all zero, too few
     /// bins or segments).
+    // indices of a spectrum's bins, far below isize::MAX: the ring's
+    // arithmetic in isize is exact
+    #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
     pub fn of(sp: &Spectrum) -> Option<Band> {
         let n = sp.n();
         let dc = n / 2;
@@ -393,7 +401,7 @@ impl Band {
         let (lowest, highest) = segments.iter().fold((f64::MAX, 0f64), |(l, h), p| (l.min(*p), h.max(*p)));
         if lowest <= 0.0 { return None; }
         let win = dsp::window(n);
-        let (w2, w4) = win.iter().fold((0.0, 0.0), |(a, b), v| (a + (*v as f64).powi(2), b + (*v as f64).powi(4)));
+        let (w2, w4) = win.iter().fold((0.0, 0.0), |(a, b), v| (a + f64::from(*v).powi(2), b + f64::from(*v).powi(4)));
         let s = (w4 / (w2 * w2)).sqrt();
         let zs = normal_quantile(1.0 - NOISE_FALSE_ALARM / (2.0 * k)) * s;
         Some(Band {
@@ -455,13 +463,13 @@ impl Moments {
     fn add(&mut self, i: i16, q: i16) {
         let rail = crate::sample::at_rail;
         if rail(i) || rail(q) {
-            self.clip_values += rail(i) as usize + rail(q) as usize;
+            self.clip_values += usize::from(rail(i)) + usize::from(rail(q));
             self.clip_run += 1;
             self.clip_longest = self.clip_longest.max(self.clip_run);
         } else {
             self.clip_run = 0;
         }
-        let (i, q) = (i as f64, q as f64);
+        let (i, q) = (f64::from(i), f64::from(q));
         self.n += 1;
         self.si += i;
         self.sq += q;
@@ -506,7 +514,7 @@ fn finish(m: &Moments, pairs: impl Iterator<Item = (i16, i16)>) -> Level {
     let (dc_i, dc_q) = m.dc();
     let (mut pow, mut peak) = (0.0f64, 0.0f64);
     for (i, q) in pairs {
-        let (i, q) = (i as f64 - dc_i, q as f64 - dc_q);
+        let (i, q) = (f64::from(i) - dc_i, f64::from(q) - dc_q);
         let x = i * i + q * q;
         pow += x;
         peak = peak.max(x);
@@ -701,7 +709,7 @@ fn tone(sp: &Spectrum, k0: usize) -> (Option<Tone>, Vec<Spur>) {
     // the largest bin outside the tone and DC: the SFDR spur
     let spur_peak = (0..n).filter(|k| !mask[*k]).map(|k| sp.power[k]).fold(1e-30, f64::max);
     let mut nmask = mask.clone();
-    for h in 2..=5 { cover(sp.bin(h as f64 * f), &mut nmask); }
+    for h in 2..=5 { cover(sp.bin(f64::from(h) * f), &mut nmask); }
     cover(sp.bin(-f), &mut nmask);
     let (mut noise, mut m) = (0.0, 0usize);
     for (p, masked) in sp.power.iter().zip(&nmask) { if !masked { noise += p; m += 1; } }
@@ -741,7 +749,7 @@ fn spurs_of(sp: &Spectrum, tone: Option<(usize, f64, f64)>, floor_bin: f64) -> V
             Some((k0, f, _)) => {
                 let km = sp.bin(-f);
                 let kind = if near(k, km, LOBE) && mirror_separated(sp, k0, km) { SpurKind::Mirror }
-                    else if let Some(h) = (2..=5).find(|h| near(k, sp.bin(*h as f64 * f), LOBE)) { SpurKind::Harmonic(h) }
+                    else if let Some(h) = (2..=5).find(|h| near(k, sp.bin(f64::from(*h) * f), LOBE)) { SpurKind::Harmonic(h) }
                     else { SpurKind::Other };
                 (10.0 * (p[k] / p[k0]).log10(), kind)
             }
@@ -905,6 +913,9 @@ pub fn findings(r: &Report, origin: Origin) -> Vec<String> {
 }
 
 #[cfg(test)]
+// test signals and packets are made with plain casts: the lints above
+// are for the code that reads and writes the format
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_lossless)]
 mod tests {
     use super::*;
 

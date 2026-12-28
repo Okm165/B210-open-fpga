@@ -268,6 +268,8 @@ mod tests {
     /// (`--release -- --ignored`); a debug build measures the compiler.
     #[test]
     #[ignore]
+    // a measurement: it says the rate it found
+    #[allow(clippy::print_stdout)]
     fn the_check_keeps_up_with_61_44_msps() {
         let s = sequence(1 << 16);
         let words: Vec<i16> = (0..s.len() - 12).map(|n| (0..12).fold(0i16, |w, k| w | s[n + k] << k)).collect();

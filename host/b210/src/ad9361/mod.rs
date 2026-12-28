@@ -995,7 +995,7 @@ impl Ad9361 {
     /// about 50 MS/s, rx LO 800 MHz, tx LO 850 MHz, every calibration run,
     /// TX1 enabled at maximum attenuation, FDD. The driver holds no bus:
     /// each call borrows one (`on`), so whatever fails, the caller still
-    /// has it (THT-11).
+    /// has it.
     pub fn init<B: Bus>(bus: &mut B) -> Result<Ad9361, B::Error> {
         let mut st = Ad9361 {
             vcodivs: 0x00,

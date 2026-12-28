@@ -202,7 +202,7 @@ pub struct Identified(Image);
 /// The board, open: the control side and the two data endpoints, in the
 /// state `S` of its FPGA image (`Unidentified`, `Identified`). What each
 /// state allows is all it has: raw register writes only unidentified;
-/// streams, AD9361 probes and the bring-up only identified (THT-10).
+/// streams, AD9361 probes and the bring-up only identified.
 ///
 /// What a state lacks does not compile. An identified board has no raw
 /// access (its writes are typed, an AD9361 write is a configuration's):
@@ -958,6 +958,8 @@ mod tests {
 
     /// SIGINT is still routed to the flag (not to the default action,
     /// which ends the process without any drop running).
+    // a libc call; why it is sound: the SAFETY comment at the block
+    #[allow(unsafe_code)]
     fn sigint_is_handled() -> bool {
         // SAFETY: sigaction with no new action only reads the current one
         unsafe {
@@ -974,6 +976,8 @@ mod tests {
     /// sweep ends after the point it interrupts, and no stream is left
     /// running.
     #[test]
+    // a libc call; why it is sound: the SAFETY comment at the block
+    #[allow(unsafe_code)]
     fn sigint_twice_mid_sweep_leaves_no_stream_running() {
         let (mut b, h) = board(Faults::default());
         let flag = stream::sigint();

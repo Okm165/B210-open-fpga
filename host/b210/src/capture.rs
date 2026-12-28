@@ -11,6 +11,11 @@
 //! channel mask; beside each its SigMF metadata, `<prefix>_chN.sigmf-meta`
 //! (`Meta`). The file name, not the length, identifies the channel.
 
+// The casts here read and write recorded files: one that could lose a bit or
+// a sign, or that `From` would write, is refused; each deliberate one is
+// allowed where it is made, with the reason.
+#![deny(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_lossless)]
+
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -189,11 +194,11 @@ pub fn read_meta(file: &Path) -> io::Result<Option<Meta>> {
         let int = |k: &str| need(k).and_then(|v| v.as_u64().ok_or_else(|| bad(format!("{k}: not a count"))));
         let text = |k: &str| need(k).and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(format!("{k}: not text"))));
         Some(B210 {
-            channel: int("b210:channel")? as usize,
+            channel: usize::try_from(int("b210:channel")?).map_err(|_| bad("b210:channel: not a channel".into()))?,
             source: text("b210:source")?,
             chip_test: str_of("b210:chip_test"),
             format: text("b210:format")?,
-            adc_bits: int("b210:adc_bits")? as u32,
+            adc_bits: u32::try_from(int("b210:adc_bits")?).map_err(|_| bad("b210:adc_bits: not a bit count".into()))?,
             lost: int("b210:lost")?,
             gain_db: f64_of(Some(global), "b210:rx_gain_db"),
             bandwidth_hz: f64_of(Some(global), "b210:rx_bandwidth_hz"),
@@ -234,6 +239,9 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 /// POSIX seconds as ISO 8601 UTC to the microsecond: "2025-12-26T10:40:00.123456Z".
+// microseconds of a time a capture records: rounded, within i64 for any
+// date a host clock gives
+#[allow(clippy::cast_possible_truncation)]
 pub fn iso_utc(t: f64) -> String {
     let us = (t * 1e6).round() as i64;
     let (s, us) = (us.div_euclid(1_000_000), us.rem_euclid(1_000_000));

@@ -135,30 +135,30 @@ pub mod map {
 mod ad {
     /// Product id (bits 7:3 = 0x08) and revision: the board's chip reads
     /// 0x0A.
-    pub const PRODUCT_ID: u16 = 0x037;
-    pub const PRODUCT_ID_VALUE: u8 = 0x0A;
+    pub(crate) const PRODUCT_ID: u16 = 0x037;
+    pub(crate) const PRODUCT_ID_VALUE: u8 = 0x0A;
     /// ENSM config 1: to alert [0], force alert [2], force tx on [5].
-    pub const ENSM_CONFIG: u16 = 0x014;
+    pub(crate) const ENSM_CONFIG: u16 = 0x014;
     /// ENSM state [3:0]: 0x0 sleep, 0x5 alert, 0xA FDD.
-    pub const ENSM_STATE: u16 = 0x017;
+    pub(crate) const ENSM_STATE: u16 = 0x017;
     /// Calibration control: each bit starts a calibration and clears
     /// itself when it is done.
-    pub const CAL_CTRL: u16 = 0x016;
+    pub(crate) const CAL_CTRL: u16 = 0x016;
     /// BBPLL lock [7].
-    pub const BBPLL: u16 = 0x05E;
+    pub(crate) const BBPLL: u16 = 0x05E;
     /// rx / tx synthesizer charge pump calibration done [7].
-    pub const RX_CP: u16 = 0x244;
-    pub const TX_CP: u16 = 0x284;
+    pub(crate) const RX_CP: u16 = 0x244;
+    pub(crate) const TX_CP: u16 = 0x284;
     /// rx / tx synthesizer lock [1].
-    pub const RX_LOCK: u16 = 0x247;
-    pub const TX_LOCK: u16 = 0x287;
+    pub(crate) const RX_LOCK: u16 = 0x247;
+    pub(crate) const TX_LOCK: u16 = 0x287;
     /// TX quadrature calibration status, TX1 / TX2: LO leakage [1] and
     /// sideband [0] converged.
-    pub const TX1_QUAD: u16 = 0x0A7;
-    pub const TX2_QUAD: u16 = 0x0A8;
+    pub(crate) const TX1_QUAD: u16 = 0x0A7;
+    pub(crate) const TX2_QUAD: u16 = 0x0A8;
     /// The last register a tune writes, rx and tx (the VCO cal start).
-    pub const RX_TUNED: u16 = 0x231;
-    pub const TX_TUNED: u16 = 0x271;
+    pub(crate) const RX_TUNED: u16 = 0x231;
+    pub(crate) const TX_TUNED: u16 = 0x271;
 }
 
 /// The fault plan; every count is 1-based, from the model's creation.

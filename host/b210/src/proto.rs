@@ -15,6 +15,11 @@
 //! use; tests/protocol_tables.rs checks it, the type and flag codes against
 //! PROTOCOL.md section 2 and fpga/rtl/protocol.vh.
 
+// The casts here pack and unpack the wire format: one that could lose a bit
+// or a sign, or that `From` would write, is refused; each deliberate one is
+// allowed where it is made, with the reason.
+#![deny(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_lossless)]
+
 use std::ops::{BitAnd, BitOr, BitOrAssign, Range};
 use crate::regs::FpgaReg;
 use crate::units::{Micros, PollMs};
@@ -171,6 +176,8 @@ pub mod field {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Length(u16);
 
+// the sizes are constants below 2^16 (PROTOCOL.md 2), or checked so
+#[allow(clippy::cast_possible_truncation)]
 impl Length {
     /// A header-only packet.
     pub const MIN: Length = Length(HEADER as u16);
@@ -380,12 +387,12 @@ impl Header {
     /// The 16 bytes: words 0 and 1 by [`field`], reserved bits zero, the
     /// time in words 2-3; little-endian.
     pub fn encode(&self) -> [u8; HEADER] {
-        let w0 = field::LENGTH.put(self.length.0 as u32)
+        let w0 = field::LENGTH.put(u32::from(self.length.0))
             | field::KIND.put(self.kind as u32)
             | field::FORMAT.put(self.format.map_or(0, |f| f as u32))
-            | field::CHANNELS.put(self.channels.0 as u32)
-            | field::VERSION.put(HEADER_VERSION as u32);
-        let w1 = field::SEQUENCE.put(self.sequence as u32) | field::FLAGS.put(self.flags.0 as u32);
+            | field::CHANNELS.put(u32::from(self.channels.0))
+            | field::VERSION.put(u32::from(HEADER_VERSION));
+        let w1 = field::SEQUENCE.put(u32::from(self.sequence)) | field::FLAGS.put(u32::from(self.flags.0));
         let mut b = [0; HEADER];
         b[0..4].copy_from_slice(&w0.to_le_bytes());
         b[4..8].copy_from_slice(&w1.to_le_bytes());
@@ -396,6 +403,9 @@ impl Header {
     /// The header in the first 16 bytes of `b`. Errors, in this order: too
     /// short, version, type, format, length, word 0's reserved bits, word
     /// 1's reserved bits.
+    // each field is read through its mask, no wider than the type it
+    // becomes: the casts are exact
+    #[allow(clippy::cast_possible_truncation)]
     pub fn decode(b: &[u8]) -> Result<Header, Error> {
         let Some(b) = b.first_chunk::<HEADER>() else {
             return Err(Error::Short(b.len()));
@@ -498,6 +508,9 @@ pub fn packets(transfer: &[u8], buffer: usize) -> Framing {
 
 /// Samples lost between two consecutive packets of one stream:
 /// `time - (previous time + sample times in the previous packet)`.
+// the difference of two times modulo 2^64, read as signed: a stream's
+// times are far closer than 2^63 ticks
+#[allow(clippy::cast_possible_wrap)]
 pub fn lost(previous_time: u64, previous_times: usize, time: u64) -> i64 {
     time.wrapping_sub(previous_time.wrapping_add(previous_times as u64)) as i64
 }
@@ -509,6 +522,8 @@ pub fn lost(previous_time: u64, previous_times: usize, time: u64) -> i64 {
 use crate::sample::{self, OutOfRange, StreamChannels};
 
 /// The 12-bit two's-complement code in the low 12 bits of `x`, sign-extended.
+// the 12-bit code moved to the top and back: the cast keeps the bits
+#[allow(clippy::cast_possible_wrap)]
 pub fn sext12(x: u16) -> i16 {
     ((x << 4) as i16) >> 4
 }
@@ -517,6 +532,9 @@ pub fn sext12(x: u16) -> i16 {
 /// byte stream, low bit first; two values make three bytes. Whole pairs
 /// while both sides last (`tx_packet` sizes them); every value in `sample::CODES`
 /// (`tx_packet` checks: the mask would turn any other into another code).
+// two's complement codes to 12-bit fields, a byte at a time: each cast
+// keeps exactly the bits the masks and shifts leave
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn pack_sc12(values: &[i16], out: &mut [u8]) {
     for (pair, b) in values.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<3>().0) {
         let (a, c) = (pair[0] as u16 & 0xFFF, pair[1] as u16 & 0xFFF);
@@ -530,8 +548,8 @@ fn pack_sc12(values: &[i16], out: &mut [u8]) {
 /// groups while both sides last (`unpack` sizes them).
 fn unpack_sc12(bytes: &[u8], out: &mut [i16]) {
     for (b, pair) in bytes.as_chunks::<3>().0.iter().zip(out.as_chunks_mut::<2>().0) {
-        pair[0] = sext12(b[0] as u16 | (b[1] as u16 & 0xF) << 8);
-        pair[1] = sext12((b[1] as u16) >> 4 | (b[2] as u16) << 4);
+        pair[0] = sext12(u16::from(b[0]) | (u16::from(b[1]) & 0xF) << 8);
+        pair[1] = sext12(u16::from(b[1]) >> 4 | u16::from(b[2]) << 4);
     }
 }
 
@@ -663,11 +681,11 @@ impl Op {
     /// word 1 = data, little-endian.
     pub fn encode(&self) -> [u8; 8] {
         let (opcode, arg, addr, data): (u32, u32, u32, u32) = match *self {
-            Op::Write { addr, data } => (1, 0, addr.addr() as u32, data),
-            Op::Read { addr } => (2, 0, addr.addr() as u32, 0),
+            Op::Write { addr, data } => (1, 0, u32::from(addr.addr()), data),
+            Op::Read { addr } => (2, 0, u32::from(addr.addr()), 0),
             Op::Spi { device, word } => (3, device as u32, 0, word.get()),
             Op::Wait { us } => (4, 0, 0, us.0),
-            Op::Poll { mask, value, ms } => (5, ms.0 as u32, 0, (mask as u32) << 16 | value as u32),
+            Op::Poll { mask, value, ms } => (5, u32::from(ms.0), 0, u32::from(mask) << 16 | u32::from(value)),
         };
         let a = opcode << 24 | arg << 16 | addr;
         let mut b = [0; 8];
@@ -679,6 +697,8 @@ impl Op {
     /// The operation of 8 bytes, None for anything `encode` does not
     /// write: an unknown opcode, an unmapped register, an unknown device, a
     /// frame above 24 bits, or a field the opcode does not use set.
+    // the fields of the two words, by shift: each no wider than its type
+    #[allow(clippy::cast_possible_truncation)]
     pub fn decode(b: &[u8; 8]) -> Option<Op> {
         let a = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let data = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
@@ -757,6 +777,8 @@ pub struct Reply {
 }
 
 /// The results in a result packet's payload.
+// the fields of a result word, by shift: each no wider than its type
+#[allow(clippy::cast_possible_truncation)]
 pub fn replies(payload: &[u8]) -> Vec<Reply> {
     payload
         .as_chunks::<8>()
@@ -842,6 +864,9 @@ pub fn events(payload: &[u8]) -> Result<Vec<Event>, Error> {
 }
 
 #[cfg(test)]
+// test signals and packets are made with plain casts: the lints above
+// are for the code that reads and writes the format
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap, clippy::cast_lossless)]
 mod tests {
     use super::*;
     use crate::regs;

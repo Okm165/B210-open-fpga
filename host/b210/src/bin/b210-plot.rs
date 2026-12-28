@@ -764,23 +764,23 @@ fn hist_image(count: &[Vec<u64>], w: u32, h: u32) -> png::Gray {
 /// tenfold and more), IEND. No filters: the rows are the pixels.
 mod png {
     /// An 8-bit grayscale image, one byte per pixel, 0 = black.
-    pub struct Gray { pub w: u32, pub h: u32, pub(super) px: Vec<u8> }
+    pub(super) struct Gray { pub(super) w: u32, pub(super) h: u32, pub(super) px: Vec<u8> }
 
     impl Gray {
-        pub fn new(w: u32, h: u32) -> Gray { Gray { w, h, px: vec![0; w as usize * h as usize] } }
-        pub fn set(&mut self, x: u32, y: u32, v: u8) {
+        pub(super) fn new(w: u32, h: u32) -> Gray { Gray { w, h, px: vec![0; w as usize * h as usize] } }
+        pub(super) fn set(&mut self, x: u32, y: u32, v: u8) {
             if x < self.w && y < self.h { self.px[y as usize * self.w as usize + x as usize] = v; }
         }
-        pub fn get(&self, x: u32, y: u32) -> u8 {
+        pub(super) fn get(&self, x: u32, y: u32) -> u8 {
             if x < self.w && y < self.h { self.px[y as usize * self.w as usize + x as usize] } else { 0 }
         }
         /// One column from row y down to the bottom (a spectrum's stem).
-        pub fn stem(&mut self, x: u32, y: u32, v: u8) { for yy in y..self.h { self.set(x, yy, v); } }
+        pub(super) fn stem(&mut self, x: u32, y: u32, v: u8) { for yy in y..self.h { self.set(x, yy, v); } }
         /// One column between rows y0 and y1 (a time/hist bar).
-        pub fn band(&mut self, x: u32, y0: u32, y1: u32, v: u8) {
+        pub(super) fn band(&mut self, x: u32, y0: u32, y1: u32, v: u8) {
             for yy in y0.min(y1)..=y0.max(y1) { self.set(x, yy, v); }
         }
-        pub fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
+        pub(super) fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
             let mut out = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A].to_vec();
             let mut ihdr = self.w.to_be_bytes().to_vec();
             ihdr.extend_from_slice(&self.h.to_be_bytes());

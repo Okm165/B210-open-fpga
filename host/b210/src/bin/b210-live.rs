@@ -563,6 +563,8 @@ fn columns(width: usize) -> usize {
 }
 
 /// The terminal's (columns, rows), 100 x 30 without one.
+// a libc call; why it is sound: the SAFETY comment at the block
+#[allow(unsafe_code)]
 fn size() -> (usize, usize) {
     // SAFETY: ioctl writes one winsize through the pointer.
     let ws = unsafe {
@@ -614,6 +616,8 @@ fn keys(mut bytes: &[u8]) -> Vec<Key> {
 struct Screen(libc::termios);
 
 impl Screen {
+    // a libc call; why it is sound: the SAFETY comment at the block
+    #[allow(unsafe_code)]
     fn open() -> Result<Screen> {
         // SAFETY: tcgetattr fills `saved`; tcsetattr reads an initialised copy.
         let saved = unsafe {
@@ -632,6 +636,8 @@ impl Screen {
         Ok(Screen(saved))
     }
 
+    // a libc call; why it is sound: the SAFETY comment at the block
+    #[allow(unsafe_code)]
     fn read() -> Vec<Key> {
         let mut b = [0u8; 64];
         // SAFETY: at most b.len() bytes are written to `b`.
@@ -641,6 +647,8 @@ impl Screen {
 }
 
 impl Drop for Screen {
+    // a libc call; why it is sound: the SAFETY comment at the block
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         print!("\x1b[0m\x1b[?25h\x1b[?1049l");
         let _ = io::stdout().flush();

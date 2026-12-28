@@ -522,6 +522,8 @@ static SIGINTS: AtomicU32 = AtomicU32::new(0);
 /// way out of a process that no longer gets to its streams.
 const SIGINT_KILL: u32 = 3;
 
+// a libc call; why it is sound: the SAFETY comment at the block
+#[allow(unsafe_code)]
 extern "C" fn on_sigint(_: libc::c_int) {
     // async-signal-safe only: atomics, sigaction, raise
     SIGINT.store(true, Ordering::Relaxed);
@@ -544,6 +546,8 @@ extern "C" fn on_sigint(_: libc::c_int) {
 /// goes on to write what it has. The handler stays installed: a second
 /// SIGINT only asks again (it may be the same Ctrl-C delivered twice); the
 /// third ends the process at once ([`SIGINT_KILL`]).
+// a libc call; why it is sound: the SAFETY comment at the block
+#[allow(unsafe_code)]
 pub fn sigint() -> &'static AtomicBool {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {

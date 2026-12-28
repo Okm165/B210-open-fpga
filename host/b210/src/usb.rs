@@ -384,10 +384,17 @@ impl<T: Transport> Link<T> {
 /// stream threads wait for, so it must not wait behind ordinary work itself.
 pub fn open(depth_ms: f64) -> Result<Link<Nusb>> {
     std::thread::spawn(move || {
-        let _ = realtime();
-        open_here(depth_ms)
+        let refused = set_realtime_priority().err();
+        open_here(depth_ms).map(|link| with_refusal(link, refused))
     // a panic there is the caller's panic, not a second one
     }).join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// The link with the opening thread's refusal of realtime priority among
+/// its warnings: the event thread it starts runs as a normal thread too.
+fn with_refusal<T: Transport>(mut link: Link<T>, refused: Option<NotRealtime>) -> Link<T> {
+    link.warnings.extend(refused.map(|r| Warning::NotRealtime(r.to_string())));
+    link
 }
 
 fn open_here(depth_ms: f64) -> Result<Link<Nusb>> {
@@ -523,12 +530,16 @@ fn check_usbfs(plan: usize) -> Result<()> {
 
 /// What opening found that works, but not as planned: for the caller to
 /// say (`board::Board::warnings`); the library prints nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Warning {
     /// A transfer buffer could not be allocated zero-copy (usbfs mmap). A
     /// copying buffer still works, but the kernel copies every transfer,
     /// which is not what the usbfs plan describes.
     NotZeroCopy,
+    /// The thread that opened the board was refused realtime priority (the
+    /// refusal and what raises it), so the event thread that delivers
+    /// every USB completion runs as a normal thread.
+    NotRealtime(String),
 }
 
 impl std::fmt::Display for Warning {
@@ -537,6 +548,7 @@ impl std::fmt::Display for Warning {
             Warning::NotZeroCopy => {
                 write!(f, "USB buffer is not zero-copy (usbfs mmap failed or is unsupported); transfers will be copied")
             }
+            Warning::NotRealtime(refused) => write!(f, "USB completions are delivered by a normal thread, and {refused}"),
         }
     }
 }
@@ -796,7 +808,7 @@ fn check_reply(reply: Reply) -> Result<Reply> {
 /// one that is not, and the first wait that runs out ends the drain (the
 /// endpoint is then dropped or reused with that transfer still pending,
 /// rather than the caller hanging).
-pub fn drain(ep: &mut impl Pipe) {
+pub(crate) fn drain(ep: &mut impl Pipe) {
     ep.cancel_all();
     while ep.pending() > 0 {
         if ep.wait_next_complete(DRAIN_WAIT).is_none() {
@@ -820,6 +832,8 @@ pub(crate) struct Realtime {
 }
 
 impl Realtime {
+    // a libc call; why it is sound: the SAFETY comment at the block
+    #[allow(unsafe_code)]
     pub(crate) fn enter() -> Realtime {
         #[cfg(test)]
         REALTIME_REQUESTS.with(|c| c.set(c.get() + 1));
@@ -843,6 +857,8 @@ impl Realtime {
 }
 
 impl Drop for Realtime {
+    // a libc call; why it is sound: the SAFETY comment at the block
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some((policy, param)) = self.restore.take() {
@@ -860,6 +876,8 @@ thread_local! {
 }
 
 /// SCHED_FIFO at `RT_PRIORITY` for the calling thread, or why not.
+// a libc call; why it is sound: the SAFETY comment at the block
+#[allow(unsafe_code)]
 #[cfg(target_os = "linux")]
 fn realtime() -> std::io::Result<()> {
     let param = libc::sched_param { sched_priority: RT_PRIORITY };
@@ -869,11 +887,6 @@ fn realtime() -> std::io::Result<()> {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn realtime() -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Why a thread stays a normal one: the kernel's refusal and the process's
@@ -906,6 +919,8 @@ impl std::fmt::Display for NotRealtime {
 /// refuses, and a normal thread is still correct, only more likely to lose
 /// a completion to scheduling delay. The refusal is returned for the
 /// caller to say (once: every thread of a process gets the same answer).
+// a libc call; why it is sound: the SAFETY comment at the block
+#[allow(unsafe_code)]
 #[cfg(target_os = "linux")]
 fn set_realtime_priority() -> std::result::Result<(), NotRealtime> {
     let Err(err) = realtime() else { return Ok(()) };
@@ -1236,6 +1251,18 @@ mod tests {
     /// The refusal said "raise it with `ulimit -r 50`", which fails
     /// for a normal user when the hard limit is 0 (a default account). It
     /// names what works for the limits it read, and what is at stake.
+    #[test]
+    fn a_refusal_at_open_is_a_warning_of_the_link() {
+        let (link, _) = crate::fake::link(crate::fake::Faults::default(), 4);
+        assert_eq!(with_refusal(link, None).warnings, []);
+        let (link, _) = crate::fake::link(crate::fake::Faults::default(), 4);
+        let refused = NotRealtime { err: std::io::Error::from_raw_os_error(libc::EPERM), limit: Some((0, 0)) };
+        let said = refused.to_string();
+        let w = with_refusal(link, Some(refused)).warnings;
+        assert_eq!(w, [Warning::NotRealtime(said.clone())]);
+        assert!(w[0].to_string().ends_with(&said) && w[0].to_string().starts_with("USB completions"), "{}", w[0]);
+    }
+
     #[test]
     fn a_refused_priority_says_what_raises_it() {
         let refused = |limit| NotRealtime { err: std::io::Error::from_raw_os_error(libc::EPERM), limit }.to_string();
