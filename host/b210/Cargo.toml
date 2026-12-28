@@ -31,6 +31,9 @@ testing = []
 [dev-dependencies]
 # this crate with `testing`, for its own integration tests
 b210 = { path = ".", features = ["testing"] }
+# the laws as property tests: generated cases, shrunk to the smallest that
+# fails (no default features: no fork, no failure files)
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 
 # its config handling has unit tests: cargo test runs them
 [[example]]

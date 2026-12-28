@@ -3238,4 +3238,21 @@ mod tests {
         d.on().uhd_set_rate(20e6).unwrap();
         assert!(d.bus.log.is_empty(), "a confirmed rate is remembered");
     }
+
+    /// The SPI words, for every register and value: a write is bit 23,
+    /// a byte count of one (bits 22:20 clear), the address in bits 17:8 and
+    /// the value in 7:0; a read the same address, bit 23 and the data clear.
+    #[test]
+    fn every_spi_word_holds_its_register_and_value() {
+        for reg in (0..0x400u16).map(AdReg::new) {
+            let r = spi_read(reg).get();
+            assert_eq!((r >> 23, r >> 20 & 7, r >> 18 & 3, r >> 8 & 0x3FF, r & 0xFF), (0, 0, 0, reg.get() as u32, 0), "{reg:#x}");
+            for value in 0..=u8::MAX {
+                let w = spi_write(reg, value).get();
+                assert_eq!((w >> 23, w >> 20 & 7, w >> 18 & 3, w >> 8 & 0x3FF, w & 0xFF), (1, 0, 0, reg.get() as u32, value as u32), "{reg:#x} {value}");
+            }
+        }
+        assert_eq!(spi_write(AdReg::new(0x3FF), 0xFF).get(), 0x83_FFFF);
+    }
+
 }

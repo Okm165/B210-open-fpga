@@ -1710,4 +1710,172 @@ mod tests {
         assert_eq!(m.commands.len(), 5, "three tries unanswered, the fourth answered, then one identifying the image");
         assert_eq!(m.vendor.iter().filter(|&&r| r == 0x12).count(), 3, "1500 bytes in 512-byte requests");
     }
+
+    // -- every state has a way back ----------------------------------------
+
+    use proptest::prelude::*;
+
+    /// A step of a session on the fake board.
+    #[derive(Clone, Debug)]
+    enum Act {
+        /// The radio brought up with this configuration, or, up, the
+        /// configuration applied.
+        Apply(RadioConfig),
+        /// The `n`th command from now lost (its result never comes).
+        Lose(usize),
+        /// Calibrations that never finish, from now on.
+        Stick,
+        /// An rx stream started and dropped after `k` packets (0: at once).
+        Stream(usize),
+        Restart,
+        HoldReset,
+    }
+
+    fn any_act() -> impl Strategy<Value = Act> {
+        prop_oneof![
+            4 => crate::config::tests::any_config(true).prop_map(Act::Apply),
+            2 => (1..60usize).prop_map(Act::Lose),
+            1 => Just(Act::Stick),
+            2 => (0..4usize).prop_map(Act::Stream),
+            1 => Just(Act::Restart),
+            1 => Just(Act::HoldReset),
+        ]
+    }
+
+    /// What a session holds: the board, or the radio brought up on it.
+    enum Held {
+        Board(Box<Board<Fake>>),
+        Radio(Box<Radio<Fake>>),
+    }
+
+    /// Nothing can transmit: the chip held in reset (RESETB low), or both
+    /// tx attenuations at the most.
+    fn transmitter_off(m: &Model) -> bool {
+        let atten = |lo: u16| (m.ad(lo + 1) as u16 & 1) << 8 | m.ad(lo) as u16;
+        m.radio & 1 == 0 || (atten(0x073) == crate::units::TxAtten::MUTE.get() && atten(0x075) == crate::units::TxAtten::MUTE.get())
+    }
+
+    /// An rx stream started on `rx`, `k` packets read, then dropped; its
+    /// errors are the session's, not the law's.
+    fn stream_some(mut rx: Rx<'_, Fake>, k: usize) {
+        let Ok(s) = rx.stream(TWO, RxSource::Pattern) else { return };
+        if k == 0 {
+            return drop(s);
+        }
+        let mut n = 0;
+        let _ = s.run(&mut Check::default(), &pattern, |_, _| {
+            n += 1;
+            Ok(n >= k)
+        });
+    }
+
+    /// After whatever the session did, dropped: the board is left with no
+    /// stream running, nothing unread, nothing transmitting, and a process
+    /// that opens it next brings the radio up.
+    fn left_safe(h: &Handle) -> Result<(), TestCaseError> {
+        {
+            let mut model = m(h);
+            prop_assert!(!model.running(), "rx_ctrl still running");
+            prop_assert_eq!(model.rx_waiting(), 0, "packets left unread");
+            prop_assert!(transmitter_off(&model), "the transmitter is not muted and the chip not held in reset");
+            model.faults.stuck.clear();
+            model.faults.drop_results.clear();
+        }
+        let next = Board::new(fake::relink(h, DEPTH)).unwrap();
+        let r = next.bring_up(&RadioConfig::parse(RX_ONLY).unwrap());
+        prop_assert!(r.is_ok(), "the next bring-up: {:?}", r.err().map(|(e, _)| e));
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(crate::laws(64))]
+
+        /// Every state the board and the radio reach has a way back:
+        /// dropped at any point of any session, they leave the board safe
+        /// and ready for the next process.
+        #[test]
+        fn a_session_dropped_at_any_point_leaves_the_board_safe(acts in proptest::collection::vec(any_act(), 1..10)) {
+            let (link, h) = fake::link(Faults::default(), DEPTH);
+            let mut held = Held::Board(Box::new(Board::new(link).unwrap()));
+            for act in acts {
+                held = match (act, held) {
+                    (Act::Apply(cfg), Held::Board(b)) => match b.bring_up(&cfg) {
+                        Ok(r) => Held::Radio(Box::new(r)),
+                        Err((_, b)) => Held::Board(Box::new(b)),
+                    },
+                    (Act::Apply(cfg), Held::Radio(mut r)) => {
+                        let _ = r.apply(&cfg);
+                        Held::Radio(r)
+                    }
+                    (Act::Lose(n), held) => {
+                        let mut model = m(&h);
+                        let at = model.commands.len() + n;
+                        model.faults.drop_results.push(at);
+                        drop(model);
+                        held
+                    }
+                    (Act::Stick, held) => {
+                        m(&h).faults.stuck = vec![0x016, 0x05E, 0x244, 0x284];
+                        held
+                    }
+                    (Act::Stream(k), Held::Board(mut b)) => {
+                        stream_some(b.rx(), k);
+                        Held::Board(b)
+                    }
+                    (Act::Stream(k), Held::Radio(mut r)) => {
+                        stream_some(r.rx(), k);
+                        Held::Radio(r)
+                    }
+                    (Act::Restart, Held::Radio(mut r)) => {
+                        let _ = r.restart();
+                        Held::Radio(r)
+                    }
+                    (Act::HoldReset, Held::Radio(mut r)) => {
+                        let _ = r.hold_reset();
+                        Held::Radio(r)
+                    }
+                    (Act::Restart | Act::HoldReset, held @ Held::Board(_)) => held,
+                };
+            }
+            drop(held);
+            left_safe(&h)?;
+        }
+    }
+
+    /// The law's edge: each command of an apply from a transmitting
+    /// configuration to a receiving one lost in turn (between the mute and
+    /// the chains, in the middle of a calibration, the drop's own mute),
+    /// the radio then dropped.
+    #[test]
+    fn a_lost_command_anywhere_in_an_apply_then_a_drop_leaves_the_board_safe() {
+        let example = RadioConfig::parse(include_str!("../examples/config.toml")).unwrap();
+        let rx_only = RadioConfig::parse(RX_ONLY).unwrap();
+        let commands = {
+            let (link, h) = fake::link(Faults::default(), DEPTH);
+            let Ok(mut r) = Board::new(link).unwrap().bring_up(&example) else { panic!("bring-up") };
+            let n = m(&h).commands.len();
+            r.apply(&rx_only).unwrap();
+            m(&h).commands.len() - n
+        };
+        assert!(commands > 3, "{commands}");
+        for k in 1..=commands + 2 {
+            let (link, h) = fake::link(Faults::default(), DEPTH);
+            let Ok(mut r) = Board::new(link).unwrap().bring_up(&example) else { panic!("bring-up") };
+            let at = m(&h).commands.len() + k;
+            m(&h).faults.drop_results = vec![at];
+            let _ = r.apply(&rx_only);
+            drop(r);
+            left_safe(&h).unwrap_or_else(|e| panic!("command {k} of {commands} lost: {e}"));
+        }
+        // the drop's own mute lost while the radio transmits: held in reset
+        for k in 1..=2 {
+            let (link, h) = fake::link(Faults::default(), DEPTH);
+            let Ok(r) = Board::new(link).unwrap().bring_up(&example) else { panic!("bring-up") };
+            let at = m(&h).commands.len() + k;
+            m(&h).faults.drop_results = vec![at];
+            drop(r);
+            left_safe(&h).unwrap_or_else(|e| panic!("mute command {k} lost: {e}"));
+        }
+    }
+
 }

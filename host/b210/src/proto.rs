@@ -1493,4 +1493,64 @@ mod tests {
         unpack(Format::Sc12, &[0; 6], &mut v).unwrap();
         assert_eq!(v, [0; 4]);
     }
+
+    // -- the operation codec over generated operations ---------------------
+
+    use proptest::prelude::*;
+
+    fn any_op() -> impl Strategy<Value = Op> {
+        let mapped: Vec<FpgaReg> = (0..=u16::MAX).filter_map(FpgaReg::mapped).collect();
+        let reg = proptest::sample::select(mapped);
+        prop_oneof![
+            (reg.clone(), any::<u32>()).prop_map(|(addr, data)| Op::Write { addr, data }),
+            reg.prop_map(|addr| Op::Read { addr }),
+            (prop_oneof![Just(SpiDevice::Ad9361), Just(SpiDevice::Adf4001)], 0..=Spi24::MAX.get())
+                .prop_map(|(device, w)| Op::Spi { device, word: Spi24::new(w).unwrap() }),
+            any::<u32>().prop_map(|us| Op::Wait { us: Micros(us) }),
+            (any::<u16>(), any::<u16>(), any::<u8>()).prop_map(|(mask, value, ms)| Op::Poll { mask, value, ms: PollMs(ms) }),
+        ]
+    }
+
+    /// Eight bytes, often of a known opcode with the fields it does not
+    /// use clear, so that many decode.
+    fn any_bytes() -> impl Strategy<Value = [u8; 8]> {
+        (any::<[u8; 8]>(), 0..7u8, any::<bool>()).prop_map(|(mut b, opcode, plain)| {
+            b[3] = opcode;
+            if plain { b[2] = 0 }
+            b
+        })
+    }
+
+    proptest! {
+        #![proptest_config(crate::laws(2048))]
+
+        /// Every operation decodes from its encoding to itself.
+        #[test]
+        fn an_operation_decodes_from_its_encoding(op in any_op()) {
+            prop_assert_eq!(Op::decode(&op.encode()), Some(op));
+        }
+
+        /// What decodes encodes to the same bytes: no two encodings of one
+        /// operation, nothing dropped by the decoder.
+        #[test]
+        fn what_decodes_encodes_to_the_same_bytes(b in any_bytes()) {
+            if let Some(op) = Op::decode(&b) {
+                prop_assert_eq!(op.encode(), b);
+            }
+        }
+    }
+
+    /// The codec's edges: the widest SPI frame, one over it, and the last
+    /// mapped register.
+    #[test]
+    fn the_operation_codec_at_its_edges() {
+        let last = (0..=u16::MAX).rev().find_map(FpgaReg::mapped).unwrap();
+        for op in [Op::Spi { device: SpiDevice::Ad9361, word: Spi24::MAX }, Op::Read { addr: last }, Op::Write { addr: last, data: u32::MAX }] {
+            assert_eq!(Op::decode(&op.encode()), Some(op));
+        }
+        let mut over = Op::Spi { device: SpiDevice::Ad9361, word: Spi24::MAX }.encode();
+        over[7] = 1; // bit 24 of the frame
+        assert_eq!(Op::decode(&over), None);
+    }
+
 }

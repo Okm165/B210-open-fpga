@@ -703,4 +703,38 @@ mod tests {
         assert_eq!([0, 1, 2, 3].map(|k| pattern(0x123, k)), [291, -292, 2037, -308]);
         assert_eq!([0, 1, 2, 3].map(|k| pattern((1 << 40) + 4095, k)), [-1, 0, -7, -8]);
     }
+
+    // -- counter differences over generated readings ------------------------
+
+    use super::Counters;
+    use proptest::prelude::*;
+
+    fn any_counters() -> impl Strategy<Value = Counters> {
+        any::<[u32; 7]>().prop_map(Counters::from_words)
+    }
+
+    proptest! {
+        #![proptest_config(crate::laws(1024))]
+
+        /// Differences of the free-running counters (each wraps at 2^32)
+        /// add up: nothing since itself, `a` since zero is `a`, and the rise
+        /// from `a` to `c` is the rise to `b` plus the rise from `b` on.
+        #[test]
+        fn counter_differences_add_up(a in any_counters(), b in any_counters(), c in any_counters()) {
+            prop_assert_eq!(a.since(a), Counters::default());
+            prop_assert_eq!(a.since(Counters::default()), a);
+            let (cb, ba) = (c.since(b).words(), b.since(a).words());
+            prop_assert_eq!(c.since(a), Counters::from_words(std::array::from_fn(|i| cb[i].wrapping_add(ba[i]))));
+        }
+    }
+
+    /// The edge: a counter that wrapped between two readings rose by the
+    /// steps it took, not by minus most of 2^32.
+    #[test]
+    fn a_counter_that_wrapped_rose_by_its_steps() {
+        let before = Counters::from_words([u32::MAX; 7]);
+        let after = Counters::from_words([1; 7]);
+        assert_eq!(after.since(before), Counters::from_words([2; 7]));
+    }
+
 }

@@ -45,7 +45,8 @@ pub struct Target {
     pub switch_rx: Option<RxBand>,
     pub switch_tx: Option<TxBand>,
     /// The FPGA's RADIO: out of reset, the data port in the configuration's
-    /// mode.
+    /// mode. A configuration with no chain on sets no mode (nothing
+    /// streams; the device leaves the port as it was).
     pub radio: RadioReg,
 }
 
@@ -184,7 +185,7 @@ impl Readback {
             tx_port: t.tx_port.map(|_| self.tx_port),
             switch_rx: t.switch_rx.and(self.switches.map(|b| b.rx)),
             switch_tx: t.switch_tx.and(self.switches.map(|b| b.tx)),
-            radio: self.radio,
+            radio: if t.rxfilt & 0xC0 == 0 && t.txfilt & 0xC0 == 0 { RadioReg { port: t.radio.port, ..self.radio } } else { self.radio },
         })
     }
 }

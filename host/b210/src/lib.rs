@@ -57,3 +57,16 @@ pub mod fake;
 /// and "-dirty-" with a hash of host/'s content when that differed from
 /// it). scripts/usage.sh refuses a binary whose tree is not its own.
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " build ", env!("B210_BUILD_ID"));
+
+/// The property tests' settings: `cases` generated cases from a fixed seed
+/// (a run, and a failure, reproduces), and no regression files written
+/// into the tree (a failure prints its shrunk case instead).
+#[cfg(test)]
+pub(crate) fn laws(cases: u32) -> proptest::test_runner::Config {
+    proptest::test_runner::Config {
+        cases,
+        failure_persistence: None,
+        rng_seed: proptest::test_runner::RngSeed::Fixed(0x5EED_B210),
+        ..proptest::test_runner::Config::default()
+    }
+}

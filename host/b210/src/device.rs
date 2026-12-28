@@ -526,7 +526,14 @@ impl<E: Exec> Device<E> {
         let mut d = Device { spi: Spi::new(ctrl), chip: None, config: None, bands: None, radio: None };
         match d.restart() {
             Ok(()) => Ok(d),
-            Err(e) => Err((e, d.into_ctrl())),
+            Err(e) => {
+                // initialisation stopped part way may leave the tx
+                // attenuation at 0 dB (it sets it there before its own
+                // maximum): the chip is held in reset; a failure of that
+                // too leaves the bring-up's error the one returned
+                let _ = d.hold_reset();
+                Err((e, d.into_ctrl()))
+            }
         }
     }
 
@@ -1127,11 +1134,12 @@ mod tests {
         ]);
         assert_eq!(f.radio, 0);
         assert_eq!(f.packets.last().unwrap(), &[Op::Write { addr: regs::RADIO, data: 0 }]);
-        // another product is refused before anything else is sent; another
-        // revision of the AD9361 is brought up
+        // another product is refused before anything is sent to it, and
+        // held in reset; another revision of the AD9361 is brought up
         let mut f = Fpga::new(|reg, regs| if reg == PRODUCT_ID.get() { 0x12 } else { mock::settled(reg, regs) });
         assert!(matches!(Device::bring_up(&mut f), Err((Error::ProductId(0x12), _))));
-        assert_eq!(f.packets.len(), 1);
+        assert_eq!(f.packets.len(), 2);
+        assert_eq!(f.packets[1], [Op::Write { addr: regs::RADIO, data: 0 }]);
         let revisions: [fn(u16, &[u8; 1024]) -> u8; 3] = [
             |reg, regs| if reg == PRODUCT_ID.get() { 0x08 } else { mock::settled(reg, regs) },
             |reg, regs| if reg == PRODUCT_ID.get() { 0x0B } else { mock::settled(reg, regs) },
@@ -1600,4 +1608,121 @@ mod tests {
         assert_eq!(k.fpga.packets.len(), 2);
         assert_eq!(k.fpga.packets[1], [Op::Spi { device: SpiDevice::Ad9361, word: ad9361::spi_read(AdReg::new(0x3F4)) }], "nothing resent");
     }
+
+    // -- the laws on the FPGA double, over generated configurations ---------
+
+    use proptest::prelude::*;
+
+    /// What the registers of `f` hold, as a configuration's readback.
+    fn readback(f: &Fpga) -> ad9361::Readback {
+        ad9361::Readback::decode(ad9361::Readback::AD_REGS.map(|a| f.regs[a.get() as usize]), f.radio, f.bands)
+    }
+
+    /// The FPGA double, its `fail_at`th command (from 1) lost.
+    struct Faulty {
+        fpga: Fpga,
+        commands: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl Exec for Faulty {
+        fn exec(&mut self, ops: &[Op]) -> usb::Result<Replies> {
+            self.commands += 1;
+            if self.fail_at == Some(self.commands) {
+                return Err(usb::Error::Timeout(7, Duration::from_secs(1)));
+            }
+            self.fpga.exec(ops)
+        }
+    }
+
+    /// A step of a receive-only session.
+    #[derive(Clone, Debug)]
+    enum Step {
+        Apply(RadioConfig),
+        /// The apply's `n`th command lost: the apply fails, the chip is down.
+        Fault(RadioConfig, usize),
+        Restart,
+    }
+
+    fn any_step() -> impl Strategy<Value = Step> {
+        use crate::config::tests::any_config;
+        prop_oneof![
+            4 => any_config(false).prop_map(Step::Apply),
+            1 => (any_config(false), 1..40usize).prop_map(|(c, n)| Step::Fault(c, n)),
+            1 => Just(Step::Restart),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(crate::laws(96))]
+
+        /// The registers a configuration sets do not depend on the way
+        /// there: `new` applied after `old` reads back as a fresh `new`
+        /// does, and as `Target::of(new)` says.
+        #[test]
+        fn the_registers_do_not_depend_on_the_configuration_before(
+            old in crate::config::tests::any_config(true), new in crate::config::tests::any_config(true)) {
+            let t = ad9361::Target::of(&new);
+            let mut chain = Device::bring_up(Fpga::new(mock::settled)).unwrap();
+            chain.apply(&old).unwrap();
+            chain.apply(&new).unwrap();
+            prop_assert_eq!(readback(chain.ctrl()).seen_as(&t), Some(t));
+            let mut fresh = Device::bring_up(Fpga::new(mock::settled)).unwrap();
+            fresh.apply(&new).unwrap();
+            prop_assert_eq!(readback(fresh.ctrl()).seen_as(&t), Some(t));
+        }
+
+        /// Without a [tx] section nothing transmits: over any session of
+        /// receive-only configurations, restarts and lost commands, after
+        /// every apply both tx chains are off (0x002 bits 7:6) at the most
+        /// attenuation, and no planned change touches the transmitter but a
+        /// mute.
+        #[test]
+        fn a_receive_only_session_never_enables_the_transmitter(steps in proptest::collection::vec(any_step(), 1..8)) {
+            let fpga = Fpga::new(mock::settled);
+            let Ok(mut d) = Device::bring_up(Faulty { fpga, commands: 0, fail_at: None }) else { panic!("bring-up") };
+            for step in &steps {
+                match step {
+                    Step::Restart => d.restart().unwrap(),
+                    Step::Fault(cfg, n) => {
+                        let at = d.ctrl().commands + n;
+                        d.ctrl().fail_at = Some(at);
+                        let r = d.apply(cfg);
+                        d.ctrl().fail_at = None;
+                        prop_assert!(r.is_err() || d.ctrl().commands < at, "the lost command went unseen");
+                    }
+                    Step::Apply(cfg) => {
+                        for change in RadioConfig::changes(d.config(), cfg) {
+                            let mute = matches!(change, Change::Gain(Gain::Tx(_, a)) if a == TxAtten::MUTE);
+                            let tx = match change {
+                                Change::Lo { direction, .. } => direction == Dir::Tx,
+                                Change::Bandwidth(b) => b.direction() == Dir::Tx,
+                                Change::Chains(c) => !c.tx.is_empty(),
+                                Change::Gain(g) => g.direction() == Dir::Tx,
+                                Change::Reference(_) | Change::Rate(_) => false,
+                            };
+                            prop_assert!(!tx || mute, "{} in a receive-only plan", change);
+                        }
+                        d.apply(cfg).unwrap();
+                        let r = readback(&d.ctrl().fpga);
+                        prop_assert_eq!(r.txfilt & 0xC0, 0, "a tx chain on");
+                        prop_assert_eq!(r.tx_atten, [TxAtten::MUTE.get(); 2]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The gate's edge: the first apply after a bring-up (initialisation
+    /// leaves TX1 on, at the most attenuation) switches the tx chain off.
+    #[test]
+    fn the_first_receive_only_apply_switches_the_transmitter_off() {
+        let mut d = Device::bring_up(Fpga::new(mock::settled)).unwrap();
+        assert_eq!(readback(d.ctrl()).txfilt & 0xC0, 0x40, "initialisation leaves TX1 on");
+        let rx = RadioConfig::parse("rate_hz = 1e6\n[rx]\nlo_hz = 100e6\nbandwidth_hz = 1e6\nch0 = { gain_db = 30 }\n").unwrap();
+        d.apply(&rx).unwrap();
+        let r = readback(d.ctrl());
+        assert_eq!((r.txfilt & 0xC0, r.tx_atten), (0, [TxAtten::MUTE.get(); 2]));
+    }
+
 }

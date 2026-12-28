@@ -872,7 +872,7 @@ impl Plan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ad9361::MIN_RATE;
     use Dir::{Rx as DRx, Tx as DTx};
@@ -1829,4 +1829,180 @@ mod tests {
         assert_eq!(RadioConfig::parse(&ch0.to_toml()), Ok(ch0.clone()), "an edit is a configuration a file can hold");
         assert_eq!(one.port_mode(), PortMode::OneROneT);
     }
+
+    // -- the laws over generated configurations (proptest: a failure is
+    // shrunk to the smallest configuration that shows it) ----------------------
+
+    use proptest::prelude::*;
+
+    /// A whole number of hertz in `lo..=hi`, its ends often.
+    pub(crate) fn hz(lo: u64, hi: u64) -> impl Strategy<Value = u64> {
+        prop_oneof![1 => Just(lo), 1 => Just(hi), 4 => lo..=hi]
+    }
+
+    /// The highest rx LO generated. Above about 5.98 GHz a configuration is
+    /// accepted but cannot be applied: the rx quadrature calibration moves
+    /// the tx LO to the rx LO plus half the rx baseband bandwidth (as UHD's
+    /// does), past the synthesizer's 6 GHz, and the apply fails. Kept out
+    /// of the laws until that is decided, not hidden in them.
+    pub(crate) const RX_LO_APPLIES: u64 = 5_980_000_000;
+
+    fn any_rx() -> impl Strategy<Value = Rx> {
+        (hz(70_000_000, RX_LO_APPLIES), hz(800_000, 56_000_000), 0..=76u8, proptest::option::of(0..=76u8)).prop_map(|(lo, bw, g0, g1)| {
+            let ch = |g: u8| RxChannel { gain_db: g as f64 };
+            Rx { lo_hz: lo as f64, bandwidth_hz: bw as f64, ch0: Some(ch(g0)), ch1: g1.map(ch) }
+        })
+    }
+
+    fn any_tx() -> impl Strategy<Value = Tx> {
+        (hz(70_000_000, 6_000_000_000), hz(1_080_000, 40_000_000), 0..=359u16, proptest::option::of(0..=359u16)).prop_map(|(lo, bw, a0, a1)| {
+            let ch = |a: u16| TxChannel { gain_db: TxAtten::new(a).unwrap().gain_db() };
+            Tx { lo_hz: lo as f64, bandwidth_hz: bw as f64, ch0: Some(ch(a0)), ch1: a1.map(ch) }
+        })
+    }
+
+    /// Any configuration the rules accept: a bandwidth wider than the rate
+    /// is narrowed to it, the rest of what the rules refuse is skipped.
+    pub(crate) fn any_config(tx: bool) -> impl Strategy<Value = RadioConfig> {
+        let tx = if tx { proptest::option::of(any_tx()).boxed() } else { Just(None).boxed() };
+        (hz(MIN_RATE as u64, 61_440_000), proptest::option::of(any_rx()), tx).prop_filter_map("the cross-field rules", |(rate, rx, tx)| {
+            let mut raw = Config { rate_hz: rate as f64, reference: Reference::Internal, rx, tx };
+            if let Some(d) = &mut raw.rx { d.bandwidth_hz = d.bandwidth_hz.min(raw.rate_hz) }
+            if let Some(d) = &mut raw.tx { d.bandwidth_hz = d.bandwidth_hz.min(raw.rate_hz) }
+            RadioConfig::try_from(raw).ok()
+        })
+    }
+
+    /// Two configurations: independent, or the second an edit of the first
+    /// (so that pairs often agree on most keys).
+    fn any_pair() -> impl Strategy<Value = (RadioConfig, RadioConfig)> {
+        let edited = (any_config(true), hz(70_000_000, RX_LO_APPLIES), 0..=76u8, any::<bool>()).prop_map(|(a, lo, g, ch1)| {
+            let b = a.with_rx_lo(LoHz::new(lo).unwrap()).unwrap_or_else(|_| a.clone());
+            let ch = if ch1 { Ch::Ch1 } else { Ch::Ch0 };
+            let b = b.with_rx_gain(ch, RxGainIndex::new(g).unwrap()).unwrap_or(b);
+            (a, b)
+        });
+        prop_oneof![(any_config(true), any_config(true)), edited, any_config(true).prop_map(|a| (a.clone(), a.receive_only()))]
+    }
+
+    fn written(c: &RadioConfig) -> RadioConfig {
+        RadioConfig::parse(&c.to_toml()).unwrap()
+    }
+
+    /// Every configuration in examples/, by file name.
+    fn shipped() -> Vec<(String, RadioConfig)> {
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let mut files = vec![examples.join("config.toml")];
+        for dir in ["amateur", "cellular"] {
+            files.extend(std::fs::read_dir(examples.join(dir)).unwrap().map(|e| e.unwrap().path()));
+        }
+        files.retain(|p| p.extension().is_some_and(|e| e == "toml"));
+        files.sort();
+        files.iter().map(|p| (p.display().to_string(), RadioConfig::parse(&std::fs::read_to_string(p).unwrap()).unwrap())).collect()
+    }
+
+    /// The radio `old` holds, after `plan`: what each change does, in order.
+    fn after(old: Option<&RadioConfig>, plan: &[Change]) -> State {
+        let mut s = old.map_or_else(State::default, State::of);
+        for c in plan {
+            s.apply(c);
+        }
+        s
+    }
+
+    /// Every value `want` sets is held by `got`.
+    fn sets(want: &State, got: &State) -> Result<(), String> {
+        fn same<T: PartialEq + std::fmt::Debug>(what: &str, want: &Option<T>, got: &Option<T>) -> Result<(), String> {
+            if want.is_some() && want != got { Err(format!("{what}: want {want:?}, holds {got:?}")) } else { Ok(()) }
+        }
+        same("reference", &want.reference, &got.reference)?;
+        same("rate", &want.rate, &got.rate)?;
+        same("rx bandwidth", &want.rx_bandwidth, &got.rx_bandwidth)?;
+        same("tx bandwidth", &want.tx_bandwidth, &got.tx_bandwidth)?;
+        same("chains", &want.chains, &got.chains)?;
+        for k in 0..2 {
+            same("LO", &want.lo[k], &got.lo[k])?;
+            same("rx gain", &want.rx_gain[k], &got.rx_gain[k])?;
+            same("tx attenuation", &want.tx_atten[k], &got.tx_atten[k])?;
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(crate::laws(512))]
+
+        /// The plan is a function of the two values alone: the same for
+        /// configurations written out and parsed again, and none from a
+        /// configuration to itself.
+        #[test]
+        fn the_plan_depends_only_on_the_two_configurations((a, b) in any_pair()) {
+            let plan = RadioConfig::changes(Some(&a), &b);
+            prop_assert_eq!(&plan, &RadioConfig::changes(Some(&written(&a)), &written(&b)));
+            prop_assert_eq!(RadioConfig::changes(None, &b), RadioConfig::changes(None, &written(&b)));
+            prop_assert_eq!(RadioConfig::changes(Some(&b), &b), vec![]);
+            prop_assert_eq!(RadioConfig::changes(Some(&a), &a), vec![]);
+        }
+
+        /// A configuration written out parses to itself, every key exact.
+        #[test]
+        fn a_written_configuration_is_the_same_configuration(c in any_config(true)) {
+            prop_assert_eq!(RadioConfig::parse(&c.to_toml()), Ok(c));
+        }
+
+        /// The plan's changes, done in order from what `old` holds (or from
+        /// nothing known), hold every value `new` sets.
+        #[test]
+        fn the_plan_reaches_what_the_new_configuration_sets((a, b) in any_pair()) {
+            for old in [Some(&a), None] {
+                let plan = RadioConfig::changes(old, &b);
+                prop_assert_eq!(sets(&State::of(&b), &after(old, &plan)), Ok(()), "plan {:?}", plan);
+            }
+        }
+    }
+
+    /// The plan laws' edges: every pair of shipped configurations, and a
+    /// change of the data port's mode and back (two rx channels, one, two).
+    #[test]
+    fn the_plan_laws_hold_for_every_shipped_pair_and_a_port_mode_dip() {
+        let shipped = shipped();
+        assert_eq!(shipped.len(), 13);
+        for (an, a) in &shipped {
+            assert_eq!(RadioConfig::changes(Some(a), a), [], "{an}");
+            for (bn, b) in &shipped {
+                let plan = RadioConfig::changes(Some(a), b);
+                assert_eq!(plan, RadioConfig::changes(Some(&written(a)), &written(b)), "{an} -> {bn}");
+                assert_eq!(sets(&State::of(b), &after(Some(a), &plan)), Ok(()), "{an} -> {bn}");
+            }
+        }
+        let two = RadioConfig::parse("rate_hz = 30.72e6\n[rx]\nlo_hz = 915e6\nbandwidth_hz = 20e6\n\
+                                      ch0 = { gain_db = 30 }\nch1 = { gain_db = 40 }\n").unwrap();
+        let one = two.ch0_only();
+        let mut held = Some(&two);
+        for next in [&one, &two, &one] {
+            let plan = RadioConfig::changes(held, next);
+            assert!(plan.iter().any(|c| matches!(c, Change::Chains(_))), "{plan:?}");
+            assert_eq!(sets(&State::of(next), &after(held, &plan)), Ok(()), "{plan:?}");
+            held = Some(next);
+        }
+    }
+
+    /// The round trip's edges: the highest rate with one channel and with
+    /// two, a bandwidth equal to the rate, the highest LO and the extreme
+    /// gains.
+    #[test]
+    fn a_written_configuration_is_the_same_at_the_edges() {
+        for text in [
+            "rate_hz = 61440000\n[rx]\nlo_hz = 6e9\nbandwidth_hz = 56e6\nch0 = { gain_db = 76 }\n",
+            "rate_hz = 30720000\n[rx]\nlo_hz = 70e6\nbandwidth_hz = 30720000\nch0 = { gain_db = 0 }\nch1 = { gain_db = 76 }\n\
+             [tx]\nlo_hz = 6e9\nbandwidth_hz = 30720000\nch0 = { gain_db = 0 }\nch1 = { gain_db = 89.75 }\n",
+            "rate_hz = 1080000\n[tx]\nlo_hz = 2.45e9\nbandwidth_hz = 1080000\nch0 = { gain_db = 0.25 }\n",
+        ] {
+            let c = RadioConfig::parse(text).unwrap();
+            assert_eq!(RadioConfig::parse(&c.to_toml()).as_ref(), Ok(&c), "{text}");
+        }
+        // one hertz over the two-channel limit is refused, not rounded
+        assert!(RadioConfig::parse("rate_hz = 30720001\n[rx]\nlo_hz = 70e6\nbandwidth_hz = 1e6\n\
+                                    ch0 = { gain_db = 0 }\nch1 = { gain_db = 0 }\n").is_err());
+    }
+
 }

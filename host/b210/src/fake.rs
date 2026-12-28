@@ -1021,9 +1021,14 @@ impl Transport for Fake {
 /// the model behind them.
 pub fn link(faults: Faults, depth: usize) -> (Link<Fake>, Handle) {
     let model = Arc::new(Mutex::new(Model::new(faults)));
-    let pipe = |ep| FakePipe { ep, model: Arc::clone(&model), queue: VecDeque::new() };
-    let link = Link { tx: pipe(Ep::Tx), rx: pipe(Ep::Rx), cmd: pipe(Ep::Cmd), rsp: pipe(Ep::Rsp), transport: Fake { model: Arc::clone(&model) }, depth, warnings: Vec::new() };
-    (link, model)
+    (relink(&model, depth), model)
+}
+
+/// Another link to the board `model` is: a process opening it again, after
+/// whatever the last one left.
+pub fn relink(model: &Handle, depth: usize) -> Link<Fake> {
+    let pipe = |ep| FakePipe { ep, model: Arc::clone(model), queue: VecDeque::new() };
+    Link { tx: pipe(Ep::Tx), rx: pipe(Ep::Rx), cmd: pipe(Ep::Cmd), rsp: pipe(Ep::Rsp), transport: Fake { model: Arc::clone(model) }, depth, warnings: Vec::new() }
 }
 
 #[cfg(test)]
